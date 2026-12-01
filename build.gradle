@@ -70,3 +70,10 @@ project(':app').plugins.withId('com.android.application') {
         }
     }
 }
+
+// Use Gradle's Maven Central endpoint for Robolectric's separate runtime SDK downloader too.
+subprojects {
+    tasks.withType(Test).configureEach {
+        systemProperty 'robolectric.dependency.repo.url', 'https://repo.maven.apache.org/maven2'
+    }
+}
