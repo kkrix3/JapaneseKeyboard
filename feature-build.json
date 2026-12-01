@@ -5,9 +5,5 @@
   "infrastructureRef": "build/feature-apk-v1.7.165-settings-freeze",
   "infrastructureSha": "44eeb71d5012500259942397045c9bb48f4666b8",
   "appTestFilters": ["*Setting*Test", "*SuggestionAdapter*Test", "*KeyboardLayout*Test", "*Backup*Test"],
-  "deviceTestClasses": [
-    "sumire.diagnostics.FreezeProbeDeviceTest",
-    "sumire.diagnostics.FreezeExportDeviceTest",
-    "com.kazumaproject.markdownhelperkeyboard.SumireInputLifecycleDeviceTest"
-  ]
+  "deviceTestClasses": ["sumire.diagnostics.FreezeFeatureDeviceSuite"]
 }
