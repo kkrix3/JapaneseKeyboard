@@ -1,0 +1,11 @@
+<resources>
+    <string name="freeze_export_short">診断ログ</string>
+    <string name="freeze_export_title">診断ログを保存・共有</string>
+    <string name="freeze_latest">今回の記録（最新）</string>
+    <string name="freeze_previous">直前の記録</string>
+    <string name="freeze_save">ファイルに保存</string>
+    <string name="freeze_share">共有</string>
+    <string name="freeze_empty">診断ログはまだありません。キーボードを使うか、設定を開いてください。</string>
+    <string name="freeze_error">ログを開くか保存することができませんでした。もう一度お試しください。</string>
+    <string name="freeze_saved">診断ログを保存しました。</string>
+</resources>

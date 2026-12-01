@@ -1,12 +1,13 @@
 {
   "baseSha": "117296b67cc923810a013020840e2a6ee0d6d0cb",
   "featureRef": "feature/diagnose-settings-freeze",
-  "featureSha": "85ab668b597fd96d3a6a7c0146483f32387924e7",
+  "featureSha": "1fb2f8b4eff094f9bfe6b32e931311e89fd2b982",
   "infrastructureRef": "build/feature-apk-v1.7.165-settings-freeze",
   "infrastructureSha": "44eeb71d5012500259942397045c9bb48f4666b8",
   "appTestFilters": ["*Setting*Test", "*SuggestionAdapter*Test", "*KeyboardLayout*Test", "*Backup*Test"],
   "deviceTestClasses": [
     "sumire.diagnostics.FreezeProbeDeviceTest",
+    "sumire.diagnostics.FreezeExportDeviceTest",
     "com.kazumaproject.markdownhelperkeyboard.SumireInputLifecycleDeviceTest"
   ]
 }
