@@ -27,6 +27,8 @@ abstract class FreezeVisitorFactory implements com.android.build.api.instrumenta
 }
 
 project(':app').plugins.withId('com.android.application') {
+    // AppCompat brings this in at runtime. The synthetic view test also compiles against it.
+    project(':app').dependencies.add('androidTestImplementation', 'androidx.emoji2:emoji2-views-helper:1.5.0')
     def components = project(':app').androidComponents
     components.onVariants(components.selector().all()) { variant ->
         if (variant.name in ['fullStandardDebug', 'fullStandardFeature']) {
