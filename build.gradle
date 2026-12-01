@@ -13,3 +13,28 @@ plugins {
 //        exclude group: "junit", module: "junit"
 //    }
 //}
+
+// Only the diagnostic APKs weave the resolved AndroidX classes. Release is untouched.
+abstract class FreezeVisitorFactory implements com.android.build.api.instrumentation.AsmClassVisitorFactory<com.android.build.api.instrumentation.InstrumentationParameters.None> {
+    boolean isInstrumentable(com.android.build.api.instrumentation.ClassData data) {
+        return sumire.diagnostics.FreezeVisitor.supports(data.className.replace('.', '/'))
+    }
+
+    org.objectweb.asm.ClassVisitor createClassVisitor(
+        com.android.build.api.instrumentation.ClassContext context, org.objectweb.asm.ClassVisitor next) {
+        return new sumire.diagnostics.FreezeVisitor(context.currentClassData.className.replace('.', '/'), next)
+    }
+}
+
+project(':app').plugins.withId('com.android.application') {
+    def components = project(':app').androidComponents
+    components.onVariants(components.selector().all()) { variant ->
+        if (variant.name in ['fullStandardDebug', 'fullStandardFeature']) {
+            variant.sources.java.addStaticSourceDirectory('src/freezeDiagnostics/java')
+            variant.instrumentation.transformClassesWith(FreezeVisitorFactory,
+                com.android.build.api.instrumentation.InstrumentationScope.ALL) {}
+            variant.instrumentation.setAsmFramesComputationMode(
+                com.android.build.api.instrumentation.FramesComputationMode.COMPUTE_FRAMES_FOR_INSTRUMENTED_METHODS)
+        }
+    }
+}

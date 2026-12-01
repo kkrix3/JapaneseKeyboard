@@ -1,0 +1,21 @@
+plugins { id 'java' }
+repositories { mavenCentral(); google() }
+
+configurations { probeFixtures }
+dependencies {
+    implementation 'org.ow2.asm:asm:9.9'
+    testImplementation 'junit:junit:4.13.2'
+    probeFixtures 'androidx.emoji2:emoji2:1.5.0@aar'
+    probeFixtures 'androidx.emoji2:emoji2-views-helper:1.5.0@aar'
+}
+
+abstract class ProbeFixtureArguments implements CommandLineArgumentProvider {
+    @Classpath abstract ConfigurableFileCollection getArtifacts()
+    Iterable<String> asArguments() { ["-Dprobe.fixtures=" + artifacts.asPath] }
+}
+
+tasks.named('test') {
+    def fixtures = objects.newInstance(ProbeFixtureArguments)
+    fixtures.artifacts.from(configurations.probeFixtures)
+    jvmArgumentProviders.add(fixtures)
+}
