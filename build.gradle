@@ -26,13 +26,43 @@ abstract class FreezeVisitorFactory implements com.android.build.api.instrumenta
     }
 }
 
+// Android parses a static shortcut's target as a literal package name. Debug, testbench
+// and signed Feature builds have different application IDs.
+abstract class FreezeShortcutResources extends DefaultTask {
+    @org.gradle.api.tasks.Input abstract Property<String> getTargetPackage()
+    @org.gradle.api.tasks.OutputDirectory abstract DirectoryProperty getOutputDirectory()
+
+    @TaskAction void generate() {
+        def xml = outputDirectory.file('xml/freeze_shortcuts.xml').get().asFile
+        xml.parentFile.mkdirs()
+        xml.text = """<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut android:shortcutId="freeze_log_export" android:icon="@drawable/ic_freeze_export"
+        android:shortcutShortLabel="@string/freeze_export_short" android:shortcutLongLabel="@string/freeze_export_title">
+        <intent android:action="android.intent.action.VIEW"
+            android:targetPackage="${targetPackage.get()}" android:targetClass="sumire.diagnostics.FreezeExportActivity"/>
+    </shortcut>
+</shortcuts>
+"""
+    }
+}
+
 project(':app').plugins.withId('com.android.application') {
     // AppCompat brings this in at runtime. The synthetic view test also compiles against it.
     project(':app').dependencies.add('androidTestImplementation', 'androidx.emoji2:emoji2-views-helper:1.5.0')
     def components = project(':app').androidComponents
+    components.finalizeDsl { dsl ->
+        ['debug', 'feature'].findAll { dsl.buildTypes.findByName(it) }.each { type ->
+            dsl.sourceSets.maybeCreate('fullStandard' + type.capitalize()).manifest.srcFile('src/freezeDiagnostics/AndroidManifest.xml')
+        }
+    }
     components.onVariants(components.selector().all()) { variant ->
         if (variant.name in ['fullStandardDebug', 'fullStandardFeature']) {
             variant.sources.java.addStaticSourceDirectory('src/freezeDiagnostics/java')
+            variant.sources.res.addStaticSourceDirectory('src/freezeDiagnostics/res')
+            def shortcut = project(':app').tasks.register("generate${variant.name.capitalize()}FreezeShortcut", FreezeShortcutResources) {
+                targetPackage.set(variant.applicationId)
+            }
+            variant.sources.res.addGeneratedSourceDirectory(shortcut) { it.outputDirectory }
             variant.instrumentation.transformClassesWith(FreezeVisitorFactory,
                 com.android.build.api.instrumentation.InstrumentationScope.ALL) {}
             variant.instrumentation.setAsmFramesComputationMode(

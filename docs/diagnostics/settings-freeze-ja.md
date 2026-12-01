@@ -4,10 +4,14 @@
 
 ## 実機で2回比較する
 
-1. Sumire Feature を有効にし、入力方法に選ぶ。初期設定を済ませたあと、各試行の前に `adb shell am force-stop com.kazumaproject.markdownhelperkeyboard.feature` でプロセスを終了する。データの消去は不要。必要ならシステムのキーボード選択から選び直す。
+1. Sumire Feature を有効にして入力方法に選ぶ。各試行の前に、Androidの「アプリ情報 → Sumire Feature → 強制停止」を押す。必要ならシステムの入力方法選択から選び直す。
 2. **A（入力が先）** は設定を開かずに普段どおり入力し、IMEのショートカットから初めて設定を開く。「共通」をスクロールするか、別のタブを押す。
 3. **B（設定が先）** は新しいプロセスでまずアプリ一覧から Sumire Feature の設定を開き、数秒待つ。入力に戻ってAと同じ程度使い、同じショートカットから設定を開き直して操作する。
-4. 各試行の直後に下のコマンドで回収する。フリーズ中も強制終了直後も取得可能。アプリが先に再起動した場合は同じ場所の `sumire-freeze-previous.txt` も確認する。A/Bの順序はログ内の `first_ime_shown` と `first_settings_create` で確かめる。
+4. 各試行後にホーム画面の **Sumire Feature アイコンを長押し → 診断ログ**。「今回の記録（最新）」か「直前の記録」を選んで **ファイルに保存** または **共有** を押す。フリーズ時は Android のアプリ情報から強制停止したあとも同じ手順で取得できる。記録を開く画面は独立したプロセスで動き、設定やIMEを起動せず、履歴を繰り上げない。
+
+ファイル名の例は `sumire-freeze-20300102-150405-current.txt`。日時は元のログの最終書き込み時刻（端末の現地時刻、秒単位）。末尾は最新が `current`、直前が `previous`。画面を開いた時点のコピーを保存・共有する。以後の追記を含める場合は長押しから開き直す。共有先に渡るのは選択した1ファイルのみ。Issueには該当ファイルとA/Bの区別、操作が回復したかを添える。
+
+PCから取得する場合は次のコマンドも使用できる。
 
 ~~~sh
 adb pull /sdcard/Android/data/com.kazumaproject.markdownhelperkeyboard.feature/files/sumire-freeze.txt A.txt

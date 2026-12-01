@@ -1,0 +1,11 @@
+<resources>
+    <string name="freeze_export_short">Diagnostic logs</string>
+    <string name="freeze_export_title">Save or share diagnostic log</string>
+    <string name="freeze_latest">Latest session</string>
+    <string name="freeze_previous">Previous session</string>
+    <string name="freeze_save">Save as file</string>
+    <string name="freeze_share">Share file</string>
+    <string name="freeze_empty">No diagnostic log yet. Use the keyboard or open its settings first.</string>
+    <string name="freeze_error">The log could not be opened or saved. Please try again.</string>
+    <string name="freeze_saved">Log saved.</string>
+</resources>
