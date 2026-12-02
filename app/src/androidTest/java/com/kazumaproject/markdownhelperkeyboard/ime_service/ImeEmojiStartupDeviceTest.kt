@@ -1,44 +1,42 @@
 package com.kazumaproject.markdownhelperkeyboard.ime_service
 
-import android.accessibilityservice.AccessibilityServiceInfo
-import android.app.Activity
+import android.content.BroadcastReceiver
 import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Rect
-import android.os.Bundle
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.view.View
-import android.view.accessibility.AccessibilityNodeInfo
 import android.view.inspector.WindowInspector
-import android.widget.EditText
+import androidx.core.content.ContextCompat
 import androidx.emoji2.text.EmojiCompat
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.filters.SdkSuppress
 import androidx.test.platform.app.InstrumentationRegistry
 import com.kazumaproject.tenkey.R
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
-/** Lives in the test APK process so its resume cannot trigger the IME's EmojiCompatInitializer. */
-class EmojiTestEditor : Activity() {
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        val editor = EditText(this).apply { setSingleLine() }
-        setContentView(editor)
-        editor.requestFocus()
-    }
-}
-
 @RunWith(AndroidJUnit4::class)
-@SdkSuppress(minSdkVersion = 29)
+@SdkSuppress(minSdkVersion = 30)
 class ImeEmojiStartupDeviceTest {
     private val device = InstrumentationRegistry.getInstrumentation()
     private val automation get() = device.uiAutomation
     private val editorPackage get() = device.context.packageName
+    private val edits = AtomicInteger(-1)
+    private val imeVisible = AtomicBoolean()
+    private val editorState = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            edits.set(intent.getIntExtra("edits", -1))
+            imeVisible.set(intent.getBooleanExtra("visible", false))
+        }
+    }
 
     private fun shell(command: String): String =
         ParcelFileDescriptor.AutoCloseInputStream(automation.executeShellCommand(command))
@@ -53,14 +51,11 @@ class ImeEmojiStartupDeviceTest {
         throw AssertionError(description)
     }
 
-    private fun openExternalEditor() {
-        shell("am start -W -n $editorPackage/${EmojiTestEditor::class.java.name}")
-        await("External test editor did not open") { externalEditor() != null }
+    private fun requestIme(visible: Boolean) {
+        val component = "$editorPackage/${EmojiTestEditor::class.java.name}"
+        shell("am start -W --activity-single-top -n $component --es observer ${device.targetContext.packageName} --ez show $visible")
+        await("External editor did not report requested IME visibility ($visible)") { imeVisible.get() == visible }
     }
-
-    private fun externalEditor(): AccessibilityNodeInfo? =
-        automation.windows.asSequence().mapNotNull { it.root }
-            .firstOrNull { it.packageName == editorPackage }?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
 
     private fun tapKeyAndAwaitEdit(keyId: Int) {
         val bounds = Rect()
@@ -77,11 +72,10 @@ class ImeEmojiStartupDeviceTest {
             }
             !bounds.isEmpty
         }
-        val before = requireNotNull(externalEditor()).text?.toString().orEmpty()
+        val before = edits.get()
         shell("input tap ${bounds.centerX()} ${bounds.centerY()}")
         await("Software key did not change the external editor") {
-            val after = externalEditor()?.text?.toString()
-            !after.isNullOrEmpty() && after != before
+            edits.get() > before
         }
     }
 
@@ -97,26 +91,23 @@ class ImeEmojiStartupDeviceTest {
             pending.set(callback)
         }) {}
         config.setMetadataLoadStrategy(EmojiCompat.LOAD_STRATEGY_MANUAL)
-        val originalFlags = automation.serviceInfo.flags
         val emoji = EmojiCompat.reset(config)
         try {
-            automation.serviceInfo = automation.serviceInfo.apply {
-                flags = flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
-            }
+            ContextCompat.registerReceiver(device.targetContext, editorState, IntentFilter(EmojiTestEditor.STATE),
+                ContextCompat.RECEIVER_EXPORTED)
             shell("input keyevent KEYCODE_HOME")
             shell("ime enable ${target.flattenToString()}")
             shell("ime set ${target.flattenToString()}")
             assertEquals(EmojiCompat.LOAD_STATE_DEFAULT, emoji.loadState)
-            openExternalEditor()
+            requestIme(visible = true)
             await("IME-first display did not start the metadata loader") { pending.get() != null }
-            assertTrue("Expected an empty initial editor", externalEditor()?.text.isNullOrEmpty())
+            assertEquals("Expected a fresh test editor", 0, edits.get())
             tapKeyAndAwaitEdit(R.id.key_1)
             assertEquals(EmojiCompat.LOAD_STATE_LOADING, emoji.loadState)
 
             pending.get().onFailed(IllegalStateException("Synthetic unavailable font"))
-            shell("input keyevent KEYCODE_HOME")
-            await("Editor did not close") { externalEditor() == null }
-            openExternalEditor()
+            requestIme(visible = false)
+            requestIme(visible = true)
             tapKeyAndAwaitEdit(R.id.key_2)
             assertEquals(EmojiCompat.LOAD_STATE_FAILED, emoji.loadState)
             assertEquals(1, attempts.get())
@@ -124,7 +115,7 @@ class ImeEmojiStartupDeviceTest {
             shell("input keyevent KEYCODE_HOME")
             if (ComponentName.unflattenFromString(previous) != null) shell("ime set $previous")
             if (!enabled) shell("ime disable ${target.flattenToString()}")
-            automation.serviceInfo = automation.serviceInfo.apply { flags = originalFlags }
+            device.targetContext.unregisterReceiver(editorState)
             EmojiCompat.reset(original)
         }
     }
