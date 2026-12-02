@@ -15,6 +15,7 @@ import androidx.emoji2.text.EmojiCompat
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.filters.SdkSuppress
 import androidx.test.platform.app.InstrumentationRegistry
+import com.kazumaproject.tenkey.R
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -61,13 +62,13 @@ class ImeEmojiStartupDeviceTest {
         automation.windows.asSequence().mapNotNull { it.root }
             .firstOrNull { it.packageName == editorPackage }?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
 
-    private fun enterFirstCharacter() {
+    private fun tapKeyAndAwaitEdit(keyId: Int) {
         val bounds = Rect()
         await("Software key did not appear") {
             device.runOnMainSync {
                 bounds.setEmpty()
                 val key = WindowInspector.getGlobalWindowViews()
-                    .mapNotNull { it.findViewById<View>(com.kazumaproject.tenkey.R.id.key_1) }
+                    .mapNotNull { it.findViewById<View>(keyId) }
                     .firstOrNull { it.isShown && it.width > 0 && it.height > 0 }
                 if (key != null) {
                     val xy = IntArray(2).also(key::getLocationOnScreen)
@@ -76,10 +77,11 @@ class ImeEmojiStartupDeviceTest {
             }
             !bounds.isEmpty
         }
-        assertTrue("Expected a fresh test editor", externalEditor()?.text.isNullOrEmpty())
+        val before = requireNotNull(externalEditor()).text?.toString().orEmpty()
         shell("input tap ${bounds.centerX()} ${bounds.centerY()}")
-        await("First software key did not reach the external editor") {
-            !externalEditor()?.text.isNullOrEmpty()
+        await("Software key did not change the external editor") {
+            val after = externalEditor()?.text?.toString()
+            !after.isNullOrEmpty() && after != before
         }
     }
 
@@ -107,14 +109,15 @@ class ImeEmojiStartupDeviceTest {
             assertEquals(EmojiCompat.LOAD_STATE_DEFAULT, emoji.loadState)
             openExternalEditor()
             await("IME-first display did not start the metadata loader") { pending.get() != null }
-            enterFirstCharacter()
+            assertTrue("Expected an empty initial editor", externalEditor()?.text.isNullOrEmpty())
+            tapKeyAndAwaitEdit(R.id.key_1)
             assertEquals(EmojiCompat.LOAD_STATE_LOADING, emoji.loadState)
 
             pending.get().onFailed(IllegalStateException("Synthetic unavailable font"))
             shell("input keyevent KEYCODE_HOME")
             await("Editor did not close") { externalEditor() == null }
             openExternalEditor()
-            enterFirstCharacter()
+            tapKeyAndAwaitEdit(R.id.key_2)
             assertEquals(EmojiCompat.LOAD_STATE_FAILED, emoji.loadState)
             assertEquals(1, attempts.get())
         } finally {
