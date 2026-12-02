@@ -1,7 +1,7 @@
 {
   "baseSha": "117296b67cc923810a013020840e2a6ee0d6d0cb",
   "featureRef": "feature/fix-emoji-init-on-ime-start",
-  "featureSha": "775f5f4e261d4fefd39ce0881721ffd39e7c00a3",
+  "featureSha": "77d8be417a9f5ed8e234d47ae11872ff07c80cd3",
   "infrastructureRef": "build/feature-apk-v1.7.165-settings-freeze",
   "infrastructureSha": "44eeb71d5012500259942397045c9bb48f4666b8",
   "appTestFilters": ["*ImeEmojiMetadataTest", "*Setting*Test", "*SuggestionAdapter*Test", "*KeyboardLayout*Test", "*Backup*Test"],
