@@ -22,6 +22,7 @@ class ImeEmojiMetadataTest {
         mockStatic(EmojiCompat::class.java).use { singleton ->
             singleton.`when`<Boolean> { EmojiCompat.isConfigured() }.thenReturn(true)
             singleton.`when`<EmojiCompat> { EmojiCompat.get() }.thenReturn(emoji)
+            whenever(view.isAttachedToWindow).thenReturn(true)
             whenever(view.viewTreeObserver).thenReturn(observer)
             test()
         }
@@ -44,6 +45,18 @@ class ImeEmojiMetadataTest {
         verify(view, never()).post(any())
         drawTwice().run()
         verify(observer).removeOnDrawListener(any())
+        verify(emoji).load()
+    }
+
+    @Test fun windowShownBeforeAttachRegistersOnTheAttachedObserver() = configured {
+        whenever(emoji.loadState).thenReturn(EmojiCompat.LOAD_STATE_DEFAULT)
+        whenever(view.isAttachedToWindow).thenReturn(false)
+        view.loadEmojiMetadataAfterDraw()
+        verify(observer, never()).addOnDrawListener(any())
+        val attach = argumentCaptor<View.OnAttachStateChangeListener>()
+        verify(view).addOnAttachStateChangeListener(attach.capture())
+        attach.firstValue.onViewAttachedToWindow(view)
+        drawTwice().run()
         verify(emoji).load()
     }
 
