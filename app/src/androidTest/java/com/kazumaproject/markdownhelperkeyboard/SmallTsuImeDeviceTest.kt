@@ -1,6 +1,7 @@
 package com.kazumaproject.markdownhelperkeyboard
 
 import android.accessibilityservice.AccessibilityServiceInfo
+import android.content.ContextWrapper
 import android.graphics.Rect
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
@@ -20,9 +21,11 @@ import com.kazumaproject.custom_keyboard.haptics.CustomHapticPreferences
 import com.kazumaproject.custom_keyboard.layout.KeyboardDefaultLayouts
 import com.kazumaproject.custom_keyboard.view.FlickKeyboardView
 import com.kazumaproject.tenkey.TenKey
+import com.kazumaproject.markdownhelperkeyboard.ime_service.IMEService
 import com.kazumaproject.markdownhelperkeyboard.ime_service.di.AppModule
 import com.kazumaproject.markdownhelperkeyboard.custom_keyboard.ui.KeyboardEditorViewModel
 import com.kazumaproject.markdownhelperkeyboard.repository.KeyboardRepository
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
@@ -209,6 +212,49 @@ class SmallTsuImeDeviceTest {
             SystemClock.sleep(25)
         }
         assertEquals(label,expected,text(scenario))
+    }
+
+    private data class LiveComposition(
+        val reading: String,
+        val candidateReading: String?,
+        val candidateText: String?,
+        val editorText: String,
+    ) {
+        fun matches(expectedReading: String): Boolean =
+            reading == expectedReading &&
+                (candidateReading == null || candidateReading == expectedReading) &&
+                editorText == (candidateText ?: expectedReading)
+    }
+
+    private fun liveComposition(scenario: EditorSession): LiveComposition {
+        lateinit var snapshot: LiveComposition
+        scenario.onActivity { host ->
+            // Use the same IME window lookup as the upstream instrumented tests.
+            val ime = WindowInspector.getGlobalWindowViews().asSequence().flatMap { root ->
+                val view = root.findViewById<View>(R.id.suggestion_recycler_view) ?: root
+                generateSequence(view.context) { (it as? ContextWrapper)?.baseContext }
+            }.filterIsInstance<IMEService>().first()
+            fun field(owner: Any, name: String): Any? =
+                owner.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(owner)
+            val reading = (field(ime, "_inputString") as StateFlow<*>).value as String
+            val display = field(ime, "liveConversionDisplay")
+            snapshot = LiveComposition(reading,
+                display?.let { field(it, "reading") as String },
+                display?.let { field(it, "text") as String },
+                host.editText.text.toString())
+        }
+        return snapshot
+    }
+
+    private fun awaitLiveReading(scenario: EditorSession, expectedReading: String, label: String) {
+        val deadline = SystemClock.uptimeMillis() + 3000
+        var snapshot = liveComposition(scenario)
+        while (!snapshot.matches(expectedReading) && SystemClock.uptimeMillis() < deadline) {
+            SystemClock.sleep(25)
+            snapshot = liveComposition(scenario)
+        }
+        assertTrue("$label expected reading=$expectedReading, observed=$snapshot",
+            snapshot.matches(expectedReading))
     }
 
     private fun directionChange(rect: Rect, holdForGuide: Boolean) {
@@ -402,7 +448,7 @@ class SmallTsuImeDeviceTest {
             shell("ime enable $target");shell("ime set $target")
             val cases=listOf(Triple("TENKEY","default",false),Triple("CUSTOM","default",false),
                 Triple("TENKEY","default",true),Triple("CUSTOM","default",true)) +
-                listOf("default","circle","sumire","second-flick","third-flick","center-guide-flick")
+                listOf("default","circle","sumire","second-flick","free-popup","center-guide-flick")
                     .map { Triple("SUMIRE",it,false) }
             val failures=mutableListOf<String>()
             for((surface,style,floating) in cases) for(preview in listOf(false,true)) {
@@ -462,10 +508,12 @@ class SmallTsuImeDeviceTest {
                     val ka=key("か")
                     tapPair(ka,gapMillis=200)
                     SystemClock.sleep(600)
+                    awaitLiveReading(scenario, "っか", "live pair $surface/$style floating=$floating preview=$preview")
                     tap(key("あ"))
-                    awaitLiveText(scenario,"っかあ","live reading $surface/$style floating=$floating preview=$preview")
+                    awaitLiveReading(scenario, "っかあ", "live append $surface/$style floating=$floating preview=$preview")
                     SystemClock.sleep(600)
-                    assertEquals("late candidates must not restore first input","っかあ",text(scenario))
+                    val late = liveComposition(scenario)
+                    assertTrue("late candidates must preserve the full reading and its display: $late", late.matches("っかあ"))
                 }
                 android.util.Log.i("SmallTsuTest","PASS $surface/$style floating=$floating preview=$preview")
                 } catch(failure:AssertionError) {
