@@ -148,8 +148,22 @@ jobs:
         run: |
           read -ra tests <<< "$APP_TESTS"
           filters=()
-          for suite in "${tests[@]}"; do filters+=(--tests "*.$suite"); done
-          bash ./gradlew :app:testFullStandardDebugUnitTest "${filters[@]}" \
+          result=0
+          gradle=(bash ./gradlew :app:testFullStandardDebugUnitTest --no-daemon --console=plain --max-workers=2)
+          for suite in "${tests[@]}"; do
+            if [[ "$suite" == KanaTypoCorrectorTest ]]; then
+              # Give the 15 ms latency assertion its own test JVM on the same runner.
+              "${gradle[@]}" --tests "*.$suite" || result=$?
+              for dir in app/build/test-results app/build/reports/tests; do
+                if [[ -d "$dir/testFullStandardDebugUnitTest" ]]; then
+                  mv "$dir/testFullStandardDebugUnitTest" "$dir/testFullStandardDebugUnitTest-kana"
+                fi
+              done
+            else
+              filters+=(--tests "*.$suite")
+            fi
+          done
+          "${gradle[@]}" "${filters[@]}" \
             --tests '*Independent*Test' \
             --tests '*SmallTsu*' \
             --tests '*KeyboardFontApplicatorTest' \
@@ -166,8 +180,8 @@ jobs:
             --tests '*KeyboardLayout*Test' \
             --tests '*Backup*Test' \
             --tests '*Cursor*Test' --tests '*FlickPreview*Test' --tests '*MigrationTest' \
-            --tests '*Setting*Test' \
-            --no-daemon --console=plain --max-workers=2
+            --tests '*Setting*Test' || result=$?
+          exit "$result"
       - name: Upload test reports
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -176,8 +190,8 @@ jobs:
           path: |
             */build/test-results/testDebugUnitTest/
             */build/reports/tests/testDebugUnitTest/
-            app/build/test-results/testFullStandardDebugUnitTest/
-            app/build/reports/tests/testFullStandardDebugUnitTest/
+            app/build/test-results/testFullStandardDebugUnitTest*/
+            app/build/reports/tests/testFullStandardDebugUnitTest*/
           retention-days: 14
 
       - name: Build Full Standard Debug
