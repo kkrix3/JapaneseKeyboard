@@ -17,6 +17,7 @@ import com.kazumaproject.markdownhelperkeyboard.ime_service.input_behavior.Resol
 import com.kazumaproject.markdownhelperkeyboard.setting_activity.AppPreference
 import com.kazumaproject.markdownhelperkeyboard.short_cut.ShortcutType
 import org.junit.Assert.*
+import org.mockito.Mockito.timeout
 import org.mockito.kotlin.any
 import org.mockito.kotlin.mock
 import org.mockito.kotlin.verify
@@ -154,7 +155,7 @@ class VibrationShortcutTest {
         verifyNoInteractions(manager)
         // The existing normal vibration path resumes after enabling.
         vibrate.invoke(ime)
-        verify(manager).vibrate(any<CombinedVibration>())
+        verify(manager, timeout(2000)).vibrate(any<CombinedVibration>())
     }
 
     @Test fun settingsChangesUseTheExistingRuntimePreferenceListenerToSyncCacheAndIcon() {

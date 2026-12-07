@@ -51,6 +51,10 @@ class FlickKeyboardInputCharacterPopTest {
             view.setOnKeyboardActionListener(object : FlickKeyboardView.OnKeyboardActionListener {
                 override fun onPress(action: KeyAction) = Unit
                 override fun onAction(action: KeyAction, isFlick: Boolean) { actions += action; atDispatch?.invoke() }
+                override fun onResolvedText(text: String, onAccepted: (() -> Unit)?) {
+                    onAction(KeyAction.Text(text), false)
+                    if (accept) onAccepted?.invoke()
+                }
                 override fun onCommittedTextAction(action: KeyAction.Text, isFlick: Boolean,
                     hapticContext: InputHapticContext, onAccepted: () -> Unit) {
                     onCommittedAction(action, isFlick, hapticContext)
@@ -194,10 +198,26 @@ class FlickKeyboardInputCharacterPopTest {
     @Test fun commonCommitSupportsNormalStandardPetalCircularAndTwoStepKeys() {
         for (type in listOf(KeyType.NORMAL, KeyType.STANDARD_FLICK, KeyType.CROSS_FLICK, KeyType.PETAL_FLICK,
             KeyType.CIRCULAR_FLICK, KeyType.CENTER_GUIDE_FLICK, KeyType.TWO_STEP_FLICK,
-            KeyType.STICKY_TWO_STEP_FLICK, KeyType.HIERARCHICAL_FLICK)) Harness(type).use { h ->
+            KeyType.STICKY_TWO_STEP_FLICK)) Harness(type).use { h ->
             h.tap()
             assertEquals("type=$type", listOf(KeyAction.Text("あ")), h.actions)
             assertEquals("type=$type", 1, h.count)
+        }
+    }
+
+    @Test fun qwertyUsesTheResolvedLayerOutputAndWaitsForAcceptance() {
+        val key = KeyData("a", 0, 0, true, action = KeyAction.Text("a"),
+            keyId = "a", keyType = KeyType.QWERTY, qwertyConfig = QwertyKeyConfig(
+                normal = QwertyKeyLayer(output = "a"), shifted = QwertyKeyLayer(output = "b")))
+        Harness(customLayout = KeyboardLayout(keys = listOf(key), flickKeyMaps = emptyMap(), columnCount = 1, rowCount = 1)).use { h ->
+            h.view.setKeyCharacterCase(KeyCharacterCase.UPPERCASE)
+            h.accept = false
+            h.tap()
+            assertEquals(0, h.count)
+            h.accept = true
+            h.tap()
+            assertEquals(listOf(KeyAction.Text("b"), KeyAction.Text("b")), h.actions)
+            assertEquals("b", h.effect!!.activeGlyphs.single().text)
         }
     }
 
@@ -267,8 +287,6 @@ class FlickKeyboardInputCharacterPopTest {
                 keys = listOf(KeyData("あ", 0, 0, type != KeyType.NORMAL, KeyAction.Text("あ"), keyId = "あ", keyType = type)),
                 flickKeyMaps = mapOf("あ" to listOf(map)),
                 columnCount = 1, rowCount = 1,
-                hierarchicalFlickMaps = mapOf("あ" to TfbiFlickNode.StatefulKey(
-                    normalMap = mapOf(TfbiFlickDirection.TAP to TfbiFlickNode.Input("あ")), label = "あ")),
                 twoStepFlickKeyMaps = mapOf("あ" to mapOf(
                     TfbiFlickDirection.TAP to mapOf(TfbiFlickDirection.TAP to "あ"),
                     TfbiFlickDirection.UP to mapOf(TfbiFlickDirection.TAP to "う", TfbiFlickDirection.UP to "う"))))

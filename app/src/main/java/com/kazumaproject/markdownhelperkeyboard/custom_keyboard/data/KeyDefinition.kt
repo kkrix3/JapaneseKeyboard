@@ -45,5 +45,11 @@ data class KeyDefinition(
     val specialKeyColorStyle: String = SpecialKeyColorStyle.SPECIAL.dbValue,
     val doubleTapAction: String? = null,
     val doubleTapPolicy: String? = null,
-    val textInputBehavior: String = KeyTextInputBehavior.NORMAL.dbValue
+    val textInputBehavior: String = KeyTextInputBehavior.NORMAL.dbValue,
+    val popupMapConfigJson: String? = null,
+    val qwertyConfigJson: String? = null,
+    val longPressAction: String? = null
 )
+
+internal val KeyDefinition.specialKeyLongPressAction: String?
+    get() = longPressAction.takeIf { isSpecialKey }

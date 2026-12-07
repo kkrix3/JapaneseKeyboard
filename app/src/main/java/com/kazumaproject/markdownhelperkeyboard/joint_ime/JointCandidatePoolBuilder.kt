@@ -1,0 +1,432 @@
+package com.kazumaproject.markdownhelperkeyboard.joint_ime
+
+import com.kazumaproject.markdownhelperkeyboard.converter.candidate.BigramContextReranker
+import com.kazumaproject.markdownhelperkeyboard.converter.candidate.CANDIDATE_TYPE_CONVERSION
+import com.kazumaproject.markdownhelperkeyboard.converter.candidate.CANDIDATE_TYPE_EXACT_DICTIONARY
+import com.kazumaproject.markdownhelperkeyboard.converter.candidate.CANDIDATE_TYPE_KANA_LITERAL
+import com.kazumaproject.markdownhelperkeyboard.converter.candidate.CANDIDATE_TYPE_KATAKANA
+import com.kazumaproject.markdownhelperkeyboard.converter.candidate.CANDIDATE_TYPE_LEARNED_DICTIONARY
+import com.kazumaproject.markdownhelperkeyboard.converter.candidate.CANDIDATE_TYPE_READING_CORRECTION
+import com.kazumaproject.markdownhelperkeyboard.converter.candidate.CANDIDATE_TYPE_TEXT_MACRO
+import com.kazumaproject.markdownhelperkeyboard.converter.candidate.CANDIDATE_TYPE_USER_DICTIONARY
+import com.kazumaproject.markdownhelperkeyboard.converter.candidate.CANDIDATE_TYPE_USER_TEMPLATE
+import com.kazumaproject.markdownhelperkeyboard.converter.candidate.Candidate
+import com.kazumaproject.markdownhelperkeyboard.converter.candidate.ConversionCorrection
+import com.kazumaproject.markdownhelperkeyboard.converter.candidate.ExactInputCandidatePromotionPolicy
+import com.kazumaproject.markdownhelperkeyboard.converter.candidate.NumeralCounterOrthography
+import com.kazumaproject.markdownhelperkeyboard.kana_typo.KanaTypoUserProtection
+import com.kazumaproject.markdownhelperkeyboard.kana_typo.ViterbiCorrectionVerifier
+
+/**
+ * Extracts and deduplicates the unified candidate pool (max K=12) across:
+ *  - Layer A non-prediction candidates (guaranteed up to [MAX_PER_BUCKET] = 4)
+ *  - Layer A Tail Lattice Prediction candidates (guaranteed up to [MAX_PER_BUCKET] = 4)
+ *  - Layer B Neural verified candidates (guaranteed up to [MAX_PER_BUCKET] = 4)
+ *
+ * Excludes display-only echo/utility candidates (literal hiragana, katakana, half-width katakana,
+ * partial, single kanji, emoji, symbols) whose synthetic constant scores (e.g. 6000) would distort
+ * z-score normalization; those remain preserved via [mergeRerankedWithRemainder].
+ *
+ * When a bucket contributes fewer than [MAX_PER_BUCKET] candidates (e.g. no Layer B hits),
+ * remaining slots up to [MAX_POOL_SIZE] are filled round-robin from extra Layer A tail & base
+ * candidates so homophone variants further down the N-best list still reach Layer C.
+ */
+object JointCandidatePoolBuilder {
+
+    const val MAX_POOL_SIZE: Int = 12
+    const val MAX_PER_BUCKET: Int = 4
+
+    private const val SYNTHETIC_KANA_ECHO_SCORE: Int = 6000
+    private const val MAX_PER_SKELETON_DIVERSE_PASS: Int = 1
+
+    /**
+     * Common kanji/hiragana orthography equivalence pairs that frequently cause N-best pool
+     * saturation (`良く`/`よく`, `良い`/`いい`, `超え`/`越え`, `友だち`/`友達`) without introducing
+     * a semantically distinct hypothesis.
+     */
+    private val ORTHOGRAPHY_EQUIVALENCES: Array<Pair<String, String>> = arrayOf(
+        "良く" to "よく",
+        "良い" to "いい",
+        "友だち" to "友達",
+        "ともだち" to "友達",
+        "越え" to "超え",
+        "下さい" to "ください",
+        "出来る" to "できる",
+        "分かる" to "わかる",
+        "行く" to "いく",
+        "行か" to "いか",
+        "見る" to "みる",
+        "見ら" to "みら",
+        "来る" to "くる",
+        "言う" to "いう",
+        "事" to "こと",
+        "為" to "ため",
+    )
+
+    /**
+     * Trailing polite tense/negation suffixes folded during Pass 1 diversity admission so a single
+     * content stem (`直します`/`直しました`/`直しません`) cannot monopolize multiple pool slots
+     * before semantically distinct homophones (`治します`) enter the rerank pool.
+     */
+    private val TRAILING_TENSE_SUFFIXES: Array<String> = arrayOf(
+        "ていません",
+        "ていました",
+        "ています",
+        "ませんでした",
+        "ました",
+        "ません",
+        "ます",
+        "でした",
+        "です",
+    )
+
+    /**
+     * Computes a lightweight normalized skeleton key for [surface] used only to prioritize
+     * semantically distinct hypotheses before admitting minor orthography/tense duplicates.
+     */
+    internal fun orthographySkeleton(surface: String): String {
+        if (surface.length <= 2) return surface
+        var norm = surface
+        for ((from, to) in ORTHOGRAPHY_EQUIVALENCES) {
+            if (norm.contains(from)) {
+                norm = norm.replace(from, to)
+            }
+        }
+        for (suffix in TRAILING_TENSE_SUFFIXES) {
+            if (norm.length > suffix.length + 1 && norm.endsWith(suffix)) {
+                norm = norm.substring(0, norm.length - suffix.length) + "§"
+                break
+            }
+        }
+        return norm
+    }
+
+    /**
+     * Layer A candidate types carrying real Viterbi / dictionary / learned scores for the active reading.
+     * - `CANDIDATE_TYPE_KANA_TYPO_CORRECTION` is excluded because its `Candidate.score` is a synthetic
+     *   `Int.MIN_VALUE` sentinel; Layer B enters exclusively via `layerBVerified`.
+     * - `CANDIDATE_TYPE_PREDICTION` (longer prefix completions such as `ログイン後` for `ろぐいん`)
+     *   is excluded so prefix predictions can never displace exact-length conversions at Rank #1;
+     *   incomplete typo+tail rescues enter via `TAIL_PREDICTION` (`CANDIDATE_TYPE_CONVERSION`).
+     * - `CANDIDATE_TYPE_KATAKANA` / `CANDIDATE_TYPE_KANA_LITERAL`: `CandidateDisplayMerger` rewrites
+     *   real Viterbi katakana conversions (`ログイン`, `シンク`, `フルート`, `パソコン`) to
+     *   `CANDIDATE_TYPE_KATAKANA` while preserving their real Viterbi score & POS IDs. We MUST include
+     *   those real conversions and exclude ONLY synthetic `score == 6000 && leftId == null && rightId == null`
+     *   fallback echoes (`hirakanaAndKana`).
+     */
+    private val ELIGIBLE_POOL_TYPES: Set<Byte> = setOf(
+        CANDIDATE_TYPE_CONVERSION,
+        CANDIDATE_TYPE_EXACT_DICTIONARY,
+        CANDIDATE_TYPE_KANA_LITERAL,
+        CANDIDATE_TYPE_KATAKANA,
+        CANDIDATE_TYPE_READING_CORRECTION,
+        CANDIDATE_TYPE_USER_DICTIONARY,
+        CANDIDATE_TYPE_LEARNED_DICTIONARY,
+        CANDIDATE_TYPE_USER_TEMPLATE,
+        CANDIDATE_TYPE_TEXT_MACRO,
+    )
+
+    private fun isSyntheticKanaEcho(cand: Candidate): Boolean =
+        (cand.type == CANDIDATE_TYPE_KANA_LITERAL || cand.type == CANDIDATE_TYPE_KATAKANA) &&
+            cand.score == SYNTHETIC_KANA_ECHO_SCORE &&
+            cand.leftId == null &&
+            cand.rightId == null
+
+    fun buildPool(
+        rawInput: String,
+        layerACandidates: List<Candidate>,
+        layerBVerified: List<ViterbiCorrectionVerifier.VerifiedCandidate> = emptyList(),
+        maxPoolSize: Int = MAX_POOL_SIZE,
+        maxPerBucket: Int = MAX_PER_BUCKET,
+        beamCandidates: List<Candidate> = emptyList(),
+    ): List<RerankCandidateInput> {
+        if (rawInput.isEmpty() || maxPoolSize <= 0) return emptyList()
+
+        val eligibleLayerA = layerACandidates.filter { cand ->
+            cand.type in ELIGIBLE_POOL_TYPES &&
+                !isSyntheticKanaEcho(cand) &&
+                cand.string.isNotBlank()
+        }
+        val allLayerABase = eligibleLayerA
+            .filter { (it.correctionMask and ConversionCorrection.TAIL_PREDICTION) == 0 }
+        val incumbentBase = allLayerABase.firstOrNull()
+        val incumbentBaseIsClean = incumbentBase != null && incumbentBase.correctionMask == 0
+        val maxEligibleTailScore = if (incumbentBaseIsClean) {
+            incumbentBase!!.score + JointCandidateFusion.DEFAULT_CLEAN_TYPO_MAX_VITERBI_EXCESS
+        } else {
+            Int.MAX_VALUE
+        }
+        val allLayerATail = eligibleLayerA
+            .filter { cand ->
+                (cand.correctionMask and ConversionCorrection.TAIL_PREDICTION) != 0 &&
+                    cand.score <= maxEligibleTailScore
+            }
+        val layerB = layerBVerified
+            .filter { it.candidate.string.isNotBlank() }
+            .take(maxPerBucket)
+
+        val bySurface = LinkedHashMap<String, RerankCandidateInput>(maxPoolSize * 2)
+        val skeletonCounts = HashMap<String, Int>(maxPoolSize * 2)
+        val deferredVariants = ArrayList<RerankCandidateInput>(maxPoolSize * 2)
+
+        fun offer(item: RerankCandidateInput, enforceDiversity: Boolean): Boolean {
+            val existing = bySurface[item.surface]
+            if (existing == null) {
+                if (bySurface.size >= maxPoolSize) return false
+                val skel = orthographySkeleton(item.surface)
+                if (enforceDiversity && !item.isUserOrLearnedExact && !item.isStandaloneUnigram) {
+                    val count = skeletonCounts[skel] ?: 0
+                    if (count >= MAX_PER_SKELETON_DIVERSE_PASS) {
+                        deferredVariants.add(item)
+                        return false
+                    }
+                }
+                bySurface[item.surface] = item
+                skeletonCounts[skel] = (skeletonCounts[skel] ?: 0) + 1
+                return true
+            } else {
+                val mergedProtected = existing.isUserOrLearnedExact || item.isUserOrLearnedExact
+                val mergedStandalone = existing.isStandaloneUnigram || item.isStandaloneUnigram
+                val preferNew = item.viterbiCost < existing.viterbiCost && !existing.isUserOrLearnedExact
+                bySurface[item.surface] = if (preferNew) {
+                    item.copy(
+                        isUserOrLearnedExact = mergedProtected,
+                        isStandaloneUnigram = mergedStandalone,
+                    )
+                } else {
+                    existing.copy(
+                        isUserOrLearnedExact = mergedProtected,
+                        isStandaloneUnigram = mergedStandalone,
+                    )
+                }
+                return false
+            }
+        }
+
+        // Pass 1: guaranteed per-bucket quota of semantically diverse candidates (up to maxPerBucket each).
+        var baseAdded = 0
+        for (cand in allLayerABase) {
+            if (baseAdded >= maxPerBucket || bySurface.size >= maxPoolSize) break
+            if (offer(fromLayerACandidate(rawInput, cand, CandidatePoolBucket.LAYER_A_BASE), enforceDiversity = true)) {
+                baseAdded++
+            }
+        }
+        var tailAdded = 0
+        for (cand in allLayerATail) {
+            if (tailAdded >= maxPerBucket || bySurface.size >= maxPoolSize) break
+            if (offer(fromLayerACandidate(rawInput, cand, CandidatePoolBucket.LAYER_A_TAIL_PREDICTION), enforceDiversity = true)) {
+                tailAdded++
+            }
+        }
+        for (vc in layerB) {
+            offer(fromLayerBVerified(rawInput, vc), enforceDiversity = true)
+        }
+        // Admit Phase 1b Nazuna chunk-beam candidates (preserving exact correctionMask bucket so
+        // JointCandidateFusion enforces identical clean-input & typo-channel safeguards).
+        var beamAdded = 0
+        for (cand in beamCandidates) {
+            if (beamAdded >= maxPerBucket || bySurface.size >= maxPoolSize) break
+            if (cand.string.isBlank()) continue
+            val isTail = (cand.correctionMask and ConversionCorrection.TAIL_PREDICTION) != 0
+            val bucket = if (isTail) {
+                CandidatePoolBucket.LAYER_A_TAIL_PREDICTION
+            } else {
+                CandidatePoolBucket.LAYER_A_BASE
+            }
+            if (offer(fromLayerACandidate(rawInput, cand, bucket), enforceDiversity = true)) {
+                beamAdded++
+            }
+        }
+
+        // Pass 2: fill remaining capacity with additional diverse Layer A tail & base candidates.
+        if (bySurface.size < maxPoolSize) {
+            val maxExtra = maxOf(allLayerATail.size, allLayerABase.size)
+            for (i in 0 until maxExtra) {
+                if (bySurface.size >= maxPoolSize) break
+                if (i < allLayerATail.size) {
+                    val cand = allLayerATail[i]
+                    if (cand.string !in bySurface) {
+                        offer(fromLayerACandidate(rawInput, cand, CandidatePoolBucket.LAYER_A_TAIL_PREDICTION), enforceDiversity = true)
+                    }
+                }
+                if (bySurface.size >= maxPoolSize) break
+                if (i < allLayerABase.size) {
+                    val cand = allLayerABase[i]
+                    if (cand.string !in bySurface) {
+                        offer(fromLayerACandidate(rawInput, cand, CandidatePoolBucket.LAYER_A_BASE), enforceDiversity = true)
+                    }
+                }
+            }
+        }
+
+        // Pass 3: if capacity remains, re-admit deferred orthography/tense variants (`良い`/`いい`,
+        // `友達`/`友だち`, `〜ました`/`〜ます`) so Layer C can still apply style preferences.
+        if (bySurface.size < maxPoolSize) {
+            for (item in deferredVariants) {
+                if (bySurface.size >= maxPoolSize) break
+                offer(item, enforceDiversity = false)
+            }
+        }
+
+        return ArrayList(bySurface.values)
+    }
+
+    /**
+     * Places [rerankedPool] at the head of the candidate list while preserving every other
+     * candidate from [originalCandidates] in its original order (deduplicating by surface string).
+     */
+    fun mergeRerankedWithRemainder(
+        rerankedPool: List<Candidate>,
+        originalCandidates: List<Candidate>,
+    ): List<Candidate> {
+        if (rerankedPool.isEmpty()) return originalCandidates
+        val seen = HashSet<String>(rerankedPool.size + originalCandidates.size)
+        val out = ArrayList<Candidate>(rerankedPool.size + originalCandidates.size)
+        for (c in rerankedPool) {
+            if (seen.add(c.string)) out.add(c)
+        }
+        for (c in originalCandidates) {
+            if (seen.add(c.string)) out.add(c)
+        }
+        return out
+    }
+
+    /**
+     * Merges Layer C reranked candidates with the remainder, applies numeral-counter orthography
+     * preferences, and optionally re-applies [ExactInputCandidatePromotionPolicy] so whole-input
+     * literal-kana policies (e.g. `はい`) are not overridden by weak contextual reranking.
+     *
+     * Exact-input promotion is skipped when:
+     * - [applyExactInputPromotion] is `false` (e.g. multi-segment bunsetsu conversion),
+     * - [hasRightContext] is `true` (mid-sentence editing where right context such as `が痛い`
+     *   supports contextual kanji like `肺`), or
+     * - [originalCandidates] already ranked a non-protected candidate ahead of [reading]
+     *   (e.g. user-saved candidate order overrides or bigram context promotion).
+     */
+    fun finalizeRerankedCandidates(
+        reading: String,
+        rerankedPool: List<Candidate>,
+        originalCandidates: List<Candidate>,
+        preferKanjiNumerals: Boolean = false,
+        applyExactInputPromotion: Boolean = true,
+        hasRightContext: Boolean = false,
+        bigramContextBonuses: Map<String, Int> = emptyMap(),
+    ): List<Candidate> {
+        val merged = mergeRerankedWithRemainder(rerankedPool, originalCandidates)
+        val orthographyOrdered = NumeralCounterOrthography.applyPreferenceOrder(
+            candidates = merged,
+            reading = reading,
+            preferKanji = preferKanjiNumerals,
+        )
+        val promoted = if (
+            applyExactInputPromotion &&
+            !hasRightContext &&
+            wasExactInputAheadOfNonProtected(reading, originalCandidates)
+        ) {
+            ExactInputCandidatePromotionPolicy.promote(
+                input = reading,
+                candidates = orthographyOrdered,
+            )
+        } else {
+            orthographyOrdered
+        }
+        return if (bigramContextBonuses.isNotEmpty()) {
+            BigramContextReranker.preserveBoostedOrderAfterRerank(
+                input = reading,
+                candidates = promoted,
+                contextBonuses = bigramContextBonuses,
+            )
+        } else {
+            promoted
+        }
+    }
+
+    private fun wasExactInputAheadOfNonProtected(
+        reading: String,
+        originalCandidates: List<Candidate>,
+    ): Boolean {
+        if (originalCandidates.isEmpty()) return true
+        val exactIndex = originalCandidates.indexOfFirst { it.string == reading }
+        if (exactIndex < 0) return true
+        for (i in 0 until exactIndex) {
+            if (!ExactInputCandidatePromotionPolicy.isUserPrioritized(originalCandidates[i])) {
+                return false
+            }
+        }
+        return true
+    }
+
+    private fun fromLayerACandidate(
+        rawInput: String,
+        cand: Candidate,
+        bucket: CandidatePoolBucket,
+    ): RerankCandidateInput {
+        val reading = cand.yomi?.takeIf { it.isNotEmpty() } ?: rawInput
+        val isTail = (cand.correctionMask and ConversionCorrection.TAIL_PREDICTION) != 0
+        val extraChars = if (isTail) (reading.length - rawInput.length).coerceAtLeast(0) else 0
+        val isProtected = KanaTypoUserProtection.isProtectedCandidate(cand) &&
+            (cand.length.toInt() == rawInput.length || cand.yomi == rawInput)
+        return RerankCandidateInput(
+            candidate = cand,
+            surface = cand.string,
+            reading = reading,
+            viterbiCost = cand.score,
+            typoChannelCost = estimateLayerATypoChannelCost(rawInput, reading, cand.correctionMask, extraChars),
+            predictedExtraChars = extraChars,
+            isUserOrLearnedExact = isProtected,
+            isStandaloneUnigram = cand.standaloneUnigramMatched,
+            sourceBucket = bucket,
+        )
+    }
+
+    private fun fromLayerBVerified(
+        rawInput: String,
+        vc: ViterbiCorrectionVerifier.VerifiedCandidate,
+    ): RerankCandidateInput {
+        val rc = vc.readingCandidate
+        val reading = rc.reading.ifEmpty { rawInput }
+        val isTail = (vc.candidate.correctionMask and ConversionCorrection.TAIL_PREDICTION) != 0
+        val extraChars = if (isTail) (reading.length - rawInput.length).coerceAtLeast(0) else 0
+        val confPenalty = (1.0f - rc.confidence.coerceIn(0f, 1f)) * 1.5f
+        val editCost = rc.editCount.coerceAtLeast(1) * 0.55f
+        val spatialDiscount = if (rc.viaSpatialRescue) 0.5f else 1.0f
+        // Layer B evaluates Viterbi on a rewritten reading with typo correction OFF, so add an
+        // explicit edit-distance offset to put its Viterbi cost on the same scale as Layer A.
+        val calibratedViterbi = vc.viterbiScore + rc.editCount.coerceAtLeast(1) * 1800
+        return RerankCandidateInput(
+            candidate = vc.candidate,
+            surface = vc.candidate.string,
+            reading = reading,
+            viterbiCost = calibratedViterbi,
+            typoChannelCost = (editCost + confPenalty) * spatialDiscount,
+            predictedExtraChars = extraChars,
+            isUserOrLearnedExact = false,
+            isStandaloneUnigram = false,
+            sourceBucket = CandidatePoolBucket.LAYER_B_NEURAL,
+        )
+    }
+
+    private fun estimateLayerATypoChannelCost(
+        rawInput: String,
+        reading: String,
+        correctionMask: Int,
+        extraChars: Int,
+    ): Float {
+        val hasOmission = (correctionMask and ConversionCorrection.OMISSION) != 0
+        val hasFlick = (correctionMask and ConversionCorrection.JAPANESE_FLICK) != 0
+        if (!hasOmission && !hasFlick) return 0f
+
+        val compareLen = minOf(rawInput.length, (reading.length - extraChars).coerceAtLeast(0))
+        var diffs = 0
+        for (i in 0 until compareLen) {
+            if (rawInput[i] != reading[i]) diffs++
+        }
+        val effectiveDiffs = diffs.coerceAtLeast(1)
+        val unitWeight = when {
+            hasFlick && hasOmission -> 0.60f
+            hasFlick -> 0.75f
+            else -> 0.40f
+        }
+        return (effectiveDiffs * unitWeight).coerceAtMost(3.5f)
+    }
+}

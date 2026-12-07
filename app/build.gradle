@@ -1,3 +1,18 @@
+import groovy.json.JsonSlurper
+import javax.inject.Inject
+import org.gradle.process.ExecOperations
+
+import com.android.build.api.artifact.SingleArtifact
+import com.android.build.gradle.internal.tasks.ExtractNativeDebugMetadataTask
+
+buildscript {
+    repositories { mavenCentral() }
+    dependencies {
+        classpath 'org.tukaani:xz:1.12'
+        classpath 'com.github.luben:zstd-jni:1.5.7-29'
+    }
+}
+
 plugins {
     id 'com.android.application'
     id 'com.google.dagger.hilt.android'
@@ -5,9 +20,39 @@ plugins {
     id "androidx.navigation.safeargs.kotlin"
 }
 
+def zstdJniVersion = '1.5.7-29'
+def generatedDictionaryAssets = layout.buildDirectory.dir("generated/bundledDictionary/assets")
+
+// Full JVM tests load this host library through KanaTypoNativeEngine's Robolectric fallback.
+if (System.getProperty('os.name') == 'Linux') {
+    def hostLibrary = layout.buildDirectory.file('host-native/libkana_typo_neon.so')
+    def buildKanaTypoHost = tasks.register('buildKanaTypoHost', Exec) {
+        def cpp = file('src/main/cpp')
+        def jni = new File(System.getProperty('java.home'), 'include')
+        def engine = new File(cpp, 'kana_typo_neon.cpp')
+        def bridge = new File(cpp, 'kana_typo_jni.cpp')
+        inputs.files(engine, bridge, new File(cpp, 'kana_typo_neon.h'),
+            new File(jni, 'jni.h'), new File(jni, 'linux/jni_md.h'))
+        // This library runs only on the compiling host. Include its ISA in the task inputs.
+        inputs.property('hostCompilerTarget', providers.exec {
+            commandLine 'c++', '-march=native', '-dM', '-E', '-x', 'c++', '/dev/null'
+        }.standardOutput.asText)
+        outputs.file(hostLibrary)
+        commandLine 'c++', '-std=c++17', '-O3', '-march=native', '-ffast-math', '-DNDEBUG', '-fPIC', '-fvisibility=hidden', '-shared',
+            "-I${jni}", "-I${jni}/linux", engine, bridge, '-o', hostLibrary.get().asFile
+    }
+    tasks.withType(Test).configureEach {
+        if (name.startsWith('testFull') && name.endsWith('UnitTest')) {
+            inputs.files(buildKanaTypoHost)
+        }
+    }
+}
+
 android {
     namespace 'com.kazumaproject.markdownhelperkeyboard'
     compileSdk = 37
+    // Match :zenz so native stripping and symbol extraction use an installed NDK.
+    ndkVersion "29.0.14206865"
 
     def localProperties = new Properties()
     def localPropertiesFile = rootProject.file("local.properties")
@@ -30,9 +75,22 @@ android {
         applicationId "com.kazumaproject.markdownhelperkeyboard"
         minSdk 24
         targetSdk 37
-        versionCode 826
-        versionName "1.7.133"
+        versionCode 918
+        versionName "1.7.175"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+
+        externalNativeBuild {
+            cmake {
+                cppFlags "-std=c++17"
+            }
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path file("src/main/cpp/CMakeLists.txt")
+            version "3.22.1"
+        }
     }
 
     dependenciesInfo {
@@ -151,21 +209,42 @@ android {
         unitTests {
             includeAndroidResources = true
             all {
-                maxHeapSize = '2g'
+                maxHeapSize = '4g'
                 inputs.file(rootProject.file("tools/classified-dictionaries/distribution-manifest.json"))
+                def fixtureRoot = providers.gradleProperty('classifiedFixtureRoot').orNull
+                if (fixtureRoot != null) {
+                    systemProperty 'classifiedFixtureRoot', fixtureRoot
+                    outputs.upToDateWhen { false }
+                }
+                [
+                    'sumire.bench.enable', 'sumire.bench.tier2', 'sumire.bench.dir',
+                    'sumire.bench.reportDir', 'sumire.bench.mode', 'sumire.bench.candidateDir',
+                    'sumire.suited.enable', 'sumire.suited.file', 'sumire.suited.out', 'sumire.suited.tag',
+                    'sumire.reranker.gguf', 'sumire.reranker.style', 'sumire.reranker.mode', 'sumire.reranker.alpha',
+                ].each { key ->
+                    def val = providers.systemProperty(key).orNull
+                    if (val != null) {
+                        systemProperty key, val
+                        outputs.upToDateWhen { false }
+                    }
+                }
             }
         }
     }
 
     androidResources {
-        // These assets are already compact binary images. Keeping them stored lets
-        // Android read them directly instead of inflating them on the IME's cold path.
-        noCompress += ['kdict', 'compact', 'index']
+        // Debug assets remain directly mappable. Release assets are already compressed
+        // and mapped through verified private copies.
+        noCompress += ['kdict', 'reading.compact', 'word.compact', 'token.compact',
+            'english.lookup.index', 'erol', 'xz', 'zst', 'onnx', 'gguf']
     }
+
+    def generatedNazunaAssetsDir = layout.buildDirectory.dir("generated/assets/nazunaModel/full")
 
     sourceSets {
         main.assets.srcDir(layout.buildDirectory.dir("generated/compactConnectionMatrix/assets").get().asFile)
-        main.assets.srcDir(layout.buildDirectory.dir("generated/compactSystemDictionary/assets").get().asFile)
+        main.assets.srcDir(generatedDictionaryAssets.get().asFile)
+        full.assets.srcDir(generatedNazunaAssetsDir.get().asFile)
     }
 
     applicationVariants.configureEach { variant ->
@@ -200,6 +279,281 @@ android {
         }
     }
 
+}
+
+abstract class BuildZstdAndroidLibraries extends DefaultTask {
+    @Input
+    abstract Property<String> getZstdVersion()
+
+    @PathSensitive(PathSensitivity.NONE)
+    @InputFile
+    abstract RegularFileProperty getBuilderScript()
+
+    @PathSensitive(PathSensitivity.NONE)
+    @InputFile
+    abstract RegularFileProperty getNdkRevision()
+
+    @PathSensitive(PathSensitivity.NONE)
+    @InputFile
+    abstract RegularFileProperty getCmakeRevision()
+
+    @OutputDirectory
+    abstract DirectoryProperty getJniLibraries()
+
+    @Inject
+    protected abstract ExecOperations getExecOperations()
+
+    @Inject
+    protected abstract FileSystemOperations getFileSystemOperations()
+
+    @TaskAction
+    void compile() {
+        def builtLibraries = new File(temporaryDir, 'jni')
+        fileSystemOperations.delete { delete(builtLibraries) }
+        execOperations.exec {
+            commandLine 'python3', builderScript.get().asFile.absolutePath,
+                '--version', zstdVersion.get(),
+                '--ndk', ndkRevision.get().asFile.parent,
+                '--cmake', cmakeRevision.get().asFile.parent,
+                '--output', builtLibraries.absolutePath
+        }
+        fileSystemOperations.sync {
+            from(builtLibraries)
+            into(jniLibraries.get().asFile)
+        }
+    }
+}
+
+abstract class GenerateDictionaryLicenseAssets extends DefaultTask {
+    @InputFiles
+    @PathSensitive(PathSensitivity.RELATIVE)
+    abstract ConfigurableFileCollection getLicenseInputs()
+
+    @Internal
+    abstract DirectoryProperty getRepositoryDirectory()
+
+    @OutputDirectory
+    abstract DirectoryProperty getOutputDirectory()
+
+    @Inject
+    protected abstract ExecOperations getExecOperations()
+
+    @TaskAction
+    void generate() {
+        execOperations.exec {
+            workingDir(repositoryDirectory.get().asFile)
+            commandLine('python3', 'tools/classified-dictionaries/prepare.py',
+                '--generate-license-assets', outputDirectory.get().asFile.absolutePath)
+        }
+    }
+}
+
+abstract class PackageRuntimeDictionaryAssets extends DefaultTask {
+    @InputDirectory
+    @PathSensitive(PathSensitivity.RELATIVE)
+    abstract DirectoryProperty getMergedAssets()
+
+    @Input
+    abstract Property<Boolean> getUseZstandard()
+
+    @Input
+    abstract Property<Boolean> getLiteEdition()
+
+    @OutputDirectory
+    abstract DirectoryProperty getPackagedAssets()
+
+    @Inject
+    protected abstract FileSystemOperations getFileSystemOperations()
+
+    // KEI2 keeps each 256-bit checkpoint and omits the per-byte rank table.
+    private static File sparseEnglishIndex(File dense, File tempDir) {
+        File sparse = new File(tempDir, 'english.lookup.index')
+        dense.withDataInputStream { input ->
+            sparse.withDataOutputStream { output ->
+                if (input.readInt() != 0x4B454931) throw new IOException("Expected KEI1 English index")
+                output.writeInt(0x4B454932)
+                4.times {
+                    output.writeInt(input.readInt()) // total set bits
+                    int blocks = input.readInt()
+                    output.writeInt(blocks)
+                    byte[] checkpoints = new byte[Math.multiplyExact(blocks, Integer.BYTES)]
+                    input.readFully(checkpoints)
+                    output.write(checkpoints)
+                    input.skipNBytes(input.readInt())
+                }
+                input.transferTo(output) // completion bounds
+            }
+        }
+        return sparse
+    }
+
+    // Character metadata is derived and verified by the glide reader when loading version 1.
+    private static void packGlideIndex(File source, File outputFile) {
+        source.withDataInputStream { input ->
+            outputFile.withDataOutputStream { output ->
+                if (input.readUTF() != 'QGIX' || input.readInt() != 1) throw new IOException("Expected QGIX v1")
+                output.writeUTF('QGIX')
+                output.writeInt(2)
+                int count = input.readInt()
+                output.writeInt(count)
+                count.times {
+                    output.writeUTF(input.readUTF())
+                    output.writeInt(input.readInt())
+                    input.skipNBytes(20)
+                }
+                if (input.read() != -1) throw new IOException("Unexpected glide index data")
+            }
+        }
+    }
+
+    @TaskAction
+    void filterAssets() {
+        fileSystemOperations.sync {
+            from(mergedAssets)
+            into(packagedAssets)
+            exclude('english/reading.dat.zip', 'english/word.dat', 'english/token.dat.zip')
+            exclude('system/tango.dat.zip', 'system/yomi.dat.zip', 'system/token.dat.zip')
+            exclude(
+                'connectionId.dat.zip',
+                'pos_table.dat',
+                'single_kanji/tango_singleKanji.dat', 'single_kanji/yomi_singleKanji.dat', 'single_kanji/token_singleKanji.dat',
+                'emoji/tango_emoji.dat', 'emoji/yomi_emoji.dat', 'emoji/token_emoji.dat',
+                'emoticon/tango_emoticon.dat', 'emoticon/yomi_emoticon.dat', 'emoticon/token_emoticon.dat',
+                'symbol/tango_symbol.dat', 'symbol/yomi_symbol.dat', 'symbol/token_symbol.dat',
+                'reading_correction/tango_reading_correction.dat', 'reading_correction/yomi_reading_correction.dat', 'reading_correction/token_reading_correction.dat',
+                'kotowaza/tango_kotowaza.dat', 'kotowaza/yomi_kotowaza.dat', 'kotowaza/token_kotowaza.dat',
+            )
+        }
+        if (liteEdition.get() && useZstandard.get()) {
+            def glidePath = 'english/qwerty_glide_index.dat'
+            PackageRuntimeDictionaryAssets.packGlideIndex(new File(mergedAssets.get().asFile, glidePath),
+                new File(packagedAssets.get().asFile, glidePath))
+        }
+        def records = [:]
+        ['system/system.compact.kdict', 'english/reading.compact', 'english/word.compact',
+            'english/token.compact', 'english/english.lookup.index', 'english/grammar/categories.erol'].each { path ->
+            def source = new File(packagedAssets.get().asFile, path)
+            boolean zstandard = useZstandard.get()
+            def digest = java.security.MessageDigest.getInstance('SHA-256')
+            def inputFile = liteEdition.get() && path == 'english/english.lookup.index'
+                ? PackageRuntimeDictionaryAssets.sparseEnglishIndex(source, temporaryDir) : source
+            inputFile.withInputStream { input ->
+                new java.security.DigestInputStream(input, digest).withCloseable { hashed ->
+                    new File(source.path + (zstandard ? '.zst' : '.xz')).withOutputStream { destination ->
+                        def compressor = zstandard
+                            ? new com.github.luben.zstd.ZstdOutputStream(destination, 19).setWindowLog(22)
+                            : new org.tukaani.xz.XZOutputStream(destination,
+                                new org.tukaani.xz.LZMA2Options(6), org.tukaani.xz.XZ.CHECK_CRC64)
+                        compressor.withCloseable { hashed.transferTo(it) }
+                    }
+                }
+            }
+            def record = [size: inputFile.length(), sha256: digest.digest().encodeHex().toString()]
+            if (zstandard) record.compression = 'zstd'
+            records[path] = record
+            if (!source.delete()) throw new GradleException("Could not remove uncompressed dictionary: $path")
+        }
+        new File(packagedAssets.get().asFile, 'dictionary-assets.json').text =
+            groovy.json.JsonOutput.toJson([version: 1, assets: records]) + '\n'
+    }
+}
+
+def dictionaryRepository = rootProject.layout.projectDirectory
+def dictionaryManifest = dictionaryRepository.file('tools/classified-dictionaries/distribution-manifest.json')
+def bundledDictionaryAssets = providers.fileContents(dictionaryManifest).asText.map { text ->
+    def manifest = new JsonSlurper().parseText(text)
+    (manifest.assets.keySet() + manifest.englishDictionary.assets.keySet()).collect {
+        dictionaryRepository.file(it).asFile
+    }
+}
+
+def buildZstdAndroidLibraries = tasks.register('buildZstdAndroidLibraries', BuildZstdAndroidLibraries) {
+    zstdVersion.set(zstdJniVersion)
+    builderScript.set(rootProject.layout.projectDirectory.file('tools/release/build-zstd-android.py'))
+    ndkRevision.set(androidComponents.sdkComponents.ndkDirectory.map { it.file('source.properties') })
+    cmakeRevision.set(androidComponents.sdkComponents.sdkDirectory.map { it.file('cmake/3.22.1/source.properties') })
+    jniLibraries.set(layout.buildDirectory.dir('generated/zstd/jniLibs'))
+}
+
+androidComponents {
+    onVariants(selector().withFlavor("channel", "standard")) { variant ->
+        if (variant.buildType in ['release', 'releaseUnsigned', 'preview']) {
+            // Project JNI sources take precedence over the upstream AAR's pre-stripped copies.
+            // Keep the AAR for the matching Java bindings and let AGP strip the rebuilt libraries.
+            variant.sources.jniLibs.addGeneratedSourceDirectory(buildZstdAndroidLibraries) { it.jniLibraries }
+            variant.packaging.jniLibs.pickFirsts.add("**/libzstd-jni-${zstdJniVersion}.so".toString())
+        }
+    }
+    onVariants(selector().withFlavor("edition", "lite")) { variant ->
+        // Lite / F-Droid builds must not ship native AI / accelerator libraries.
+        variant.packaging.jniLibs.excludes.add("**/libkana_typo_neon.so")
+        variant.packaging.jniLibs.excludes.add("**/libconverter_native.so")
+    }
+    onVariants(selector().withFlavor("edition", "full")) { variant ->
+        // LiteRT-LM scans a filesystem directory for the Tensor dispatch library.
+        variant.packaging.jniLibs.useLegacyPackaging.set(true)
+        variant.packaging.jniLibs.useLegacyPackagingFromBundle.set(true)
+        if (variant.buildType in ['release', 'releaseUnsigned', 'preview']) {
+            // These vendor libraries ship without a symbol table. Running strip on them
+            // changes their size by a few bytes and makes AGP include duplicate .sym files.
+            variant.packaging.jniLibs.keepDebugSymbols.addAll([
+                '**/liblitertlm_jni.so',
+                '**/libLiteRtCompilerPlugin_google_tensor.so',
+                '**/libLiteRtDispatch_GoogleTensor.so',
+            ])
+        }
+    }
+    onVariants(selector().all()) { variant ->
+        if (variant.buildType in ['release', 'releaseUnsigned', 'preview']) {
+            def licenses = tasks.register("generate${variant.name.capitalize()}DictionaryLicenses", GenerateDictionaryLicenseAssets) {
+                repositoryDirectory.set(dictionaryRepository)
+                licenseInputs.from(rootProject.fileTree('tools/classified-dictionaries') {
+                    include 'prepare.py', 'license_docs.py', 'english_verb_forms.py',
+                        'distribution-manifest.json', 'category-provenance.json'
+                })
+                licenseInputs.from(bundledDictionaryAssets, fileTree('src/main/assets/licenses'))
+                licenseInputs.from(files('src/main/assets/categories/surface-overrides.json',
+                    'src/androidTest/assets/classified-expected-records.json',
+                    'src/androidTest/assets/english-reading-expected.json'))
+                outputDirectory.set(layout.buildDirectory.dir("generated/dictionaryLicenses/${variant.name}/assets"))
+            }
+            variant.sources.assets.addGeneratedSourceDirectory(licenses) { it.outputDirectory }
+            def compactAssets = tasks.register("package${variant.name.capitalize()}RuntimeDictionaryAssets",
+                PackageRuntimeDictionaryAssets) {
+                liteEdition.set(variant.productFlavors.any { it.first == 'edition' && it.second == 'lite' })
+                useZstandard.set(variant.productFlavors.any { it.first == 'channel' && it.second == 'standard' })
+            }
+            variant.artifacts.use(compactAssets)
+                .wiredWithDirectories({ it.mergedAssets }, { it.packagedAssets })
+                .toTransform(SingleArtifact.ASSETS.INSTANCE)
+        }
+    }
+}
+
+def ndkObjcopy = androidComponents.sdkComponents.ndkDirectory.map { ndk ->
+    def hosts = ndk.dir('toolchains/llvm/prebuilt').asFile.listFiles() ?: []
+    def tool = hosts.collectMany { host ->
+        [new File(host, 'bin/llvm-objcopy'), new File(host, 'bin/llvm-objcopy.exe')]
+    }.find { it.isFile() }
+    if (tool == null) throw new GradleException("llvm-objcopy was not found in the configured Android NDK")
+    tool
+}
+
+// AGP's SYMBOL_TABLE mode retains loadable sections. Its extraction task already
+// supplies the symbol table and build ID, so trim the executable bytes before bundling.
+tasks.withType(ExtractNativeDebugMetadataTask).configureEach {
+    inputs.file(ndkObjcopy).withPathSensitivity(PathSensitivity.NONE)
+    doLast { extraction ->
+        extraction.workerExecutor.await()
+        def objcopy = ndkObjcopy.get()
+        extraction.outputDir.asFile.get().eachFileRecurse(groovy.io.FileType.FILES) { symbol ->
+            if (symbol.name.endsWith('.sym')) {
+                extraction.execOperations.exec {
+                    commandLine(objcopy, '--only-keep-debug', symbol)
+                }
+            }
+        }
+    }
 }
 
 def bundledConnectionMatrixZip = file("src/main/assets/connectionId.dat.zip")
@@ -394,22 +748,18 @@ def bundledCoreDictionaryTriples = [
     [id: 5, zipped: false, tango: file("src/main/assets/reading_correction/tango_reading_correction.dat"), yomi: file("src/main/assets/reading_correction/yomi_reading_correction.dat"), token: file("src/main/assets/reading_correction/token_reading_correction.dat")],
     [id: 6, zipped: false, tango: file("src/main/assets/kotowaza/tango_kotowaza.dat"), yomi: file("src/main/assets/kotowaza/yomi_kotowaza.dat"), token: file("src/main/assets/kotowaza/token_kotowaza.dat")],
 ]
-def compactSystemDictionaryAsset = layout.buildDirectory.file(
-    "generated/compactSystemDictionary/assets/system/system.compact.kdict"
-)
+def compactSystemDictionaryAsset = generatedDictionaryAssets.map { it.file("system/system.compact.kdict") }
 def bundledEnglishReading = file("src/main/assets/english/reading.dat.zip")
 def bundledEnglishWord = file("src/main/assets/english/word.dat")
 def bundledEnglishToken = file("src/main/assets/english/token.dat.zip")
-def compactEnglishDictionaryAsset = layout.buildDirectory.file(
-    "generated/compactSystemDictionary/assets/english/english.compact.kdict"
-)
+def englishLookupIndexAsset = generatedDictionaryAssets.map { it.file("english/english.lookup.index") }
 
 tasks.register("generateCompactSystemDictionary") {
     inputs.files(
         bundledCoreDictionaryTriples.collectMany { [it.tango, it.yomi, it.token] } +
             [bundledPosTable, bundledEnglishReading, bundledEnglishWord, bundledEnglishToken]
     )
-    outputs.files(compactSystemDictionaryAsset, compactEnglishDictionaryAsset)
+    outputs.dir(generatedDictionaryAssets)
 
     doLast {
         def readObjects = { File source, boolean zipped, int objectCount ->
@@ -519,107 +869,242 @@ tasks.register("generateCompactSystemDictionary") {
             // that representation, not the desktop JVM BitSet's spare internal capacity.
             int bitSize = bitWords.length * Long.SIZE
             int bigBlockCount = (bitSize + 255).intdiv(256)
-            int smallBlockCount = (bitSize + 7).intdiv(8)
             int[] bigBlockRanks = new int[bigBlockCount]
-            byte[] smallBlockRanks = new byte[smallBlockCount]
             int rank = 0
-            for (int smallIndex = 0; smallIndex < smallBlockCount; smallIndex++) {
-                int bigIndex = smallIndex.intdiv(32)
-                if ((smallIndex & 31) == 0) {
-                    bigBlockRanks[bigIndex] = rank
+            for (int bigIndex = 0; bigIndex < bigBlockCount; bigIndex++) {
+                bigBlockRanks[bigIndex] = rank
+                int baseWord = bigIndex << 2
+                int endWord = Math.min(baseWord + 4, bitWords.length)
+                for (int w = baseWord; w < endWord; w++) {
+                    rank += Long.bitCount(bitWords[w])
                 }
-                smallBlockRanks[smallIndex] = (byte) (rank - bigBlockRanks[bigIndex])
-                int wordIndex = smallIndex.intdiv(8)
-                int shift = (smallIndex & 7) * 8
-                long byteBits = wordIndex < bitWords.length
-                    ? (bitWords[wordIndex] >>> shift) & 0xFFL
-                    : 0L
-                rank += Long.bitCount(byteBits)
             }
-            [totalOnes: rank, bigBlockRanks: bigBlockRanks, smallBlockRanks: smallBlockRanks]
+            [words: bitWords, totalOnes: rank, bigBlockRanks: bigBlockRanks]
+        }
+
+        def isIdentityTermIds = { int[] values ->
+            for (int i = 0; i < values.length; i++) {
+                if (values[i] != i + 1) return false
+            }
+            return true
+        }
+
+        def areYomiSiblingsSorted = { BitSet lbs, char[] labels ->
+            int bitLen = lbs.length()
+            int nodeId = 1
+            int runCount = 0
+            char prevChar = (char) 0
+            for (int bit = 2; bit < bitLen; bit++) {
+                if (lbs.get(bit)) {
+                    nodeId++
+                    if (nodeId >= labels.length) return false
+                    char ch = labels[nodeId]
+                    if (runCount > 0 && ch < prevChar) return false
+                    prevChar = ch
+                    runCount++
+                } else {
+                    runCount = 0
+                }
+            }
+            return true
         }
 
         def posTable = readObjects(bundledPosTable, false, 2)
+        short[] sharedLeftIds = (short[]) posTable[0]
+        short[] sharedRightIds = (short[]) posTable[1]
+        if (sharedLeftIds.length != sharedRightIds.length) {
+            throw new GradleException("POS table left/right length mismatch")
+        }
+
         def dictionaries = bundledCoreDictionaryTriples.collect { source ->
             def tango = readObjects(source.tango as File, source.zipped as boolean, 3)
             def yomi = readObjects(source.yomi as File, source.zipped as boolean, 4)
             def token = readObjects(source.token as File, source.zipped as boolean, 4)
+            int[] rawTermIds = (int[]) yomi[3]
+            boolean identityTerms = isIdentityTermIds(rawTermIds)
+            boolean sortedSiblings = areYomiSiblingsSorted((BitSet) yomi[0], (char[]) yomi[2])
+            int flags = (identityTerms ? 1 : 0) | (sortedSiblings ? 2 : 0)
             [
                 id: source.id,
+                flags: flags,
+                identityTerms: identityTerms,
+                termIdCount: rawTermIds.length,
                 tango: tango,
                 yomi: yomi,
                 token: token,
                 tangoLabels: packChars((char[]) tango[2]),
                 yomiLabels: packChars((char[]) yomi[2]),
-                termIds: packInts((int[]) yomi[3]),
+                termIds: identityTerms ? null : packInts(rawTermIds),
                 nodeIds: packInts((int[]) token[2]),
             ]
         }
 
         def destination = compactSystemDictionaryAsset.get().asFile
         destination.parentFile.mkdirs()
-        new DataOutputStream(new BufferedOutputStream(new FileOutputStream(destination))).withCloseable { output ->
-            def writeLongArray = { long[] values ->
-                output.writeInt(values.length)
-                for (long value : values) output.writeLong(value)
-            }
-            def writeShortArray = { short[] values ->
-                output.writeInt(values.length)
-                for (short value : values) output.writeShort(value)
-            }
-            def writeIntArray = { int[] values ->
-                output.writeInt(values.length)
-                for (int value : values) output.writeInt(value)
-            }
-            def writeByteArray = { byte[] values ->
-                output.writeInt(values.length)
-                output.write(values)
-            }
-            def writeBitSet = { BitSet value -> writeLongArray(value.toLongArray()) }
-            def writePackedInt = { packed ->
-                output.writeInt(packed.size as int)
-                output.writeInt(packed.minimum as int)
-                output.writeInt(packed.bitWidth as int)
-                writeLongArray((long[]) packed.words)
-            }
-            def writePackedChar = { packed ->
-                char[] alphabet = (char[]) packed.alphabet
-                output.writeInt(alphabet.length)
-                for (char value : alphabet) output.writeChar((int) value)
-                writePackedInt(packed.indices)
-            }
-            def writeSuccinctIndex = { BitSet bitSet ->
-                def index = buildSuccinctIndex(bitSet)
-                output.writeInt(index.totalOnes as int)
-                writeIntArray((int[]) index.bigBlockRanks)
-                writeByteArray((byte[]) index.smallBlockRanks)
-            }
 
-            output.writeInt(0x4B445331) // KDS1
-            output.writeInt(3)
-            output.writeInt(dictionaries.size())
-            dictionaries.each { dictionary ->
-                def tango = dictionary.tango
-                def yomi = dictionary.yomi
-                def token = dictionary.token
-                output.writeInt(dictionary.id as int)
-                writeBitSet((BitSet) tango[0])
-                writeBitSet((BitSet) tango[1])
-                writePackedChar(dictionary.tangoLabels)
-                writeBitSet((BitSet) yomi[0])
-                writeBitSet((BitSet) yomi[1])
-                writePackedChar(dictionary.yomiLabels)
-                writePackedInt(dictionary.termIds)
-                writeShortArray((short[]) token[0])
-                writeShortArray((short[]) token[1])
-                writePackedInt(dictionary.nodeIds)
-                writeBitSet((BitSet) token[3])
-                writeShortArray((short[]) posTable[0])
-                writeShortArray((short[]) posTable[1])
-                writeSuccinctIndex((BitSet) yomi[0])
-                writeSuccinctIndex((BitSet) yomi[1])
-                writeSuccinctIndex((BitSet) token[3])
-                writeSuccinctIndex((BitSet) tango[0])
+        // KDS2 writer helpers (Little-Endian, 8-byte aligned sections for zero-copy C++ mmap).
+        def makeLeBuffer = {
+            def baos = new ByteArrayOutputStream()
+            def tmp4 = java.nio.ByteBuffer.allocate(4).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            def writeIntLE = { int v ->
+                tmp4.clear()
+                tmp4.putInt(v)
+                baos.write(tmp4.array(), 0, 4)
+            }
+            def align8 = {
+                int rem = baos.size() & 7
+                if (rem != 0) {
+                    int pad = 8 - rem
+                    for (int p = 0; p < pad; p++) baos.write(0)
+                }
+            }
+            def writeLongArrayRaw = { long[] values ->
+                if (values.length > 0) {
+                    def buf = java.nio.ByteBuffer.allocate(values.length * 8).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                    buf.asLongBuffer().put(values)
+                    baos.write(buf.array())
+                }
+            }
+            def writeIntArrayRaw = { int[] values ->
+                if (values.length > 0) {
+                    def buf = java.nio.ByteBuffer.allocate(values.length * 4).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                    buf.asIntBuffer().put(values)
+                    baos.write(buf.array())
+                }
+            }
+            def writeShortArrayRaw = { short[] values ->
+                if (values.length > 0) {
+                    def buf = java.nio.ByteBuffer.allocate(values.length * 2).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                    buf.asShortBuffer().put(values)
+                    baos.write(buf.array())
+                }
+            }
+            def writeCharArrayRaw = { char[] values ->
+                if (values.length > 0) {
+                    def buf = java.nio.ByteBuffer.allocate(values.length * 2).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                    buf.asCharBuffer().put(values)
+                    baos.write(buf.array())
+                }
+            }
+            def writeSuccinctSection = { BitSet bitSet ->
+                def index = buildSuccinctIndex(bitSet)
+                long[] words = (long[]) index.words
+                int[] bigRanks = (int[]) index.bigBlockRanks
+                writeIntLE(words.length)
+                writeIntLE(index.totalOnes as int)
+                writeIntLE(bigRanks.length)
+                writeIntLE(0)
+                writeLongArrayRaw(words)
+                writeIntArrayRaw(bigRanks)
+                align8()
+            }
+            def writePackedIntSection = { packed ->
+                long[] words = (long[]) packed.words
+                writeIntLE(packed.size as int)
+                writeIntLE(packed.minimum as int)
+                writeIntLE(packed.bitWidth as int)
+                writeIntLE(words.length)
+                writeLongArrayRaw(words)
+            }
+            def writePackedCharSection = { packed ->
+                char[] alphabet = (char[]) packed.alphabet
+                def indices = packed.indices
+                long[] words = (long[]) indices.words
+                writeIntLE(alphabet.length)
+                writeIntLE(indices.size as int)
+                writeIntLE(indices.minimum as int)
+                writeIntLE(indices.bitWidth as int)
+                writeIntLE(words.length)
+                writeIntLE(0)
+                writeCharArrayRaw(alphabet)
+                align8()
+                writeLongArrayRaw(words)
+            }
+            def writeShortArraySection = { short[] values ->
+                writeIntLE(values.length)
+                writeIntLE(0)
+                writeShortArrayRaw(values)
+                align8()
+            }
+            [
+                baos: baos,
+                writeIntLE: writeIntLE,
+                align8: align8,
+                writeShortArrayRaw: writeShortArrayRaw,
+                writeSuccinctSection: writeSuccinctSection,
+                writePackedIntSection: writePackedIntSection,
+                writePackedCharSection: writePackedCharSection,
+                writeShortArraySection: writeShortArraySection,
+            ]
+        }
+
+        // Encode each dictionary section independently first so directory offsets are exact.
+        def encodedSections = dictionaries.collect { dictionary ->
+            def w = makeLeBuffer()
+            def tango = dictionary.tango
+            def yomi = dictionary.yomi
+            def token = dictionary.token
+            w.writeSuccinctSection((BitSet) tango[0])
+            w.writePackedCharSection(dictionary.tangoLabels)
+            w.writeSuccinctSection((BitSet) yomi[0])
+            w.writeSuccinctSection((BitSet) yomi[1])
+            w.writePackedCharSection(dictionary.yomiLabels)
+            if (dictionary.identityTerms) {
+                w.writeIntLE(dictionary.termIdCount as int)
+                w.writeIntLE(0)
+            } else {
+                w.writePackedIntSection(dictionary.termIds)
+            }
+            w.writeSuccinctSection((BitSet) token[3])
+            w.writeShortArraySection((short[]) token[0])
+            w.writeShortArraySection((short[]) token[1])
+            w.writePackedIntSection(dictionary.nodeIds)
+            w.align8()
+            [id: dictionary.id as int, flags: dictionary.flags as int, bytes: w.baos.toByteArray()]
+        }
+
+        def posBuf = makeLeBuffer()
+        int posLeftRel = 0
+        posBuf.writeShortArrayRaw(sharedLeftIds)
+        posBuf.align8()
+        int posRightRel = posBuf.baos.size()
+        posBuf.writeShortArrayRaw(sharedRightIds)
+        posBuf.align8()
+        byte[] posBytes = posBuf.baos.toByteArray()
+
+        int headerAndDirSize = 24 + encodedSections.size() * 16
+        int alignedHeaderAndDir = (headerAndDirSize + 7) & ~7
+        int posLeftOffset = alignedHeaderAndDir + posLeftRel
+        int posRightOffset = alignedHeaderAndDir + posRightRel
+        int cursorOffset = alignedHeaderAndDir + posBytes.length
+
+        def dirEntries = encodedSections.collect { sec ->
+            int off = cursorOffset
+            int len = ((byte[]) sec.bytes).length
+            cursorOffset += len
+            [id: sec.id, flags: sec.flags, offset: off, length: len]
+        }
+
+        def headerBuf = makeLeBuffer()
+        headerBuf.baos.write([(byte) 0x4B, (byte) 0x44, (byte) 0x53, (byte) 0x32] as byte[]) // KDS2
+        headerBuf.writeIntLE(4)
+        headerBuf.writeIntLE(encodedSections.size())
+        headerBuf.writeIntLE(sharedLeftIds.length)
+        headerBuf.writeIntLE(posLeftOffset)
+        headerBuf.writeIntLE(posRightOffset)
+        dirEntries.each { entry ->
+            headerBuf.writeIntLE(entry.id as int)
+            headerBuf.writeIntLE(entry.flags as int)
+            headerBuf.writeIntLE(entry.offset as int)
+            headerBuf.writeIntLE(entry.length as int)
+        }
+        headerBuf.align8()
+
+        new BufferedOutputStream(new FileOutputStream(destination)).withCloseable { output ->
+            output.write(headerBuf.baos.toByteArray())
+            output.write(posBytes)
+            encodedSections.each { sec ->
+                output.write((byte[]) sec.bytes)
             }
         }
         if (destination.length() <= 0L) {
@@ -629,13 +1114,141 @@ tasks.register("generateCompactSystemDictionary") {
         def englishReading = readObjects(bundledEnglishReading, true, 4)
         def englishWord = readObjects(bundledEnglishWord, false, 3)
         def englishToken = readObjects(bundledEnglishToken, true, 3)
-        def englishDestination = compactEnglishDictionaryAsset.get().asFile
+        // Store the runtime arrays in mappable APK assets for bulk reads.
+        def englishDirectory = generatedDictionaryAssets.get().dir("english").asFile
+        englishDirectory.mkdirs()
+        def writeArray = { DataOutputStream output, int count, int width, Closure fill ->
+            def bytes = java.nio.ByteBuffer.allocate(count * width)
+            fill(bytes)
+            output.writeInt(count)
+            output.write(bytes.array())
+        }
+        def writeBitSet = { DataOutputStream output, BitSet value ->
+            long[] words = value.toLongArray()
+            writeArray(output, words.length, Long.BYTES) { it.asLongBuffer().put(words) }
+        }
+        def writeEntries = { String filename, int magic, Closure write ->
+            new DataOutputStream(new BufferedOutputStream(new FileOutputStream(new File(englishDirectory, filename)))).withCloseable { output ->
+                output.writeInt(magic)
+                write(output)
+            }
+        }
+        // English tries use a small alphabet. Store one-byte alphabet indices,
+        // then restore the same CharArray at load time. Larger alphabets keep UTF-16.
+        def writeLabels = { DataOutputStream output, char[] labels ->
+            char[] alphabet = new String(labels).chars().distinct().sorted().toArray()
+                .collect { (char) it } as char[]
+            if (alphabet.length == 0 || alphabet.length > 256) {
+                output.writeInt(0)
+                writeArray(output, labels.length, Character.BYTES) { it.asCharBuffer().put(labels) }
+            } else {
+                writeArray(output, alphabet.length, Character.BYTES) { it.asCharBuffer().put(alphabet) }
+                byte[] indexByChar = new byte[Character.MAX_VALUE + 1]
+                for (int index = 0; index < alphabet.length; index++) {
+                    indexByChar[(int) alphabet[index]] = (byte) index
+                }
+                byte[] indices = new byte[labels.length]
+                for (int index = 0; index < labels.length; index++) {
+                    indices[index] = indexByChar[(int) labels[index]]
+                }
+                output.writeInt(indices.length)
+                output.write(indices)
+            }
+        }
+        writeEntries("reading.compact", 0x4B455232) { output -> // KER2
+            writeBitSet(output, englishReading[0] as BitSet)
+            writeBitSet(output, englishReading[1] as BitSet)
+            char[] labels = englishReading[2] as char[]
+            int[] termIds = englishReading[3] as int[]
+            writeLabels(output, labels)
+            writeArray(output, termIds.length, Integer.BYTES) { it.asIntBuffer().put(termIds) }
+        }
+        writeEntries("word.compact", 0x4B455732) { output -> // KEW2
+            writeBitSet(output, englishWord[0] as BitSet)
+            writeBitSet(output, englishWord[1] as BitSet)
+            char[] labels = englishWord[2] as char[]
+            writeLabels(output, labels)
+        }
+        writeEntries("token.compact", 0x4B455431) { output -> // KET1
+            short[] costs = englishToken[0] as short[]
+            int[] nodeIds = englishToken[1] as int[]
+            writeArray(output, costs.length, Short.BYTES) { it.asShortBuffer().put(costs) }
+            writeArray(output, nodeIds.length, Integer.BYTES) { it.asIntBuffer().put(nodeIds) }
+            writeBitSet(output, englishToken[2] as BitSet)
+        }
+
+        // Lower bounds for completion ranking in each reading subtree. Build them
+        // alongside the dictionary so the first prediction need not index it on the phone.
+        BitSet readingBits = (BitSet) englishReading[0]
+        BitSet readingLeaves = (BitSet) englishReading[1]
+        char[] readingLabels = (char[]) englishReading[2]
+        int[] readingTermIds = (int[]) englishReading[3]
+        short[] tokenCosts = (short[]) englishToken[0]
+        BitSet tokenBits = (BitSet) englishToken[2]
+        int noCompletion = Integer.MAX_VALUE
+        int[] termMinimum = new int[readingTermIds.length + 1]
+        Arrays.fill(termMinimum, noCompletion)
+        int tokenOffset = 0
+        int delimiter = tokenBits.nextClearBit(0)
+        for (int term = 1; term < termMinimum.length; term++) {
+            int nextDelimiter = tokenBits.nextClearBit(delimiter + 1)
+            for (int position = delimiter + 1; position < nextDelimiter; position++) {
+                int cost = tokenCosts[tokenOffset++]
+                termMinimum[term] = Math.min(termMinimum[term], cost)
+            }
+            delimiter = nextDelimiter
+        }
+        if (tokenOffset != tokenCosts.length || readingLeaves.cardinality() != readingTermIds.length) {
+            throw new GradleException("English dictionary term bounds do not match its tokens")
+        }
+        int[] parentLabels = new int[readingLabels.length]
+        boolean[] hasSpace = new boolean[readingLabels.length]
+        boolean[] isWord = new boolean[readingLabels.length]
+        int[] readingLengths = new int[readingLabels.length]
+        int[] wordMinimum = new int[readingLabels.length]
+        int[] phraseMinimum = new int[readingLabels.length]
+        Arrays.fill(wordMinimum, noCompletion)
+        Arrays.fill(phraseMinimum, noCompletion)
+        isWord[1] = true
+        int parent = 1
+        int label = 1
+        int leaf = 0
+        for (int position = 2; position < readingBits.length(); position++) {
+            if (!readingBits.get(position)) {
+                parent++
+                continue
+            }
+            label++
+            char letter = readingLabels[label]
+            parentLabels[label] = parent
+            hasSpace[label] = hasSpace[parent] || letter == (' ' as char)
+            isWord[label] = isWord[parent] && ((letter >= ('a' as char) && letter <= ('z' as char)) ||
+                (letter >= ('0' as char) && letter <= ('9' as char)))
+            readingLengths[label] = readingLengths[parent] + 1
+            if (readingLeaves.get(position)) {
+                int cost = termMinimum[readingTermIds[leaf++]]
+                if (cost != noCompletion) {
+                    // Compare cost first, then reading length. Reserve MAX_VALUE for no match.
+                    int rank = (cost << 16) | Math.min(readingLengths[label], 65534)
+                    if (hasSpace[label]) phraseMinimum[label] = rank
+                    if (isWord[label]) wordMinimum[label] = rank
+                }
+            }
+        }
+        if (label + 1 != readingLabels.length || leaf != readingTermIds.length) {
+            throw new GradleException("English dictionary reading tree does not match its labels and terms")
+        }
+        for (int child = label; child > 1; child--) {
+            int ancestor = parentLabels[child]
+            wordMinimum[ancestor] = Math.min(wordMinimum[ancestor], wordMinimum[child])
+            phraseMinimum[ancestor] = Math.min(phraseMinimum[ancestor], phraseMinimum[child])
+        }
+
+        // The serialized English reading, word and token assets already contain the
+        // dictionary. Ship only the precomputed lookup data alongside them.
+        def englishDestination = englishLookupIndexAsset.get().asFile
         englishDestination.parentFile.mkdirs()
         new DataOutputStream(new BufferedOutputStream(new FileOutputStream(englishDestination))).withCloseable { output ->
-            def writeLongArray = { long[] values ->
-                output.writeInt(values.length)
-                for (long value : values) output.writeLong(value)
-            }
             def writeIntArray = { int[] values ->
                 output.writeInt(values.length)
                 for (int value : values) output.writeInt(value)
@@ -644,41 +1257,67 @@ tasks.register("generateCompactSystemDictionary") {
                 output.writeInt(values.length)
                 for (short value : values) output.writeShort(value)
             }
-            def writeCharArray = { char[] values ->
-                output.writeInt(values.length)
-                for (char value : values) output.writeChar((int) value)
-            }
             def writeByteArray = { byte[] values ->
                 output.writeInt(values.length)
                 output.write(values)
             }
-            def writeBitSet = { BitSet value -> writeLongArray(value.toLongArray()) }
             def writeSuccinctIndex = { BitSet bitSet ->
-                def index = buildSuccinctIndex(bitSet)
-                output.writeInt(index.totalOnes as int)
-                writeIntArray((int[]) index.bigBlockRanks)
-                writeByteArray((byte[]) index.smallBlockRanks)
+                long[] bitWords = bitSet.toLongArray()
+                int bitSize = bitWords.length * Long.SIZE
+                int bigBlockCount = (bitSize + 255).intdiv(256)
+                int smallBlockCount = (bitSize + 7).intdiv(8)
+                int[] bigBlockRanks = new int[bigBlockCount]
+                byte[] smallBlockRanks = new byte[smallBlockCount]
+                int rank = 0
+                for (int smallIndex = 0; smallIndex < smallBlockCount; smallIndex++) {
+                    int bigIndex = smallIndex.intdiv(32)
+                    if ((smallIndex & 31) == 0) {
+                        bigBlockRanks[bigIndex] = rank
+                    }
+                    smallBlockRanks[smallIndex] = (byte) (rank - bigBlockRanks[bigIndex])
+                    int wordIndex = smallIndex.intdiv(8)
+                    int shift = (smallIndex & 7) * 8
+                    long byteBits = wordIndex < bitWords.length
+                        ? (bitWords[wordIndex] >>> shift) & 0xFFL
+                        : 0L
+                    rank += Long.bitCount(byteBits)
+                }
+                output.writeInt(rank)
+                writeIntArray(bigBlockRanks)
+                writeByteArray(smallBlockRanks)
             }
 
-            output.writeInt(0x4B444531) // KDE1
-            output.writeInt(1)
-            writeBitSet((BitSet) englishReading[0])
-            writeBitSet((BitSet) englishReading[1])
-            writeCharArray((char[]) englishReading[2])
-            writeIntArray((int[]) englishReading[3])
-            writeBitSet((BitSet) englishWord[0])
-            writeBitSet((BitSet) englishWord[1])
-            writeCharArray((char[]) englishWord[2])
-            writeShortArray((short[]) englishToken[0])
-            writeIntArray((int[]) englishToken[1])
-            writeBitSet((BitSet) englishToken[2])
+            output.writeInt(0x4B454931) // KEI1
             writeSuccinctIndex((BitSet) englishReading[0])
             writeSuccinctIndex((BitSet) englishReading[1])
             writeSuccinctIndex((BitSet) englishWord[0])
             writeSuccinctIndex((BitSet) englishToken[2])
+            def writeCompletionBounds = { int[] bounds ->
+                int[] ranks = Arrays.stream(bounds).distinct().sorted().toArray()
+                if (ranks.length > 65536) {
+                    output.writeInt(0)
+                    writeIntArray(bounds)
+                } else if (ranks.length <= 256) {
+                    writeIntArray(ranks)
+                    byte[] indices = new byte[bounds.length]
+                    for (int index = 0; index < bounds.length; index++) {
+                        indices[index] = (byte) Arrays.binarySearch(ranks, bounds[index])
+                    }
+                    writeByteArray(indices)
+                } else {
+                    writeIntArray(ranks)
+                    short[] indices = new short[bounds.length]
+                    for (int index = 0; index < bounds.length; index++) {
+                        indices[index] = (short) Arrays.binarySearch(ranks, bounds[index])
+                    }
+                    writeShortArray(indices)
+                }
+            }
+            writeCompletionBounds(wordMinimum)
+            writeCompletionBounds(phraseMinimum)
         }
         if (englishDestination.length() <= 0L) {
-            throw new GradleException("Compact English dictionary was not generated")
+            throw new GradleException("English dictionary lookup index was not generated")
         }
     }
 }
@@ -1103,8 +1742,10 @@ tasks.named("preBuild").configure {
 }
 
 dependencies {
+    implementation 'org.tukaani:xz:1.12'
     implementation 'androidx.profileinstaller:profileinstaller:1.4.0'
     implementation 'androidx.appcompat:appcompat:1.7.1'
+    implementation 'androidx.drawerlayout:drawerlayout:1.2.0'
     implementation 'com.google.android.material:material:1.13.0'
 
     implementation 'androidx.constraintlayout:constraintlayout:2.2.1'
@@ -1118,9 +1759,12 @@ dependencies {
     implementation project(':core')
     implementation project(':symbol_keyboard')
     implementation project(':gojuon_keyboard')
+    implementation project(':morse_keyboard')
     implementation project(':qwerty_keyboard')
     implementation project(':custom_keyboard')
+    standardImplementation "com.github.luben:zstd-jni:${zstdJniVersion}@aar"
     fullImplementation project(':zenz')
+    fullImplementation project(':ai-runtime')
 
     implementation 'androidx.fragment:fragment-ktx:1.8.8'
     implementation 'androidx.emoji2:emoji2:1.5.0'
@@ -1172,9 +1816,12 @@ dependencies {
     testImplementation "org.robolectric:robolectric:4.17"
 
     implementation 'com.google.code.gson:gson:2.13.1'
-    fullRuntimeOnly('com.google.ai.edge.litertlm:litertlm-android:0.14.0') {
+    // The API is accessed reflectively. Keep upstream Kotlin 2.4 metadata out of Hilt's
+    // processing classpath; the used synchronous API runs with the app runtime dependencies.
+    fullRuntimeOnly('com.google.ai.edge.litertlm:litertlm-android:0.19.0') {
         transitive = false
     }
+    fullRuntimeOnly 'com.google.ai.edge.litert:litert-npu-runtime-google-tensor:2.3.2'
 
     implementation "androidx.hilt:hilt-navigation-fragment:1.2.0"
 
@@ -1182,4 +1829,107 @@ dependencies {
     implementation "com.afollestad.material-dialogs:color:3.3.0"
 
 //    debugImplementation("com.squareup.leakcanary:leakcanary-android:2.14")
+}
+
+def nazunaLocalProps = new Properties()
+def nazunaLocalPropsFile = rootProject.file("local.properties")
+if (nazunaLocalPropsFile.exists()) {
+    nazunaLocalPropsFile.withInputStream { nazunaLocalProps.load(it) }
+}
+def configuredNazunaModelPath = providers.gradleProperty("nazunaModelPath")
+        .orElse(nazunaLocalProps.getProperty("nazunaModelPath") ?: System.getenv("NAZUNA_MODEL_PATH") ?: "")
+        .get()
+def nazunaModelUrl = providers.gradleProperty("nazunaModelUrl")
+        .orElse(nazunaLocalProps.getProperty("nazunaModelUrl")
+                ?: System.getenv("NAZUNA_MODEL_URL")
+                ?: "https://huggingface.co/KazumaNaka/nazuna/resolve/main/gguf/nazuna-xsmall-q4_k_m.gguf")
+        .get()
+def nazunaModelSha256 = providers.gradleProperty("nazunaModelSha256")
+        .orElse(nazunaLocalProps.getProperty("nazunaModelSha256")
+                ?: System.getenv("NAZUNA_MODEL_SHA256")
+                ?: "7d0402f19eb824539d49b915a85145c5940190323a38aeaacc0dbb13d440e74b")
+        .get()
+def nazunaModelCacheDir = providers.gradleProperty("nazunaModelCacheDir")
+        .orElse(nazunaLocalProps.getProperty("nazunaModelCacheDir")
+                ?: System.getenv("NAZUNA_MODEL_CACHE_DIR")
+                ?: rootProject.layout.projectDirectory.dir(".gradle/nazuna-model-cache").asFile.absolutePath)
+        .get()
+def nazunaModelCandidates = [
+        configuredNazunaModelPath ? new File(configuredNazunaModelPath) : null,
+        new File(System.getProperty("user.home"), "JapaneseReranker/artifacts/gguf/nazuna-xsmall-q4_k_m.gguf"),
+        new File(nazunaModelCacheDir, "nazuna-xsmall-q4_k_m.gguf"),
+].findAll { it != null }
+def nazunaOutputDir = layout.buildDirectory.dir("generated/assets/nazunaModel/full/nazuna")
+
+def prepareNazunaModel = tasks.register("prepareNazunaModel") {
+    group = "nazuna"
+    description = "Packages nazuna-xsmall-q4_k_m.gguf into Full edition APK assets (auto-downloads from Hugging Face with SHA-256 verification; excluded from Lite)."
+    def outFile = nazunaOutputDir.map { it.file("nazuna-xsmall-q4_k_m.gguf").asFile }.get()
+    def outDir = nazunaOutputDir.get().asFile
+    def cacheFile = new File(nazunaModelCacheDir, "nazuna-xsmall-q4_k_m.gguf")
+    def candidatePaths = nazunaModelCandidates.collect { it.absolutePath }
+    def downloadUrl = nazunaModelUrl
+    def expectedSha256 = nazunaModelSha256
+
+    inputs.property("nazunaModelUrl", downloadUrl)
+    inputs.property("nazunaModelSha256", expectedSha256)
+    inputs.property("configuredNazunaModelPath", configuredNazunaModelPath)
+    outputs.file(outFile)
+
+    doLast {
+        def computeSha256 = { File f ->
+            def md = java.security.MessageDigest.getInstance("SHA-256")
+            f.withInputStream { is ->
+                byte[] buf = new byte[65536]
+                int n
+                while ((n = is.read(buf)) > 0) {
+                    md.update(buf, 0, n)
+                }
+            }
+            md.digest().collect { String.format("%02x", it) }.join("")
+        }
+
+        File sourceFile = candidatePaths.collect { new File(it) }.find { it.isFile() && it.length() > 0L }
+        if (sourceFile == null) {
+            cacheFile.parentFile.mkdirs()
+            def tmp = new File(cacheFile.parentFile, "nazuna-xsmall-q4_k_m.gguf.tmp")
+            logger.lifecycle("prepareNazunaModel: downloading {} -> {}", downloadUrl, cacheFile.absolutePath)
+            def conn = new URL(downloadUrl).openConnection()
+            conn.setInstanceFollowRedirects(true)
+            conn.setConnectTimeout(30_000)
+            conn.setReadTimeout(120_000)
+            conn.getInputStream().withCloseable { input ->
+                tmp.withOutputStream { output -> input.transferTo(output) }
+            }
+            if (expectedSha256) {
+                def actual = computeSha256(tmp)
+                if (!actual.equalsIgnoreCase(expectedSha256)) {
+                    tmp.delete()
+                    throw new GradleException("prepareNazunaModel: SHA-256 mismatch! expected=${expectedSha256}, actual=${actual}")
+                }
+            }
+            if (!tmp.renameTo(cacheFile)) {
+                java.nio.file.Files.copy(tmp.toPath(), cacheFile.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                tmp.delete()
+            }
+            sourceFile = cacheFile
+        }
+
+        outDir.mkdirs()
+        outDir.listFiles()?.findAll { it.name.endsWith(".gguf") && it.name != outFile.name }?.each { it.delete() }
+        if (!outFile.isFile() || outFile.length() != sourceFile.length()) {
+            java.nio.file.Files.copy(sourceFile.toPath(), outFile.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        }
+    }
+}
+
+tasks.matching { it.name.startsWith("mergeFull") && it.name.endsWith("Assets") }.configureEach {
+    dependsOn(prepareNazunaModel)
+}
+tasks.matching { it.name.startsWith("generateFull") && it.name.endsWith("Assets") }.configureEach {
+    dependsOn(prepareNazunaModel)
+}
+// Full lint reads the generated model directory directly from the flavor source set.
+tasks.matching { it.name.contains("Full") && it.name.toLowerCase(Locale.ROOT).contains("lint") }.configureEach {
+    dependsOn(prepareNazunaModel)
 }

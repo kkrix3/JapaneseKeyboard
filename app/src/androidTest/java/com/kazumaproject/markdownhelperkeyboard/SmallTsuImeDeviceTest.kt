@@ -1,6 +1,7 @@
 package com.kazumaproject.markdownhelperkeyboard
 
 import android.accessibilityservice.AccessibilityServiceInfo
+import android.content.ContextWrapper
 import android.graphics.Rect
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
@@ -9,6 +10,7 @@ import android.os.Looper
 import android.view.InputDevice
 import android.view.View
 import android.view.ViewGroup
+import android.view.inputmethod.BaseInputConnection
 import android.view.inspector.WindowInspector
 import android.view.MotionEvent
 import androidx.preference.PreferenceManager
@@ -20,9 +22,11 @@ import com.kazumaproject.custom_keyboard.haptics.CustomHapticPreferences
 import com.kazumaproject.custom_keyboard.layout.KeyboardDefaultLayouts
 import com.kazumaproject.custom_keyboard.view.FlickKeyboardView
 import com.kazumaproject.tenkey.TenKey
+import com.kazumaproject.markdownhelperkeyboard.ime_service.IMEService
 import com.kazumaproject.markdownhelperkeyboard.ime_service.di.AppModule
 import com.kazumaproject.markdownhelperkeyboard.custom_keyboard.ui.KeyboardEditorViewModel
 import com.kazumaproject.markdownhelperkeyboard.repository.KeyboardRepository
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
@@ -209,6 +213,94 @@ class SmallTsuImeDeviceTest {
             SystemClock.sleep(25)
         }
         assertEquals(label,expected,text(scenario))
+    }
+
+    private data class LiveComposition(
+        val reading: String,
+        val candidateReading: String?,
+        val candidateText: String?,
+        val editorText: String,
+    ) {
+        fun matches(expectedReading: String): Boolean =
+            reading == expectedReading &&
+                (candidateReading == null || candidateReading == expectedReading) &&
+                editorText == (candidateText ?: expectedReading)
+    }
+
+    // Same IME window lookup as the upstream instrumented tests. Call on the UI thread.
+    private fun activeIme(): IMEService =
+        WindowInspector.getGlobalWindowViews().asSequence().flatMap { root ->
+            val view = root.findViewById<View>(R.id.suggestion_recycler_view) ?: root
+            generateSequence(view.context) { (it as? ContextWrapper)?.baseContext }
+        }.filterIsInstance<IMEService>().first()
+
+    private fun field(owner: Any, name: String): Any? =
+        owner.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(owner)
+
+    private fun liveComposition(scenario: EditorSession): LiveComposition {
+        lateinit var snapshot: LiveComposition
+        scenario.onActivity { host ->
+            val ime = activeIme()
+            val reading = (field(ime, "_inputString") as StateFlow<*>).value as String
+            val display = field(ime, "liveConversionDisplay")
+            snapshot = LiveComposition(reading,
+                display?.let { field(it, "reading") as String },
+                display?.let { field(it, "text") as String },
+                host.editText.text.toString())
+        }
+        return snapshot
+    }
+
+    private fun awaitLiveReading(scenario: EditorSession, expectedReading: String, label: String) {
+        val deadline = SystemClock.uptimeMillis() + 3000
+        var snapshot = liveComposition(scenario)
+        while (!snapshot.matches(expectedReading) && SystemClock.uptimeMillis() < deadline) {
+            SystemClock.sleep(25)
+            snapshot = liveComposition(scenario)
+        }
+        assertTrue("$label expected reading=$expectedReading, observed=$snapshot",
+            snapshot.matches(expectedReading))
+    }
+
+    /** Wait for the editor, the Android selection callback and Sumire's canonical preedit to agree. */
+    private fun awaitPreeditBoundary(
+        scenario: EditorSession, prefix: String, tail: String, moveToStart: Boolean = false
+    ) {
+        val expected = prefix + tail
+        val caret = prefix.length
+        val deadline = SystemClock.uptimeMillis() + 5000
+        var observed = ""
+        while (SystemClock.uptimeMillis() < deadline) {
+            var ready = false
+            scenario.onActivity { host ->
+                val edit = host.editText
+                val ime = activeIme()
+                val reading = (field(ime, "_inputString") as StateFlow<*>).value
+                val actualTail = (field(ime, "stringInTail") as AtomicReference<*>).get()
+                val reported = field(ime, "cursorNativeComposingRange")
+                val written = field(ime, "cursorWrittenComposing")
+                val writtenCaret = written?.let { field(it, "caretOffset") }
+                val writtenText = written?.let { field(it, "text") }
+                val writtenStart = written?.let { field(it, "start") }
+                val operation = ime.javaClass.getDeclaredMethod("cursorOperation")
+                    .apply { isAccessible = true }.invoke(ime) as Enum<*>
+                ready = edit.text.toString() == expected &&
+                    edit.selectionStart == caret && edit.selectionEnd == caret &&
+                    BaseInputConnection.getComposingSpanStart(edit.text) == 0 &&
+                    BaseInputConnection.getComposingSpanEnd(edit.text) == expected.length &&
+                    field(ime, "cursorNativeSelectionStart") == caret &&
+                    field(ime, "cursorNativeSelectionEnd") == caret && reported == (0..expected.length) &&
+                    reading == prefix && actualTail == tail && writtenText == expected &&
+                    writtenStart == 0 && writtenCaret == caret && operation.name == "PREEDIT"
+                observed = "editor=${edit.text} caret=${edit.selectionStart}/${edit.selectionEnd} " +
+                    "IME reading=$reading tail=$actualTail range=$reported written=$written operation=$operation"
+                // Move while these exact preconditions still hold on the main thread.
+                if (ready && moveToStart) edit.setSelection(0)
+            }
+            if (ready) return
+            SystemClock.sleep(20)
+        }
+        fail("Expected preedit '$prefix|$tail' before continuing. $observed")
     }
 
     private fun directionChange(rect: Rect, holdForGuide: Boolean) {
@@ -402,7 +494,7 @@ class SmallTsuImeDeviceTest {
             shell("ime enable $target");shell("ime set $target")
             val cases=listOf(Triple("TENKEY","default",false),Triple("CUSTOM","default",false),
                 Triple("TENKEY","default",true),Triple("CUSTOM","default",true)) +
-                listOf("default","circle","sumire","second-flick","third-flick","center-guide-flick")
+                listOf("default","circle","sumire","second-flick","free-popup","center-guide-flick")
                     .map { Triple("SUMIRE",it,false) }
             val failures=mutableListOf<String>()
             for((surface,style,floating) in cases) for(preview in listOf(false,true)) {
@@ -417,21 +509,21 @@ class SmallTsuImeDeviceTest {
                     .putBoolean("flick_editor_preview_preference",preview)
                     .putBoolean("double_tap_small_tsu_enabled",true)
                     .putInt("double_tap_small_tsu_interval",500).commit())
-                // The existing IME returns early from onUpdateSelection while a composing
-                // range exists. Measure its OFF behavior, rather than requiring this feature
-                // to change the unrelated editor-caret implementation.
-                check(prefs.edit().putBoolean("double_tap_small_tsu_enabled",false).commit())
-                var offCursorResult=""
-                launchEditor().use { scenario ->
-                    awaitStableKeyboard()
-                    tap(key("あ"));val ka=key("か");tap(ka)
-                    assertEquals("OFF precondition","あか",text(scenario))
-                    scenario.onActivity { it.editText.setSelection(0) };SystemClock.sleep(80);tap(ka)
-                    offCursorResult=text(scenario)
-                    assertTrue("OFF must preserve the text and add one kana: $offCursorResult",
-                        offCursorResult in setOf("かあか","あかか"))
+                // Exercise the same two real strokes and editor move with the feature OFF and ON.
+                for (enabled in listOf(false, true)) {
+                    check(prefs.edit().putBoolean("double_tap_small_tsu_enabled", enabled).commit())
+                    launchEditor().use { scenario ->
+                        awaitStableKeyboard()
+                        val a = key("あ")
+                        val ka = key("か")
+                        tap(a)
+                        tap(ka)
+                        awaitPreeditBoundary(scenario, prefix = "あか", tail = "", moveToStart = true)
+                        awaitPreeditBoundary(scenario, prefix = "", tail = "あか")
+                        tap(ka)
+                        awaitLiveText(scenario, "かあか", "external caret insertion: enabled=$enabled $surface/$style")
+                    }
                 }
-                check(prefs.edit().putBoolean("double_tap_small_tsu_enabled",true).commit())
                 launchEditor().use { scenario ->
                     android.util.Log.i("SmallTsuTest","surface=$surface style=$style floating=$floating preview=$preview")
                     awaitStableKeyboard()
@@ -444,14 +536,6 @@ class SmallTsuImeDeviceTest {
                     tapPair(ka);assertEquals("two nonoverlapping pairs $surface preview=$preview","かっかっか",text(scenario))
                     tap(a);tapPair(ta,flickSecond=true)
                     assertEquals("flick $surface preview=$preview","かっかっかあっち",text(scenario))
-                    // Force an external caret movement: the pending first input may not be replaced.
-                    SystemClock.sleep(550);tap(ka)
-                    val beforeMove=text(scenario)
-                    scenario.onActivity { it.editText.setSelection(0) }
-                    SystemClock.sleep(80)
-                    tap(ka)
-                    val expected=if(offCursorResult=="かあか") "か$beforeMove" else "${beforeMove}か"
-                    assertEquals("external cursor must preserve text and match feature OFF", expected,text(scenario))
                 }
                 // Allow a live display update between taps, then append a different key.
                 // The existing live conversion display is asynchronous; wait for that
@@ -462,10 +546,12 @@ class SmallTsuImeDeviceTest {
                     val ka=key("か")
                     tapPair(ka,gapMillis=200)
                     SystemClock.sleep(600)
+                    awaitLiveReading(scenario, "っか", "live pair $surface/$style floating=$floating preview=$preview")
                     tap(key("あ"))
-                    awaitLiveText(scenario,"っかあ","live reading $surface/$style floating=$floating preview=$preview")
+                    awaitLiveReading(scenario, "っかあ", "live append $surface/$style floating=$floating preview=$preview")
                     SystemClock.sleep(600)
-                    assertEquals("late candidates must not restore first input","っかあ",text(scenario))
+                    val late = liveComposition(scenario)
+                    assertTrue("late candidates must preserve the full reading and its display: $late", late.matches("っかあ"))
                 }
                 android.util.Log.i("SmallTsuTest","PASS $surface/$style floating=$floating preview=$preview")
                 } catch(failure:AssertionError) {

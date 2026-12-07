@@ -26,27 +26,25 @@ class CustomHapticSettingsEntryPointTest {
     private val mediaKey = "custom_haptic_media_usage"
 
     @Test
-    fun bothSettingsScreensExposeAllEditorsAndMediaOption() {
-        for (xml in listOf(R.xml.pref_operation_feedback, R.xml.pref_common_legacy)) {
-            val parser = context.resources.getXml(xml)
-            val tags = mutableMapOf<String, String>()
-            try {
-                while (parser.next() != XmlPullParser.END_DOCUMENT) {
-                    if (parser.eventType != XmlPullParser.START_TAG) continue
-                    val key = parser.getAttributeValue(ANDROID_NS, "key") ?: continue
-                    assertTrue("Duplicate preference $key", key !in tags)
-                    tags[key] = parser.name
-                    if (key == mediaKey) {
-                        assertEquals("false", parser.getAttributeValue(ANDROID_NS, "defaultValue"))
-                        assertEquals("vibration_preference", parser.getAttributeValue(ANDROID_NS, "dependency"))
-                    }
+    fun feedbackSectionExposesAllEditorsAndMediaOption() {
+        val parser = context.resources.getXml(R.xml.pref_common_legacy)
+        val tags = mutableMapOf<String, String>()
+        try {
+            while (parser.next() != XmlPullParser.END_DOCUMENT) {
+                if (parser.eventType != XmlPullParser.START_TAG) continue
+                val key = parser.getAttributeValue(ANDROID_NS, "key") ?: continue
+                assertTrue("Duplicate preference $key", key !in tags)
+                tags[key] = parser.name
+                if (key == mediaKey) {
+                    assertEquals("false", parser.getAttributeValue(ANDROID_NS, "defaultValue"))
+                    assertEquals("vibration_preference", parser.getAttributeValue(ANDROID_NS, "dependency"))
                 }
-            } finally {
-                parser.close()
             }
-            patternKeys.forEach { assertEquals("Missing editor $it in $xml", "Preference", tags[it]) }
-            assertEquals("SwitchPreferenceCompat", tags[mediaKey])
+        } finally {
+            parser.close()
         }
+        patternKeys.forEach { assertEquals("Missing editor $it", "Preference", tags[it]) }
+        assertEquals("SwitchPreferenceCompat", tags[mediaKey])
     }
 
     @Test
@@ -54,10 +52,10 @@ class CustomHapticSettingsEntryPointTest {
         val destinations = SettingSearchIndex.searchable(context)
         patternKeys.forEach { key ->
             val target = destinations.single {
-                it.key == key && it.category == SettingCategory.OPERATION_FEEDBACK
+                it.key == key
             }.destination
             assertTrue(target is SettingDestinationType.NavDestination)
-            assertEquals(R.id.operationFeedbackPreferenceFragment, SettingDestinations.destinationId(target))
+            assertEquals(R.id.legacyCommonSectionFragment, SettingDestinations.destinationId(target))
             assertEquals(key, SettingDestinations.highlightPreferenceKey(target))
         }
     }
@@ -69,7 +67,7 @@ class CustomHapticSettingsEntryPointTest {
             val target = requireNotNull(destinations[key]?.legacyTarget) { "Missing legacy entry $key" }
             assertEquals(SettingTabRegistry.TAB_COMMON, target.tabKey)
             assertEquals(R.xml.pref_common_legacy, target.xmlRes)
-            assertEquals(R.id.legacyCommonPreferenceFragment, target.destinationId)
+            assertEquals(R.id.legacyCommonSectionFragment, target.destinationId)
             assertEquals(key, target.preferenceKey)
         }
         assertTrue(

@@ -4,8 +4,12 @@ import com.kazumaproject.markdownhelperkeyboard.ime_service.extensions.toFullWid
 import com.kazumaproject.markdownhelperkeyboard.ime_service.BunsetsuConversionSnapshot
 import com.kazumaproject.markdownhelperkeyboard.ime_service.buildConvertedBunsetsuSegments
 import com.kazumaproject.markdownhelperkeyboard.ime_service.mergeBunsetsuCandidates
+import com.kazumaproject.markdownhelperkeyboard.ime_service.candidate.CandidateDisplayMerger
 import com.kazumaproject.markdownhelperkeyboard.converter.TestEngineFactory
 import com.kazumaproject.markdownhelperkeyboard.converter.candidate.Candidate
+import com.kazumaproject.markdownhelperkeyboard.converter.candidate.CANDIDATE_TYPE_KATAKANA
+import com.kazumaproject.markdownhelperkeyboard.converter.candidate.CANDIDATE_TYPE_HALF_WIDTH_KATAKANA
+import com.kazumaproject.markdownhelperkeyboard.converter.candidate.ConversionCorrection
 import com.kazumaproject.markdownhelperkeyboard.converter.date.DateCandidateConfig
 import com.kazumaproject.markdownhelperkeyboard.converter.date.DateCandidateFormat
 import com.kazumaproject.markdownhelperkeyboard.converter.engine.PredictionConfig
@@ -28,12 +32,35 @@ import org.robolectric.annotation.Config
 @Config(sdk = [35])
 class KanaKanjiConversionSessionParityTest {
 
+    @Test fun kanaTypesAreConsistentAcrossConversionModesAndBackends() = runBlocking {
+        for (input in listOf("ぺ", "ぺんをかう")) {
+            for (bunsetsu in listOf(false, true)) for (mode in CandidateQueryMode.entries) {
+                val results = ConversionBackend.entries.map { backend ->
+                    KanaKanjiConversionSession(engine, backend).query(request(input, mode, bunsetsu)).candidates
+                }
+                val context = "$input/$mode/bunsetsu=$bunsetsu"
+                assertEquals(context, results[0].fingerprint(), results[1].fingerprint())
+                for (candidates in results) {
+                    assertTrue(context, candidates.any { it.type == CANDIDATE_TYPE_KATAKANA && it.string.contains("ペ") })
+                    assertTrue(context, candidates.any { it.type == CANDIDATE_TYPE_HALF_WIDTH_KATAKANA && it.string.contains("ﾍﾟ") })
+                    if (input == "ぺ" && mode == CandidateQueryMode.NO_TAB_DEFAULT && !bunsetsu) {
+                        assertEquals(context, CANDIDATE_TYPE_KATAKANA,
+                            CandidateDisplayMerger.merge(candidates).first { it.string == "ペ" }.type)
+                    }
+                }
+            }
+        }
+    }
+
     @Test
-    fun alphanumericInputKeepsHalfWidthUppercaseAcrossQueryModes() = runBlocking {
+    fun asciiInputKeepsHalfWidthUppercaseAcrossQueryModes() = runBlocking {
         for (backend in ConversionBackend.entries) for (bunsetsu in listOf(false, true)) {
             val session = KanaKanjiConversionSession(engine, backend)
             for (mode in CandidateQueryMode.entries) for (englishPrediction in listOf(false, true)) {
-                for (input in listOf("h8", "ab12", "8ab", "H8", "aB12")) {
+                for (input in listOf(
+                    "h8", "ab12", "8ab", "H8", "aB12",
+                    ":a", ":abc", "@ab", "#ab", "(abc)", "h-8", "a-b", "ab:", "a.b2", " ab", "ab c",
+                )) {
                     val result = session.query(request(input, mode, bunsetsu).copy(
                         predictionConfig = PredictionConfig(englishPredictionEnabled = englishPrediction),
                     ))
@@ -46,6 +73,9 @@ class KanaKanjiConversionSessionParityTest {
                         it.string == input.replaceFirstChar { char -> char.uppercaseChar() }
                     })
                     assertTrue("$context: original input", result.candidates.any { it.string == input })
+                    assertTrue("$context: full-width lowercase", result.candidates.any {
+                        it.string == input.toFullWidth().lowercase()
+                    })
                     assertTrue("$context: full-width uppercase", result.candidates.any {
                         it.string == input.toFullWidth().uppercase()
                     })
@@ -55,8 +85,8 @@ class KanaKanjiConversionSessionParityTest {
     }
 
     @Test
-    fun literalAlphanumericVariantsExcludeNumbersSymbolsAndJapaneseInput() {
-        for (input in listOf("", "1234", "h-8", "h８", "h8あ")) {
+    fun literalAsciiVariantsExcludeInputsWithoutAsciiLettersAndNonAsciiInput() {
+        for (input in listOf("", "1234", ":", ":123", "()", "h８", "h8あ", "é1", "a\n", "a\t", "a\u007f")) {
             val candidates = engine.getCandidatesEnglishKana(input)
             assertFalse("$input: $candidates", candidates.any { it.type == 29.toByte() })
         }
@@ -100,7 +130,10 @@ class KanaKanjiConversionSessionParityTest {
                         }
                         assertTrue("Missing $correctedReading: $backend/$bunsetsu/$mode/both=$both: " +
                             result.candidates.map { it.string to it.yomi }, candidate != null)
-                        val path = result.candidateSegmentsByString[candidate!!.string].orEmpty()
+                        val expectedMask = if (omission) ConversionCorrection.OMISSION else ConversionCorrection.JAPANESE_FLICK
+                        assertTrue("Missing correction provenance: $candidate", candidate!!.correctionMask and expectedMask != 0)
+                        assertTrue("N-best metadata must be captured", result.bestNBestCandidate != null)
+                        val path = result.candidateSegmentsByString[candidate.string].orEmpty()
                         assertTrue("Corrected candidate needs a full input path", path.isNotEmpty())
                         assertEquals(0, path.first().inputStart)
                         assertEquals(input.length, path.last().inputEnd)
@@ -647,6 +680,78 @@ class KanaKanjiConversionSessionParityTest {
             legacyResult.bunsetsuResult?.splitPatterns,
             incrementalResult.bunsetsuResult?.splitPatterns,
         )
+    }
+
+    @Test
+    fun tailDakutenSubstitutionReusesPrefixAndMatchesLegacy() = runBlocking {
+        for (bunsetsu in listOf(false, true)) {
+            for (omissionAndFlick in listOf(false, true)) {
+                val legacy = KanaKanjiConversionSession(engine, ConversionBackend.LEGACY)
+                val incremental = KanaKanjiConversionSession(engine, ConversionBackend.INCREMENTAL_SESSION)
+                incremental.enablePerformanceProbe()
+
+                val sequence = listOf(
+                    "わたしのなま",
+                    "わたしのなまえ",
+                    "わたしのなまえは",
+                    "わたしのなまえはな",
+                    "わたしのなまえはなか",
+                    "わたしのなまえはなかの",
+                    "わたしのなまえはなかのて",
+                    "わたしのなまえはなかので", // dakuten swap て->で must reuse len=11 prefix & forwardDp
+                    "わたしのなまえはなかのです",
+                    "わたしのなまえはなかので", // 1-char backspace
+                    "わたしのなまえはなかのて", // swap back
+                )
+                for ((stepIndex, input) in sequence.withIndex()) {
+                    val req = request(input, CandidateQueryMode.NO_TAB_DEFAULT, bunsetsu).copy(
+                        n = 8,
+                        omissionSearchEnabled = omissionAndFlick,
+                        typoCorrectionJapaneseFlickEnabled = omissionAndFlick,
+                    )
+                    val legacyRes = legacy.query(req)
+                    val incRes = incremental.query(req)
+                    assertEquals(
+                        "Parity mismatch for '$input' (bunsetsu=$bunsetsu, corr=$omissionAndFlick)",
+                        legacyRes.candidates.fingerprint(),
+                        incRes.candidates.fingerprint(),
+                    )
+                    if (stepIndex == 7 && !bunsetsu) {
+                        val snap = incremental.performanceSnapshot()!!
+                        assertTrue("Expected graph append reuse on dakuten swap ($input)", snap.graphAppendReused)
+                        assertTrue("Expected forwardDp reuse on dakuten swap ($input)", snap.forwardDpReused)
+                    }
+                }
+
+                // Double-cycle は -> ば -> ぱ must keep reusing the len-1 prefix on both taps.
+                val haSeq = listOf(
+                    "わたしのなまえ",
+                    "わたしのなまえは",
+                    "わたしのなまえはは",
+                    "わたしのなまえはば",
+                    "わたしのなまえはぱ",
+                )
+                for (input in haSeq) {
+                    val req = request(input, CandidateQueryMode.NO_TAB_DEFAULT, bunsetsu).copy(
+                        n = 8,
+                        omissionSearchEnabled = omissionAndFlick,
+                        typoCorrectionJapaneseFlickEnabled = omissionAndFlick,
+                    )
+                    val legacyRes = legacy.query(req)
+                    val incRes = incremental.query(req)
+                    assertEquals(
+                        "Double-cycle parity mismatch for '$input' (bunsetsu=$bunsetsu, corr=$omissionAndFlick)",
+                        legacyRes.candidates.fingerprint(),
+                        incRes.candidates.fingerprint(),
+                    )
+                    if (input == "わたしのなまえはば" || input == "わたしのなまえはぱ") {
+                        val snap = incremental.performanceSnapshot()!!
+                        assertTrue("Expected graph reuse on '$input'", snap.graphAppendReused)
+                        assertTrue("Expected forwardDp reuse on '$input'", snap.forwardDpReused)
+                    }
+                }
+            }
+        }
     }
 
     private fun request(

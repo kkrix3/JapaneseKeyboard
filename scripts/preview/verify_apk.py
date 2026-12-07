@@ -51,11 +51,15 @@ def main():
         names = archive.namelist()
         assert not any(re.search(r'(?i)(keystore|\.(jks|p12|pfx|pem|key)$|local\.properties$)', n) for n in names)
         for abi in ('arm64-v8a', 'x86_64'):
+            assert f'lib/{abi}/libkeyboard_ai.so' in names, f'Missing Nazuna runtime: {abi}'
             assert f'lib/{abi}/libzenz.so' in names, f'Missing Zenz runtime: {abi}'
             assert any(n.startswith(f'lib/{abi}/') and 'litert' in n.lower() for n in names), f'Missing Gemma runtime: {abi}'
         assert not any(re.match(r'META-INF/[^/]+\.(RSA|DSA|EC|SF)$', n) for n in names)
-        assert any(n.endswith('system.compact.kdict') for n in names), 'Missing compiled dictionary'
-        assert any('ggml-model' in n and n.endswith('.gguf') for n in names), 'Missing bundled Zenz model'
+        dictionary = 'system/system.compact.kdict'
+        dictionary_assets = json.loads(archive.read('assets/dictionary-assets.json'))
+        assert dictionary_assets['assets'][dictionary]['compression'] == 'zstd'
+        assert f'assets/{dictionary}.zst' in names, 'Missing compressed system dictionary'
+        assert 'assets/nazuna/nazuna-xsmall-q4_k_m.gguf' in names, 'Missing bundled Nazuna model'
         font_hash = '15671215ab769fdc7162a045d56fd7d7e477c51b04e6b3c761d914d8fdd6cc44'
         emoji_fonts = [n for n in names if n.endswith('.ttf') and
                        hashlib.sha256(archive.read(n)).hexdigest() == font_hash]
@@ -76,7 +80,7 @@ def main():
         'sha256': hashlib.sha256(target.read_bytes()).hexdigest(),
     }, indent=2) + '\n')
     (args.output_dir / 'inspection.txt').write_text(badging + '\n' + manifest + '\n' + method)
-    print(f'Verified {app_id} versionCode={args.version_code}, unsigned, Full Zenz asset present')
+    print(f'Verified {app_id} versionCode={args.version_code}, unsigned, Full runtimes and bundled Nazuna model present')
 
 
 if __name__ == '__main__':

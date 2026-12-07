@@ -62,7 +62,7 @@ jobs:
       - name: Checkout source without persisted credentials
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: ${{ matrix.target == 'upstream' && '005a31c5902002e2f43424174fa8d234bd603c05' || github.sha }}
+          ref: ${{ matrix.target == 'upstream' && 'fe383cbc19e040335b0a7e3b28c4559a71756b92' || github.sha }}
           persist-credentials: false
           submodules: recursive
       - name: Record exact source commit
@@ -78,7 +78,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          echo "ZENZ_MODEL_CACHE_DIR=$RUNNER_TEMP/zenz-model-cache" >> "$GITHUB_ENV"
+          echo "NAZUNA_MODEL_CACHE_DIR=$RUNNER_TEMP/nazuna-model-cache" >> "$GITHUB_ENV"
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
             "platforms;android-37.0" "build-tools;36.0.0" \
             "ndk;29.0.14206865" "cmake;3.22.1"
@@ -104,11 +104,11 @@ jobs:
         id: core
         continue-on-error: true
         run: bash ./gradlew :core:testDebugUnitTest --no-daemon --console=plain --max-workers=2
-      - name: Initialize missing dependency in upstream test fixture
+      - name: Align reference test fixtures with the pinned release
         if: matrix.target == 'upstream'
         run: |
-          # The unmodified v1.7.133 Full suite has two identical fixture failures
-          # (API 24/35). Repair only its test setup; production remains the release.
+          # The release fixture constructs the Full IME without injecting its Zenz client.
+          # Accepted paste cancels that client. Provide it only in the test setup.
           python3 - <<'PYCODE'
           from pathlib import Path
           path = Path('app/src/test/java/com/kazumaproject/markdownhelperkeyboard/ime_service/IMEServiceFloatingCursorRegressionTest.kt')
@@ -117,6 +117,17 @@ jobs:
           assert source.count(marker) == 1
           path.write_text(source.replace(marker, marker + '        it.zenzRuntimeClient = mock()\n'))
           PYCODE
+          # Exercise the release's real Room migration path through schema 54 and the
+          # two new navigation rows in Common settings, using the same test fixtures.
+          test_root=app/src/test/java/com/kazumaproject/markdownhelperkeyboard
+          git fetch --quiet --no-tags --depth=1 origin "$GITHUB_SHA"
+          git restore --source=FETCH_HEAD --worktree -- \
+            "$test_root/setting_activity/ui/setting/SettingReclassificationTest.kt" \
+            "$test_root/database/LegacyLearningSchemaFixture.kt" \
+            "$test_root/custom_keyboard/database/FreeFlickKeyMigrationTest.kt" \
+            "$test_root/custom_keyboard/database/LegacyKeySchemaMigrationTest.kt" \
+            "$test_root/custom_keyboard/database/QwertyKeyMigrationTest.kt" \
+            "$test_root/ng_word/database/NgWordMigrationTest.kt"
           git diff --stat
       - name: Upstream Full app regression tests
         id: upstream-app
@@ -137,8 +148,22 @@ jobs:
         run: |
           read -ra tests <<< "$APP_TESTS"
           filters=()
-          for suite in "${tests[@]}"; do filters+=(--tests "*.$suite"); done
-          bash ./gradlew :app:testFullStandardDebugUnitTest "${filters[@]}" \
+          result=0
+          gradle=(bash ./gradlew :app:testFullStandardDebugUnitTest --no-daemon --console=plain --max-workers=2)
+          for suite in "${tests[@]}"; do
+            if [[ "$suite" == KanaTypoCorrectorTest ]]; then
+              # Give the 15 ms latency assertion its own test JVM on the same runner.
+              "${gradle[@]}" --tests "*.$suite" || result=$?
+              for dir in app/build/test-results app/build/reports/tests; do
+                if [[ -d "$dir/testFullStandardDebugUnitTest" ]]; then
+                  mv "$dir/testFullStandardDebugUnitTest" "$dir/testFullStandardDebugUnitTest-kana"
+                fi
+              done
+            else
+              filters+=(--tests "*.$suite")
+            fi
+          done
+          "${gradle[@]}" "${filters[@]}" \
             --tests '*Independent*Test' \
             --tests '*SmallTsu*' \
             --tests '*KeyboardFontApplicatorTest' \
@@ -155,8 +180,8 @@ jobs:
             --tests '*KeyboardLayout*Test' \
             --tests '*Backup*Test' \
             --tests '*Cursor*Test' --tests '*FlickPreview*Test' --tests '*MigrationTest' \
-            --tests '*Setting*Test' \
-            --no-daemon --console=plain --max-workers=2
+            --tests '*Setting*Test' || result=$?
+          exit "$result"
       - name: Upload test reports
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -165,8 +190,8 @@ jobs:
           path: |
             */build/test-results/testDebugUnitTest/
             */build/reports/tests/testDebugUnitTest/
-            app/build/test-results/testFullStandardDebugUnitTest/
-            app/build/reports/tests/testFullStandardDebugUnitTest/
+            app/build/test-results/testFullStandardDebugUnitTest*/
+            app/build/reports/tests/testFullStandardDebugUnitTest*/
           retention-days: 14
 
       - name: Build Full Standard Debug
@@ -180,7 +205,7 @@ jobs:
             --no-daemon --console=plain --max-workers=2
           python3 scripts/preview/verify_apk.py \
             app/build/outputs/apk/fullStandard/preview/sumire-preview-fullStandard-unsigned.apk \
-            --version-code "$PREVIEW_VERSION_CODE" --version-name "1.7.133-preview" \
+            --version-code "$PREVIEW_VERSION_CODE" --version-name "1.7.175-preview" \
             --commit "$(git rev-parse HEAD)" --output-dir preview-artifact
       - name: Upload Full Debug for build inspection
         if: matrix.target == 'upstream'
@@ -235,7 +260,7 @@ jobs:
           java-version: '17'
       - name: Install Full Android dependencies
         run: |
-          echo "ZENZ_MODEL_CACHE_DIR=$RUNNER_TEMP/zenz-model-cache" >> "$GITHUB_ENV"
+          echo "NAZUNA_MODEL_CACHE_DIR=$RUNNER_TEMP/nazuna-model-cache" >> "$GITHUB_ENV"
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0" "build-tools;36.0.0" "ndk;29.0.14206865" "cmake;3.22.1"
       - name: Enable KVM
         run: |

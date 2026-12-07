@@ -1,7 +1,10 @@
 package com.kazumaproject.markdownhelperkeyboard.ime_service
 
+import com.kazumaproject.markdownhelperkeyboard.converter.candidate.BunsetsuCandidateResult
+import com.kazumaproject.markdownhelperkeyboard.converter.candidate.CANDIDATE_TYPE_KANA_TYPO_CORRECTION
 import com.kazumaproject.markdownhelperkeyboard.converter.candidate.Candidate
 import com.kazumaproject.markdownhelperkeyboard.converter.candidate.CandidateConversionSegment
+import com.kazumaproject.markdownhelperkeyboard.converter.candidate.ConversionCorrection
 
 /** Candidates and their paths belong to the same whole-input query. */
 internal data class BunsetsuConversionSnapshot(
@@ -10,6 +13,7 @@ internal data class BunsetsuConversionSnapshot(
     val paths: Map<String, List<CandidateConversionSegment>>,
     val splitPatterns: List<List<Int>> = emptyList(),
     val initialSplitPositions: List<Int> = emptyList(),
+    val engineResult: BunsetsuCandidateResult? = null,
 )
 
 internal data class BunsetsuSegmentState(
@@ -20,6 +24,7 @@ internal data class BunsetsuSegmentState(
     val overrideDisplayCandidate: Candidate? = null,
     val hasConvertedDisplay: Boolean = false,
     val candidatesLoaded: Boolean = false,
+    val bestNBestCandidate: Candidate? = null,
 )
 
 /** Project entire lattice nodes onto reading ranges; never slice the converted output by length. */
@@ -49,7 +54,10 @@ internal fun buildConvertedBunsetsuSegments(
     return boundaries.zipWithNext().map { (start, end) ->
         val reading = input.substring(start, end)
         val wholeCandidate = current?.candidates?.firstOrNull()?.takeIf {
-            start == 0 && end == input.length && it.length.toInt() == input.length &&
+            val matchesWholeReading = it.length.toInt() == input.length ||
+                it.type == CANDIDATE_TYPE_KANA_TYPO_CORRECTION ||
+                (it.correctionMask and ConversionCorrection.TAIL_PREDICTION) != 0
+            start == 0 && end == input.length && matchesWholeReading &&
                 it.sourceId == null && it.presentation == null && it.commitText == it.string
         }?.let(displayText)
         val output = wholeCandidate ?: path?.takeIf { nodes ->

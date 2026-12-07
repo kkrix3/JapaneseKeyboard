@@ -41,7 +41,7 @@ class AppPreferenceInputCharacterPopSettingTest {
         prefs.edit().clear().commit()
     }
 
-    @Test fun bothSettingsScreensExposeMatchingDefaultsLimitsAndDependencies() {
+    @Test fun themeEditorExposesDefaultsLimitsAndDependencies() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val android = "http://schemas.android.com/apk/res/android"
         val app = "http://schemas.android.com/apk/res-auto"
@@ -50,24 +50,22 @@ class AppPreferenceInputCharacterPopSettingTest {
             "start_scale" to listOf(100, 10, 400, 5), "end_scale" to listOf(180, 10, 400, 5),
             "start_opacity" to listOf(100, 0, 100, 1), "end_opacity" to listOf(0, 0, 100, 1),
             "fade_start" to listOf(20, 0, 100, 1), "distance_dp" to listOf(20, 0, 100, 1))
-        for (screen in listOf(R.xml.pref_keyboard_display, R.xml.pref_common_legacy)) {
-            val found = mutableSetOf<String>()
-            context.resources.getXml(screen).use { parser ->
-                while (parser.next() != org.xmlpull.v1.XmlPullParser.END_DOCUMENT) {
-                    if (parser.eventType != org.xmlpull.v1.XmlPullParser.START_TAG) continue
-                    val key = parser.getAttributeValue(android, "key") ?: continue
-                    val suffix = key.removePrefix("input_character_pop_")
-                    val spec = expected[suffix] ?: continue
-                    found += suffix
-                    assertEquals("input_character_pop_animation_preference", parser.getAttributeValue(android, "dependency"))
-                    assertEquals(spec[0], parser.getAttributeIntValue(android, "defaultValue", -1))
-                    assertEquals(spec[1], parser.getAttributeIntValue(app, "min", -1))
-                    assertEquals(spec[2], parser.getAttributeIntValue(android, "max", -1))
-                    assertEquals(spec[3], parser.getAttributeIntValue(app, "seekBarIncrement", -1))
-                }
+        val found = mutableSetOf<String>()
+        context.resources.getXml(R.xml.pref_theme).use { parser ->
+            while (parser.next() != org.xmlpull.v1.XmlPullParser.END_DOCUMENT) {
+                if (parser.eventType != org.xmlpull.v1.XmlPullParser.START_TAG) continue
+                val key = parser.getAttributeValue(android, "key") ?: continue
+                val suffix = key.removePrefix("input_character_pop_")
+                val spec = expected[suffix] ?: continue
+                found += suffix
+                assertEquals("input_character_pop_animation_preference", parser.getAttributeValue(android, "dependency"))
+                assertEquals(spec[0], parser.getAttributeIntValue(android, "defaultValue", -1))
+                assertEquals(spec[1], parser.getAttributeIntValue(app, "min", -1))
+                assertEquals(spec[2], parser.getAttributeIntValue(android, "max", -1))
+                assertEquals(spec[3], parser.getAttributeIntValue(app, "seekBarIncrement", -1))
             }
-            assertEquals(expected.keys, found)
         }
+        assertEquals(expected.keys, found)
     }
 
     @Test fun defaultsOffPersistsAndSurvivesBackupWithoutChangingTouchEffect() {

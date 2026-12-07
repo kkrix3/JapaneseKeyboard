@@ -5,7 +5,7 @@ import subprocess
 from pathlib import PurePosixPath
 
 # core and custom_keyboard already run on every PR.
-LIBRARY_SUITES = {"gojuon_keyboard", "qwerty_keyboard", "symbol_keyboard", "tenkey", "zenz"}
+LIBRARY_SUITES = {"ai-runtime", "gojuon_keyboard", "morse_keyboard", "qwerty_keyboard", "symbol_keyboard", "tenkey", "zenz"}
 SHARED_BUILD = {
     ".github/workflows/preview-ci.yml", "scripts/preview/pr_checks.py",
     ".gitmodules", "build.gradle", "settings.gradle", "gradle.properties", "gradlew",
@@ -32,7 +32,7 @@ def select_checks(changed, app_tests):
         source = name.lower()
         android_source = module in {"app", "core"} and "/src/" in source
         device_input |= (
-            shared or module in {"custom_keyboard", "qwerty_keyboard", "tenkey", "gojuon_keyboard"}
+            shared or module in {"custom_keyboard", "morse_keyboard", "qwerty_keyboard", "tenkey", "gojuon_keyboard"}
             or name in {"app/build.gradle", "core/build.gradle", "scripts/preview/device_tests.sh",
                         ".github/scripts/ime-emulator-common.sh", ".github/scripts/run-multi-pointer-regression.sh"}
             or android_source and any(word in source for word in (
@@ -50,7 +50,7 @@ def select_checks(changed, app_tests):
             shared or name in {"scripts/preview/verify_apk.py", "zenz/scripts/prepare_zenz_model.sh"}
             or name.endswith((".gradle", ".gradle.kts", ".pro")) or path.name == "AndroidManifest.xml"
             or any(part in path.parts for part in ("assets", "cpp", "jniLibs"))
-            or name.startswith("app/src/preview/") or name == "app/src/main/res/xml/method.xml"
+            or name.startswith(("tools/classified-dictionaries/", "tools/release/", "app/src/preview/")) or name == "app/src/main/res/xml/method.xml"
             or path.suffix.lower() in {".aar", ".so", ".ttf", ".otf"}
         )
 

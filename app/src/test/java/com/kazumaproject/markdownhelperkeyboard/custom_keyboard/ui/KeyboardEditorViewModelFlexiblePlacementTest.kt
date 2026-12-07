@@ -10,7 +10,7 @@ import com.kazumaproject.custom_keyboard.data.KeyItem
 import com.kazumaproject.custom_keyboard.data.KeyType
 import com.kazumaproject.custom_keyboard.data.KeyboardLayout
 import com.kazumaproject.custom_keyboard.data.SpacerItem
-import com.kazumaproject.custom_keyboard.data.TfbiFlickNode
+import com.kazumaproject.custom_keyboard.data.isDeletedKeySlot
 import com.kazumaproject.custom_keyboard.data.hasPlacementIssues
 import com.kazumaproject.custom_keyboard.data.usesFlexiblePlacement
 import com.kazumaproject.custom_keyboard.layout.KeyboardDefaultLayouts
@@ -20,6 +20,7 @@ import com.kazumaproject.markdownhelperkeyboard.custom_keyboard.ui.placement.Gri
 import com.kazumaproject.markdownhelperkeyboard.custom_keyboard.ui.placement.HalfRowPlacement
 import com.kazumaproject.markdownhelperkeyboard.custom_keyboard.ui.placement.InsertionPolicy
 import com.kazumaproject.markdownhelperkeyboard.custom_keyboard.ui.placement.InsertionTarget
+import com.kazumaproject.markdownhelperkeyboard.custom_keyboard.ui.placement.InsertionTargetMapper
 import com.kazumaproject.markdownhelperkeyboard.custom_keyboard.ui.placement.KeyboardEditorMode
 import com.kazumaproject.markdownhelperkeyboard.custom_keyboard.ui.placement.NudgeDirection
 import com.kazumaproject.markdownhelperkeyboard.R
@@ -40,6 +41,33 @@ class KeyboardEditorViewModelFlexiblePlacementTest {
 
     private fun qwertyViewModel(): KeyboardEditorViewModel =
         viewModel().apply { applyTemplate(KeyboardDefaultLayouts.createQwertyTemplateLayout()) }
+
+    @Test
+    fun qwertyDeletedSpace_canBeFilledFromItsNeighborAndReusedAtHalfCellPrecision() {
+        val vm = qwertyViewModel()
+        vm.selectItem("qwerty_space")
+        assertTrue(vm.deleteSelectedItem())
+        val deleted = vm.uiState.value.layout
+        vm.enterOneKeyPlacementMode()
+        vm.holdPlacementCursorFromTap(InsertionTarget.AfterItem("qwerty_switch_next_ime"))
+        assertTrue(vm.confirmPlacementPreview())
+
+        val filled = vm.uiState.value.layout
+        assertTrue(filled.items.filterIsInstance<SpacerItem>().none { it.isDeletedKeySlot() })
+        assertEquals(item(deleted, "qwerty_enter"), item(filled, "qwerty_enter"))
+        assertEquals(deleted.columnUnitCount, filled.columnUnitCount)
+
+        vm.enterSpacerPlacementMode(GridSpan(1, 1))
+        vm.setHalfRowPlacement(HalfRowPlacement.Lower)
+        val target = InsertionTargetMapper().mapPointer(filled, 11.2f, 7.2f, 20f, 8f, span = GridSpan(1, 1))
+        vm.holdPlacementCursorFromTap(target)
+        val id = requireNotNull(vm.uiState.value.previewInsertedItemId)
+        assertTrue(vm.confirmPlacementPreview())
+
+        val result = vm.uiState.value.layout
+        assertEquals(GridPlacement(7, 11, 1, 1), item(result, id).placement)
+        assertEquals(filled.items.toSet(), result.items.filterNot { it.id == id }.toSet())
+    }
 
     @Test
     fun qwertyKeyEdit_keepsHalfUnitPlacementAndDoesNotAddEmptyKeys() {
@@ -565,6 +593,38 @@ class KeyboardEditorViewModelFlexiblePlacementTest {
         assertEquals("x", afterKey.label)
         assertEquals(beforeLayout.columnCount * 2, afterLayout.columnUnitCount)
         assertEquals(beforeLayout.rowCount * 2, afterLayout.rowUnitCount)
+    }
+
+    @Test
+    fun twoStepKeyEdit_keepsNormalAndLongPressOutputsInLayout() {
+        val viewModel = viewModel()
+        viewModel.applyTemplate(singleKeyLayout("key_a", "key_a"))
+        val key = viewModel.uiState.value.layout.keys.single()
+        val normalOutputs = mapOf(
+            TfbiFlickDirection.TAP to mapOf(TfbiFlickDirection.TAP to "あ"),
+            TfbiFlickDirection.UP to mapOf(
+                TfbiFlickDirection.TAP to "あ",
+                TfbiFlickDirection.UP to "い",
+                TfbiFlickDirection.UP_RIGHT to "う"
+            )
+        )
+        val longPressOutputs = mapOf(
+            TfbiFlickDirection.UP to mapOf(TfbiFlickDirection.UP_RIGHT to "ぅ")
+        )
+
+        assertTrue(
+            viewModel.updateKeyAndMappings(
+                newKeyData = key.copy(keyType = KeyType.TWO_STEP_FLICK, isFlickable = true),
+                flickMap = emptyMap(),
+                twoStepMap = normalOutputs,
+                longPressFlickMap = emptyMap(),
+                twoStepLongPressMap = longPressOutputs
+            )
+        )
+
+        val editedLayout = viewModel.uiState.value.layout
+        assertEquals(normalOutputs, editedLayout.twoStepFlickKeyMaps[key.keyId])
+        assertEquals(longPressOutputs, editedLayout.twoStepLongPressKeyMaps[key.keyId])
     }
 
     @Test
@@ -1154,16 +1214,6 @@ class KeyboardEditorViewModelFlexiblePlacementTest {
                     "x" to mapOf(TfbiFlickDirection.TAP to mapOf(TfbiFlickDirection.LEFT to "x")),
                     "y" to mapOf(TfbiFlickDirection.TAP to mapOf(TfbiFlickDirection.LEFT to "y"))
                 ),
-                hierarchicalFlickMaps = mapOf(
-                    "x" to TfbiFlickNode.StatefulKey(
-                        normalMap = mapOf(TfbiFlickDirection.TAP to TfbiFlickNode.Input("x")),
-                        label = "x"
-                    ),
-                    "y" to TfbiFlickNode.StatefulKey(
-                        normalMap = mapOf(TfbiFlickDirection.TAP to TfbiFlickNode.Input("y")),
-                        label = "y"
-                    )
-                ),
                 columnCount = 2,
                 rowCount = 1,
                 items = listOf(
@@ -1182,13 +1232,11 @@ class KeyboardEditorViewModelFlexiblePlacementTest {
         assertFalse(layout.twoStepFlickKeyMaps.containsKey("x"))
         assertFalse(layout.longPressFlickKeyMaps.containsKey("x"))
         assertFalse(layout.twoStepLongPressKeyMaps.containsKey("x"))
-        assertFalse(layout.hierarchicalFlickMaps.containsKey("x"))
         assertTrue(layout.flickKeyMaps.containsKey("y"))
         assertTrue(layout.circularFlickKeyMaps.containsKey("y"))
         assertTrue(layout.twoStepFlickKeyMaps.containsKey("y"))
         assertTrue(layout.longPressFlickKeyMaps.containsKey("y"))
         assertTrue(layout.twoStepLongPressKeyMaps.containsKey("y"))
-        assertTrue(layout.hierarchicalFlickMaps.containsKey("y"))
         assertNull(vm.uiState.value.selectedItemId)
     }
 

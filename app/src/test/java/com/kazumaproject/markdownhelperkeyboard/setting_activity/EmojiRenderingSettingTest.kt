@@ -41,21 +41,19 @@ class EmojiRenderingSettingTest {
         assertEquals(EmojiRenderingStyle.DEVICE, AppPreference.emoji_rendering_style_preference)
     }
 
-    @Test fun bothSettingsScreensExposeSameChoicesAndDefault() {
+    @Test fun symbolSettingsExposeChoicesAndDefault() {
         val ns = "http://schemas.android.com/apk/res/android"
-        for (screen in listOf(R.xml.pref_clipboard_shortcut, R.xml.pref_common_legacy)) {
-            var found = false
-            context.resources.getXml(screen).use { xml ->
-                while (xml.next() != XmlPullParser.END_DOCUMENT) {
-                    if (xml.eventType != XmlPullParser.START_TAG ||
-                        xml.getAttributeValue(ns, "key") != EmojiRenderingStyle.PREFERENCE_KEY) continue
-                    found = true
-                    assertEquals("device", xml.getAttributeValue(ns, "defaultValue"))
-                    val values = context.resources.getStringArray(xml.getAttributeResourceValue(ns, "entryValues", 0))
-                    assertArrayEquals(arrayOf("device", "google"), values)
-                }
+        var found = false
+        context.resources.getXml(R.xml.pref_common_legacy).use { xml ->
+            while (xml.next() != XmlPullParser.END_DOCUMENT) {
+                if (xml.eventType != XmlPullParser.START_TAG ||
+                    xml.getAttributeValue(ns, "key") != EmojiRenderingStyle.PREFERENCE_KEY) continue
+                found = true
+                assertEquals("device", xml.getAttributeValue(ns, "defaultValue"))
+                val values = context.resources.getStringArray(xml.getAttributeResourceValue(ns, "entryValues", 0))
+                assertArrayEquals(arrayOf("device", "google"), values)
             }
-            assertTrue(found)
         }
+        assertTrue(found)
     }
 }

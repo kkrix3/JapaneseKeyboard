@@ -29,6 +29,7 @@ import androidx.annotation.ColorInt
 import androidx.constraintlayout.widget.ConstraintLayout
 import androidx.core.content.ContextCompat
 import androidx.core.graphics.ColorUtils
+import androidx.core.view.doOnLayout
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.lifecycleScope
 import androidx.paging.Pager
@@ -40,6 +41,7 @@ import com.google.android.material.imageview.ShapeableImageView
 import com.google.android.material.switchmaterial.SwitchMaterial
 import com.google.android.material.tabs.TabLayout
 import com.kazumaproject.core.domain.skin.KeyboardSkinId
+import com.kazumaproject.core.ui.KeyFaceDrawable
 import com.kazumaproject.core.ui.font.KeyboardFontAware
 import com.kazumaproject.core.ui.font.KeyboardFontApplicator
 import com.kazumaproject.core.ui.font.KeyboardFontGlyphDrawable
@@ -90,7 +92,7 @@ class CustomSymbolKeyboardView @JvmOverloads constructor(
     private var themeIconColor: Int = Color.GRAY
     private var themeSelectedIconColor: Int = Color.BLUE
     private var themeKeyBackgroundColor: Int = Color.LTGRAY
-    private var liquidGlassEnable: Boolean = false
+    private var keyAlpha = 255
 
     // Flag to check if custom theme is applied
     private var isCustomThemeApplied = false
@@ -353,7 +355,7 @@ class CustomSymbolKeyboardView @JvmOverloads constructor(
         skinTonePopup?.dismiss()
         keyboardSkinId = KeyboardSkinId.DEFAULT
         isCustomThemeApplied = false
-        liquidGlassEnable = false
+        keyAlpha = 255
         originalAppearance.values.forEach { it.restore() }
         originalAppearance.clear()
         themeBackgroundColor = Color.WHITE
@@ -377,6 +379,7 @@ class CustomSymbolKeyboardView @JvmOverloads constructor(
         @ColorInt keyBackgroundColor: Int,
         liquidGlassEnable: Boolean,
         skinId: KeyboardSkinId = KeyboardSkinId.DEFAULT,
+        keyAlpha: Int = 255,
     ) {
         themeRevision++
         skinTonePopup?.dismiss()
@@ -388,7 +391,7 @@ class CustomSymbolKeyboardView @JvmOverloads constructor(
         this.themeSelectedIconColor = selectedIconColor
         this.themeKeyBackgroundColor = keyBackgroundColor
         this.isCustomThemeApplied = true
-        this.liquidGlassEnable = liquidGlassEnable
+        this.keyAlpha = if (liquidGlassEnable) keyAlpha.coerceIn(0, 255) else 255
 
         // 1. 全体の背景色
         if (liquidGlassEnable) {
@@ -407,7 +410,7 @@ class CustomSymbolKeyboardView @JvmOverloads constructor(
             iconColor
         )
         val tabColorStateList = ColorStateList(states, colors)
-        val bgTintList = ColorStateList.valueOf(backgroundColor)
+        val bgTintList = ColorStateList.valueOf(if (liquidGlassEnable) Color.TRANSPARENT else backgroundColor)
 
         // 3. Category Tab の全体設定
         categoryTab.backgroundTintList = bgTintList
@@ -591,10 +594,10 @@ class CustomSymbolKeyboardView @JvmOverloads constructor(
         // 通常時
         stateListDrawable.addState(
             intArrayOf(),
-            idleLayer
+            KeyFaceDrawable(idleLayer)
         )
 
-        return stateListDrawable
+        return stateListDrawable.apply { alpha = keyAlpha }
     }
 
     fun setOnDeleteButtonFingerUpListener(listener: () -> Unit) {
@@ -881,6 +884,11 @@ class CustomSymbolKeyboardView @JvmOverloads constructor(
                         .setTextColor(normalColor)
                 }
             }
+        }
+
+        // Recycled tabs retain old bounds until layout; align the selected tab using its new bounds.
+        categoryTab.doOnLayout {
+            categoryTab.setScrollPosition(categoryTab.selectedTabPosition, 0f, true)
         }
 
         // ★ テーマ適用フラグが立っている場合、タブ再構築後にテーマを適用

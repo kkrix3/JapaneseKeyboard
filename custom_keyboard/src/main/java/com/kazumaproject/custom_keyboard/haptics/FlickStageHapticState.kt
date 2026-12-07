@@ -51,12 +51,3 @@ internal fun twoStepHapticPath(first: String, second: String): List<String> = wh
     second == "TAP" || second == first -> listOf(first)
     else -> listOf(first, second)
 }
-
-/** Mirrors the hierarchical recognizer's retained flick depth, including submenu entry echoes. */
-internal fun hierarchicalHapticPath(stackFromRoot: List<String>, highlight: String): List<String> {
-    val path = mutableListOf<String>()
-    for (direction in stackFromRoot + highlight) {
-        if (direction != "TAP" && direction != path.lastOrNull()) path += direction
-    }
-    return path
-}

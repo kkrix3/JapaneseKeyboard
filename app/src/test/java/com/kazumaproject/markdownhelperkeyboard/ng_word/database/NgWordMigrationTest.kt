@@ -7,6 +7,7 @@ import androidx.sqlite.db.SupportSQLiteOpenHelper
 import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import androidx.test.core.app.ApplicationProvider
 import com.kazumaproject.markdownhelperkeyboard.database.AppDatabase
+import com.kazumaproject.markdownhelperkeyboard.database.restoreVersion52LearningSchema
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -39,16 +40,23 @@ class NgWordMigrationTest {
                 db.execSQL("INSERT INTO ng_word (yomi, tango) VALUES ('きょう', '今日')")
                 db.execSQL("DROP TABLE romaji_maps")
                 db.execSQL("CREATE TABLE romaji_maps (id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, name TEXT NOT NULL, mapData TEXT NOT NULL, isActive INTEGER NOT NULL, isDeletable INTEGER NOT NULL)")
+                db.execSQL("ALTER TABLE key_definitions DROP COLUMN qwertyConfigJson")
+                db.execSQL("ALTER TABLE key_definitions DROP COLUMN popupMapConfigJson")
+                db.execSQL("ALTER TABLE key_definitions DROP COLUMN longPressAction")
+                db.restoreVersion52LearningSchema()
                 db.execSQL("PRAGMA user_version = 46")
             } finally {
                 initial.close()
             }
             val migrated = Room.databaseBuilder(context, AppDatabase::class.java, name)
-                .addMigrations(AppDatabase.MIGRATION_46_47, AppDatabase.MIGRATION_47_48)
+                .addMigrations(AppDatabase.MIGRATION_46_47, AppDatabase.MIGRATION_47_48,
+                    AppDatabase.MIGRATION_48_49, AppDatabase.MIGRATION_49_50, AppDatabase.MIGRATION_50_51,
+                    AppDatabase.MIGRATION_51_52,
+                    AppDatabase.MIGRATION_52_53, AppDatabase.MIGRATION_53_54)
                 .allowMainThreadQueries().build()
             try {
                 val db = migrated.openHelper.writableDatabase
-                assertEquals(48, db.version)
+                assertEquals(54, db.version)
                 db.query("SELECT matchMode FROM ng_word").use { cursor ->
                     assertTrue(cursor.moveToFirst())
                     assertEquals("PARTIAL", cursor.getString(0))
