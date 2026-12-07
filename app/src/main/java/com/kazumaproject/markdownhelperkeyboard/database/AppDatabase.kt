@@ -29,6 +29,8 @@ import com.kazumaproject.markdownhelperkeyboard.delete_key_flick.database.Delete
 import com.kazumaproject.markdownhelperkeyboard.delete_key_flick.database.DeleteKeyFlickDeleteTargetDao
 import com.kazumaproject.markdownhelperkeyboard.gemma.database.GemmaPromptTemplate
 import com.kazumaproject.markdownhelperkeyboard.gemma.database.GemmaPromptTemplateDao
+import com.kazumaproject.markdownhelperkeyboard.learning.database.LearnBigramDao
+import com.kazumaproject.markdownhelperkeyboard.learning.database.LearnBigramEntity
 import com.kazumaproject.markdownhelperkeyboard.learning.database.LearnDao
 import com.kazumaproject.markdownhelperkeyboard.learning.database.LearnEntity
 import com.kazumaproject.markdownhelperkeyboard.ngram_rule.database.NgramRuleDao
@@ -58,6 +60,7 @@ import com.kazumaproject.markdownhelperkeyboard.zeroquery.custom.CustomZeroQuery
 @Database(
     entities = [
         LearnEntity::class,
+        LearnBigramEntity::class,
         ClickedSymbol::class,
         UserWord::class,
         CustomKeyboardLayout::class,
@@ -84,7 +87,7 @@ import com.kazumaproject.markdownhelperkeyboard.zeroquery.custom.CustomZeroQuery
         CustomZeroQueryEntry::class,
         TextMacro::class,
     ],
-    version = 48,
+    version = 54,
     exportSchema = false
 )
 @TypeConverters(
@@ -96,6 +99,7 @@ import com.kazumaproject.markdownhelperkeyboard.zeroquery.custom.CustomZeroQuery
 abstract class AppDatabase : RoomDatabase() {
 
     abstract fun learnDao(): LearnDao
+    abstract fun learnBigramDao(): LearnBigramDao
     abstract fun clickedSymbolDao(): ClickedSymbolDao
     abstract fun userWordDao(): UserWordDao
     abstract fun keyboardLayoutDao(): KeyboardLayoutDao
@@ -116,6 +120,106 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun textMacroDao(): TextMacroDao
 
     companion object {
+        val MIGRATION_53_54 = object : Migration(53, 54) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `learn_bigram_table` (
+                        `prevOut` TEXT NOT NULL,
+                        `nextInput` TEXT NOT NULL,
+                        `nextOut` TEXT NOT NULL,
+                        `usageCount` INTEGER NOT NULL,
+                        `lastUsedAt` INTEGER NOT NULL,
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS `index_learn_bigram_table_prevOut_nextInput_nextOut` ON `learn_bigram_table` (`prevOut`, `nextInput`, `nextOut`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_learn_bigram_table_prevOut_lastUsedAt` ON `learn_bigram_table` (`prevOut`, `lastUsedAt`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_learn_bigram_table_prevOut_nextInput` ON `learn_bigram_table` (`prevOut`, `nextInput`)"
+                )
+            }
+        }
+
+        val MIGRATION_52_53 = object : Migration(52, 53) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `learn_table` ADD COLUMN `baseScore` INTEGER NOT NULL DEFAULT 4500")
+                db.execSQL("ALTER TABLE `learn_table` ADD COLUMN `explicitCount` INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("ALTER TABLE `learn_table` ADD COLUMN `penaltyCount` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `learn_table` ADD COLUMN `isManualScore` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL(
+                    """
+                    UPDATE `learn_table`
+                    SET `baseScore` = CASE
+                            WHEN `score` < 2500 THEN 4500
+                            WHEN `score` > 7500 THEN 7500
+                            ELSE `score`
+                        END,
+                        `explicitCount` = CASE
+                            WHEN `usageCount` > 1 THEN `usageCount`
+                            ELSE 1
+                        END
+                    """.trimIndent()
+                )
+            }
+        }
+
+        val MIGRATION_51_52 = object : Migration(51, 52) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `key_definitions` ADD COLUMN `longPressAction` TEXT")
+            }
+        }
+
+        val MIGRATION_50_51 = object : Migration(50, 51) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // Rebuild for SQLite versions before DROP COLUMN (Android 7+).
+                // Dropping the parent cascades, so preserve all five mapping tables first.
+                val mappingTables = listOf("flick_mappings", "circular_flick_mappings",
+                    "two_step_flick_mappings", "long_press_flick_mappings", "two_step_long_press_mappings")
+                mappingTables.forEach { table ->
+                    db.execSQL("CREATE TEMP TABLE `backup_$table` AS SELECT * FROM `$table`")
+                }
+                val columns = mutableListOf<String>()
+                val definitions = mutableListOf<String>()
+                db.query("PRAGMA table_info(`key_definitions`)").use { cursor ->
+                    while (cursor.moveToNext()) {
+                        val name = cursor.getString(1)
+                        if (name == "hierarchicalFlickJson") continue
+                        columns += "`$name`"
+                        definitions += buildString {
+                            append("`$name` ${cursor.getString(2)}")
+                            if (cursor.getInt(5) != 0) append(" PRIMARY KEY AUTOINCREMENT")
+                            if (cursor.getInt(3) != 0) append(" NOT NULL")
+                            if (!cursor.isNull(4)) append(" DEFAULT ${cursor.getString(4)}")
+                        }
+                    }
+                }
+                definitions += "`popupMapConfigJson` TEXT"
+                definitions += "FOREIGN KEY(`ownerLayoutId`) REFERENCES `keyboard_layouts`(`layoutId`) ON DELETE CASCADE ON UPDATE NO ACTION"
+                db.execSQL("CREATE TABLE `key_definitions_new` (${definitions.joinToString()})")
+                db.execSQL("INSERT INTO `key_definitions_new` (${columns.joinToString()}) SELECT ${columns.joinToString()} FROM `key_definitions`")
+                db.execSQL("UPDATE `key_definitions_new` SET `keyType` = 'NORMAL' WHERE `keyType` = 'HIERARCHICAL_FLICK'")
+                db.execSQL("DROP TABLE `key_definitions`")
+                db.execSQL("ALTER TABLE `key_definitions_new` RENAME TO `key_definitions`")
+                db.execSQL("CREATE INDEX `index_key_definitions_ownerLayoutId` ON `key_definitions` (`ownerLayoutId`)")
+                mappingTables.forEach { table ->
+                    db.execSQL("INSERT OR REPLACE INTO `$table` SELECT * FROM `backup_$table`")
+                    db.execSQL("DROP TABLE `backup_$table`")
+                }
+            }
+        }
+
+        val MIGRATION_49_50 = object : Migration(49, 50) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `key_definitions` ADD COLUMN `qwertyConfigJson` TEXT")
+            }
+        }
+
 
         val MIGRATION_1_2 = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
@@ -1200,6 +1304,12 @@ abstract class AppDatabase : RoomDatabase() {
                 db.execSQL(
                     "ALTER TABLE `key_definitions` ADD COLUMN `textInputBehavior` TEXT NOT NULL DEFAULT 'NORMAL'"
                 )
+            }
+        }
+
+        val MIGRATION_48_49 = object : Migration(48, 49) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `key_definitions` ADD COLUMN `hierarchicalFlickJson` TEXT")
             }
         }
 

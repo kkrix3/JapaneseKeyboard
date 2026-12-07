@@ -22,6 +22,10 @@ class TokenArray {
     private var wordCostList: ShortArray = shortArrayOf()
     private var nodeIdList: IntArray = intArrayOf()
     private var packedNodeIds: PackedIntArray? = null
+    internal val rawPosTableIndices: ShortArray get() = posTableIndexList
+    internal val rawWordCosts: ShortArray get() = wordCostList
+    internal val rawPackedNodeIds: PackedIntArray? get() = packedNodeIds
+    internal val rawNodeIds: IntArray get() = nodeIdList
     private val posTableIndexListTemp: MutableList<Short> = arrayListOf()
     private val wordCostListTemp: MutableList<Short> = arrayListOf()
     private val nodeIdListTemp: MutableList<Int> = arrayListOf()
@@ -53,16 +57,14 @@ class TokenArray {
         rank0ArrayTokenArrayBitvector: IntArray,
         rank1ArrayTokenArrayBitvector: IntArray
     ): List<TokenEntry> {
-        val startRank = bitvector.rank1Common(
-            bitvector.select0Common(nodeId, rank0ArrayTokenArrayBitvector),
-            rank1ArrayTokenArrayBitvector
-        )
-        val endRank = bitvector.rank1Common(
-            bitvector.select0Common(
-                nodeId + 1,
-                rank0ArrayTokenArrayBitvector
-            ), rank1ArrayTokenArrayBitvector
-        )
+        val startSelect0 = bitvector.select0Common(nodeId, rank0ArrayTokenArrayBitvector)
+        if (startSelect0 < 0) return emptyList()
+        val endSelect0 = bitvector.select0Common(nodeId + 1, rank0ArrayTokenArrayBitvector)
+        val startRank = bitvector.rank1Common(startSelect0, rank1ArrayTokenArrayBitvector)
+        // A serialized BitSet can end exactly on a word boundary without a
+        // padding zero. In that case the final token group ends at the array end.
+        val endRank = if (endSelect0 < 0) posTableIndexList.size else
+            bitvector.rank1Common(endSelect0, rank1ArrayTokenArrayBitvector)
 
         val tempList2 = mutableListOf<TokenEntry>().apply {
             for (i in startRank until endRank) {
@@ -78,18 +80,35 @@ class TokenArray {
         return tempList2
     }
 
+    private inline fun withTokenRange(
+        nodeId: Int,
+        succinctBitVector: SuccinctBitVector,
+        block: (startRank: Int, endRank: Int) -> Unit,
+    ) {
+        if (nodeId < 1) return
+        val startSelect0 = succinctBitVector.select0(nodeId)
+        if (startSelect0 < 0) return
+        val startRank1 = (startSelect0 + 1) - nodeId
+        val endSelect0 = succinctBitVector.nextZero(startSelect0 + 1)
+        val endRank1 = if (endSelect0 < 0) {
+            posTableIndexList.size
+        } else {
+            minOf(posTableIndexList.size, startRank1 + (endSelect0 - startSelect0 - 1))
+        }
+        if (startRank1 < endRank1) {
+            block(startRank1, endRank1)
+        }
+    }
+
     fun getListDictionaryByYomiTermId(
         nodeId: Int,
         succinctBitVector: SuccinctBitVector
     ): List<TokenEntry> {
-        val startSelect0 = succinctBitVector.select0(nodeId)
-        val endSelect0 = succinctBitVector.select0(nodeId + 1)
-        val startRank1 = succinctBitVector.rank1(startSelect0)
-        val endRank1 = succinctBitVector.rank1(endSelect0)
-
-        val tempList2 = mutableListOf<TokenEntry>().apply {
+        var result: List<TokenEntry> = emptyList()
+        withTokenRange(nodeId, succinctBitVector) { startRank1, endRank1 ->
+            val tempList2 = ArrayList<TokenEntry>(endRank1 - startRank1)
             for (i in startRank1 until endRank1) {
-                add(
+                tempList2.add(
                     TokenEntry(
                         posTableIndex = posTableIndexList[i],
                         wordCost = wordCostList[i],
@@ -97,8 +116,9 @@ class TokenArray {
                     )
                 )
             }
+            result = tempList2
         }
-        return tempList2
+        return result
     }
 
     fun forEachDictionaryByYomiTermId(
@@ -106,13 +126,10 @@ class TokenArray {
         succinctBitVector: SuccinctBitVector,
         block: (posTableIndex: Short, wordCost: Short, nodeId: Int) -> Unit,
     ) {
-        val startSelect0 = succinctBitVector.select0(nodeId)
-        val endSelect0 = succinctBitVector.select0(nodeId + 1)
-        val startRank1 = succinctBitVector.rank1(startSelect0)
-        val endRank1 = succinctBitVector.rank1(endSelect0)
-
-        for (i in startRank1 until endRank1) {
-            block(posTableIndexList[i], wordCostList[i], nodeIdAt(i))
+        withTokenRange(nodeId, succinctBitVector) { startRank1, endRank1 ->
+            for (i in startRank1 until endRank1) {
+                block(posTableIndexList[i], wordCostList[i], nodeIdAt(i))
+            }
         }
     }
 
@@ -128,36 +145,34 @@ class TokenArray {
         block: (posTableIndex: Short, wordCost: Short, nodeId: Int) -> Unit,
     ) {
         if (scratchIndices.isEmpty()) return
-        val startSelect0 = succinctBitVector.select0(nodeId)
-        val endSelect0 = succinctBitVector.select0(nodeId + 1)
-        val startRank1 = succinctBitVector.rank1(startSelect0)
-        val endRank1 = succinctBitVector.rank1(endSelect0)
-        var selectedCount = 0
-        for (tokenIndex in startRank1 until endRank1) {
-            var insertionIndex = selectedCount
-            while (
-                insertionIndex > 0 &&
-                wordCostList[tokenIndex] < wordCostList[scratchIndices[insertionIndex - 1]]
-            ) {
-                insertionIndex--
+        withTokenRange(nodeId, succinctBitVector) { startRank1, endRank1 ->
+            var selectedCount = 0
+            for (tokenIndex in startRank1 until endRank1) {
+                var insertionIndex = selectedCount
+                while (
+                    insertionIndex > 0 &&
+                    wordCostList[tokenIndex] < wordCostList[scratchIndices[insertionIndex - 1]]
+                ) {
+                    insertionIndex--
+                }
+                if (insertionIndex >= scratchIndices.size) continue
+                val newCount = (selectedCount + 1).coerceAtMost(scratchIndices.size)
+                var shiftIndex = newCount - 1
+                while (shiftIndex > insertionIndex) {
+                    scratchIndices[shiftIndex] = scratchIndices[shiftIndex - 1]
+                    shiftIndex--
+                }
+                scratchIndices[insertionIndex] = tokenIndex
+                selectedCount = newCount
             }
-            if (insertionIndex >= scratchIndices.size) continue
-            val newCount = (selectedCount + 1).coerceAtMost(scratchIndices.size)
-            var shiftIndex = newCount - 1
-            while (shiftIndex > insertionIndex) {
-                scratchIndices[shiftIndex] = scratchIndices[shiftIndex - 1]
-                shiftIndex--
+            for (index in 0 until selectedCount) {
+                val tokenIndex = scratchIndices[index]
+                block(
+                    posTableIndexList[tokenIndex],
+                    wordCostList[tokenIndex],
+                    nodeIdAt(tokenIndex),
+                )
             }
-            scratchIndices[insertionIndex] = tokenIndex
-            selectedCount = newCount
-        }
-        for (index in 0 until selectedCount) {
-            val tokenIndex = scratchIndices[index]
-            block(
-                posTableIndexList[tokenIndex],
-                wordCostList[tokenIndex],
-                nodeIdAt(tokenIndex),
-            )
         }
     }
 
@@ -166,18 +181,12 @@ class TokenArray {
         rank0ArrayTokenArrayBitvector: ShortArray,
         rank1ArrayTokenArrayBitvector: ShortArray,
     ): List<TokenEntry> {
-        val b = bitvector.rank1CommonShort(
-            bitvector.select0CommonShort(
-                nodeId,
-                rank0ArrayTokenArrayBitvector
-            ).toInt(), rank1ArrayTokenArrayBitvector
-        )
-        val c = bitvector.rank1CommonShort(
-            bitvector.select0CommonShort(
-                (nodeId + 1).toShort(),
-                rank0ArrayTokenArrayBitvector
-            ).toInt(), rank1ArrayTokenArrayBitvector
-        )
+        val startSelect0 = bitvector.select0CommonShort(nodeId, rank0ArrayTokenArrayBitvector).toInt()
+        if (startSelect0 < 0) return emptyList()
+        val endSelect0 = bitvector.select0CommonShort((nodeId + 1).toShort(), rank0ArrayTokenArrayBitvector).toInt()
+        val b = bitvector.rank1CommonShort(startSelect0, rank1ArrayTokenArrayBitvector).toInt()
+        val c = if (endSelect0 < 0) posTableIndexList.size else
+            bitvector.rank1CommonShort(endSelect0, rank1ArrayTokenArrayBitvector).toInt()
         val tempList2 = mutableListOf<TokenEntry>()
         for (i in b until c) {
             tempList2.add(
@@ -194,37 +203,14 @@ class TokenArray {
     fun getListDictionaryByYomiTermIdShortArray(
         nodeId: Short,
         succinctBitVector: SuccinctBitVector
-    ): List<TokenEntry> {
-        val startSelect0 = succinctBitVector.select0(nodeId.toInt())
-        val startRank1 = succinctBitVector.rank1(startSelect0)
-        val endSelect0 = succinctBitVector.select0(nodeId + 1)
-        val endRank1 = succinctBitVector.rank1(endSelect0)
-        val tempList2 = mutableListOf<TokenEntry>()
-        for (i in startRank1 until endRank1) {
-            tempList2.add(
-                TokenEntry(
-                    posTableIndex = posTableIndexList[i],
-                    wordCost = wordCostList[i],
-                    nodeId = nodeIdAt(i),
-                )
-            )
-        }
-        return tempList2
-    }
+    ): List<TokenEntry> = getListDictionaryByYomiTermId(nodeId.toInt(), succinctBitVector)
 
     fun forEachDictionaryByYomiTermIdShortArray(
         nodeId: Short,
         succinctBitVector: SuccinctBitVector,
         block: (posTableIndex: Short, wordCost: Short, nodeId: Int) -> Unit,
     ) {
-        val startSelect0 = succinctBitVector.select0(nodeId.toInt())
-        val startRank1 = succinctBitVector.rank1(startSelect0)
-        val endSelect0 = succinctBitVector.select0(nodeId + 1)
-        val endRank1 = succinctBitVector.rank1(endSelect0)
-
-        for (i in startRank1 until endRank1) {
-            block(posTableIndexList[i], wordCostList[i], nodeIdAt(i))
-        }
+        forEachDictionaryByYomiTermId(nodeId.toInt(), succinctBitVector, block)
     }
 
     fun readExternal(

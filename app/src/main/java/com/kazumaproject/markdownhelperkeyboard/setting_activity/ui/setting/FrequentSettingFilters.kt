@@ -18,10 +18,12 @@ internal object FrequentSettingFilters {
         val desiredCategories = listOf(
             SettingCategory.KEYBOARD_DISPLAY,
             SettingCategory.INPUT_METHOD,
+            SettingCategory.MORSE,
             SettingCategory.VOICE_INPUT,
             SettingCategory.CANDIDATE_CONVERSION,
             SettingCategory.CONVERSION_ENGINE,
             SettingCategory.DICTIONARY,
+            SettingCategory.NAZUNA,
             SettingCategory.AI_CONVERSION,
             SettingCategory.CLIPBOARD_SHORTCUT,
             SettingCategory.OPERATION_FEEDBACK,
@@ -74,6 +76,8 @@ internal object FrequentSettingFilters {
             R.id.inputMethodPreferenceFragment,
             R.id.keyboardSelectionFragment,
             R.id.kanaPreferenceFragment,
+            R.id.gojuonPreferenceFragment,
+            R.id.gojuonSizeSettingsFragment,
             R.id.qwertyPreferenceFragment,
             R.id.qwertyEnglishPreferenceFragment,
             R.id.qwertyRomajiPreferenceFragment,
@@ -86,14 +90,15 @@ internal object FrequentSettingFilters {
             R.id.qwertyMarginSettingFragment,
             R.id.qwertyNumberKeyFlickSettingFragment,
             R.id.qwertyPopupStyleSettingFragment,
+            R.id.customQwertyPopupStyleSettingFragment,
             R.id.flickKeyboardPopupStyleListFragment,
             R.id.flickKeyboardSizeSettingsFragment,
             R.id.circularFlickSettingsFragment,
-            R.id.hierarchicalFlickAngleMarginFragment,
             R.id.circularSlotActionSettingFragment,
             R.id.sumireSpecialKeyEditorFragment,
                 -> SettingCategory.INPUT_METHOD
 
+            R.id.morsePreferenceFragment, R.id.morseLayoutFragment, R.id.morseMapListFragment, R.id.morseMapEditorFragment -> SettingCategory.MORSE
             R.id.voiceInputPreferenceFragment -> SettingCategory.VOICE_INPUT
 
             R.id.candidateConversionPreferenceFragment,
@@ -110,6 +115,8 @@ internal object FrequentSettingFilters {
             R.id.ngramRuleFragment,
             R.id.ngWordFragment,
                 -> SettingCategory.DICTIONARY
+
+            R.id.nazunaPreferenceFragment -> SettingCategory.NAZUNA
 
             R.id.aiConversionPreferenceFragment,
             R.id.zenzPreferenceFragment,

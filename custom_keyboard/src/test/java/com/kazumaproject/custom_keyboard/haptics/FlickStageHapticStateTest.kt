@@ -51,14 +51,11 @@ class FlickStageHapticStateTest {
         assertFalse(state.update(listOf("UP"), 1, settings)!!.suppressed)
     }
 
-    @Test fun pathsDoNotCountSubmenuEntryEchoAsAnotherStage() {
+    @Test fun twoStepPathsDoNotCountRepeatedFirstDirectionAsAnotherStage() {
         assertEquals(emptyList<String>(), twoStepHapticPath("TAP", "TAP"))
         assertEquals(listOf("UP"), twoStepHapticPath("UP", "UP"))
         assertEquals(listOf("UP"), twoStepHapticPath("UP", "TAP"))
         assertEquals(listOf("UP", "RIGHT"), twoStepHapticPath("UP", "RIGHT"))
-        assertEquals(listOf("UP", "LEFT"), hierarchicalHapticPath(listOf("TAP", "UP", "LEFT"), "LEFT"))
-        assertEquals(listOf("UP", "LEFT", "DOWN"), hierarchicalHapticPath(listOf("TAP", "UP", "LEFT"), "DOWN"))
-        assertEquals(emptyList<String>(), hierarchicalHapticPath(listOf("TAP"), "TAP"))
     }
 
     @Test fun independentBoundariesAndParentsDoNotShareSuppression() {

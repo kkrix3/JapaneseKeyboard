@@ -1,5 +1,6 @@
 package com.kazumaproject.markdownhelperkeyboard.repository
 
+import com.kazumaproject.custom_keyboard.data.PopupKeyConfigCodec
 import com.kazumaproject.custom_keyboard.data.CircularFlickDirection
 import com.kazumaproject.custom_keyboard.data.DoubleTapBinding
 import com.kazumaproject.custom_keyboard.data.FlickAction
@@ -7,6 +8,7 @@ import com.kazumaproject.custom_keyboard.data.FlickDirection
 import com.kazumaproject.custom_keyboard.data.GridPlacement
 import com.kazumaproject.custom_keyboard.data.KeyAction
 import com.kazumaproject.custom_keyboard.data.KeyActionMapper
+import com.kazumaproject.custom_keyboard.data.QwertyKeyConfigCodec
 import com.kazumaproject.custom_keyboard.data.KeyData
 import com.kazumaproject.custom_keyboard.data.KeyIconBuiltInDrawable
 import com.kazumaproject.custom_keyboard.data.KeyIconRef
@@ -24,6 +26,7 @@ import com.kazumaproject.custom_keyboard.data.automaticDoubleTapPolicy
 import com.kazumaproject.custom_keyboard.data.copyWithItems
 import com.kazumaproject.custom_keyboard.data.copyWithKeys
 import com.kazumaproject.custom_keyboard.data.effectiveDoubleTapBinding
+import com.kazumaproject.custom_keyboard.data.effectiveLongPressAction
 import com.kazumaproject.custom_keyboard.data.toCircularFlickDirection
 import com.kazumaproject.custom_keyboard.data.toKeyItem
 import com.kazumaproject.custom_keyboard.data.usesFlexiblePlacement
@@ -38,6 +41,7 @@ import com.kazumaproject.markdownhelperkeyboard.custom_keyboard.data.LongPressFl
 import com.kazumaproject.markdownhelperkeyboard.custom_keyboard.data.SpacerDefinition
 import com.kazumaproject.markdownhelperkeyboard.custom_keyboard.data.TwoStepFlickMapping
 import com.kazumaproject.markdownhelperkeyboard.custom_keyboard.data.TwoStepLongPressMappingEntity
+import com.kazumaproject.markdownhelperkeyboard.custom_keyboard.data.specialKeyLongPressAction
 import com.kazumaproject.markdownhelperkeyboard.custom_keyboard.data.toDbStrings
 import com.kazumaproject.markdownhelperkeyboard.custom_keyboard.data.toFlickAction
 import com.kazumaproject.markdownhelperkeyboard.custom_keyboard.database.KeyboardLayoutDao
@@ -194,7 +198,11 @@ class KeyboardRepository @Inject constructor(
                 // replace existing rows.
                 val normalizedKeysWithFlicks = importable.keysWithFlicks.map { keyWithFlicks ->
                     keyWithFlicks.copy(
-                        key = keyWithFlicks.key.copy(keyId = 0, ownerLayoutId = 0),
+                        key = keyWithFlicks.key.copy(
+                            keyId = 0,
+                            ownerLayoutId = 0,
+                            longPressAction = keyWithFlicks.key.specialKeyLongPressAction
+                        ),
                         flicks = keyWithFlicks.flicks.map { it.copy(ownerKeyId = 0) },
                         circularFlicks = keyWithFlicks.circularFlicks.map { it.copy(ownerKeyId = 0) },
                         twoStepFlicks = keyWithFlicks.twoStepFlicks.map { it.copy(ownerKeyId = 0) },
@@ -564,8 +572,8 @@ class KeyboardRepository @Inject constructor(
 
     /**
      * 全カスタムキーボードを走査し、`MoveToCustomKeyboard(targetStableId)` に
-     * 該当する参照箇所を集める。tap action / petal flick / circular flick /
-     * two-step flick / long-press flick / two-step long-press flick のすべてを対象。
+     * 該当する参照箇所を集める。タップ、ダブルタップ、長押しのアクションと、
+     * フリックおよび円形フリックのアクションを対象とする。
      *
      * 既存設計に合わせ、DB 文字列ではなく
      * [com.kazumaproject.custom_keyboard.data.KeyActionMapper.toKeyAction]
@@ -591,35 +599,20 @@ class KeyboardRepository @Inject constructor(
                 val keyIdentifier = key.keyIdentifier
                 val keyLabel = key.label.takeIf { it.isNotBlank() }
 
-                // 1) tap action
-                val tapAction = KeyActionMapper.toKeyAction(key.action)
-                if (tapAction is KeyAction.MoveToCustomKeyboard &&
-                    tapAction.stableId == targetStableId
-                ) {
-                    references += MoveToCustomKeyboardReference(
-                        sourceLayoutId = sourceLayoutId,
-                        sourceLayoutName = sourceLayoutName,
-                        sourceKeyIdentifier = keyIdentifier,
-                        sourceKeyLabel = keyLabel,
-                        targetStableId = targetStableId
-                    )
+                for (storedAction in listOf(key.action, key.doubleTapAction, key.specialKeyLongPressAction)) {
+                    val action = KeyActionMapper.toKeyAction(storedAction)
+                    if (action is KeyAction.MoveToCustomKeyboard && action.stableId == targetStableId) {
+                        references += MoveToCustomKeyboardReference(
+                            sourceLayoutId = sourceLayoutId,
+                            sourceLayoutName = sourceLayoutName,
+                            sourceKeyIdentifier = keyIdentifier,
+                            sourceKeyLabel = keyLabel,
+                            targetStableId = targetStableId
+                        )
+                    }
                 }
 
-                // 2) double-tap action
-                val doubleTapAction = KeyActionMapper.toKeyAction(key.doubleTapAction)
-                if (doubleTapAction is KeyAction.MoveToCustomKeyboard &&
-                    doubleTapAction.stableId == targetStableId
-                ) {
-                    references += MoveToCustomKeyboardReference(
-                        sourceLayoutId = sourceLayoutId,
-                        sourceLayoutName = sourceLayoutName,
-                        sourceKeyIdentifier = keyIdentifier,
-                        sourceKeyLabel = keyLabel,
-                        targetStableId = targetStableId
-                    )
-                }
-
-                // 3) flick mapping
+                // Flick mappings
                 for (flick in keyWithFlicks.flicks) {
                     val act = flick.toFlickAction()
                     if (act is FlickAction.Action) {
@@ -638,7 +631,7 @@ class KeyboardRepository @Inject constructor(
                     }
                 }
 
-                // 3) circular flick mapping
+                // Circular flick mappings
                 for (cflick in keyWithFlicks.circularFlicks) {
                     val act = cflick.toFlickAction()
                     if (act is FlickAction.Action) {
@@ -657,7 +650,7 @@ class KeyboardRepository @Inject constructor(
                     }
                 }
 
-                // two-step / long-press / two-step long-press は
+                // two-step flick / long-press flick / two-step long-press flick は
                 // 出力テキスト (String) を保持する設計なので、KeyAction を
                 // 持つことはなく MoveToCustomKeyboard 参照は発生しない。
                 // 将来的に actionType を持つ拡張があった場合はここに追加する。
@@ -693,7 +686,11 @@ class KeyboardRepository @Inject constructor(
         )
 
         val newKeys = originalLayout.keysWithFlicks.map { keyWithFlicks ->
-            keyWithFlicks.key.copy(keyId = 0, ownerLayoutId = 0)
+            keyWithFlicks.key.copy(
+                keyId = 0,
+                ownerLayoutId = 0,
+                longPressAction = keyWithFlicks.key.specialKeyLongPressAction
+            )
         }
 
         val newFlicksMap = originalLayout.keysWithFlicks.associate { keyWithFlicks ->
@@ -765,10 +762,13 @@ class KeyboardRepository @Inject constructor(
             if (finalLabel != null) uuid to finalLabel else null
         }.toMap()
 
+        // Mixed keys can have an empty label even with a valid tap action.
+        val mixedKeyIds = dbLayout.keys.filter { it.keyType == KeyType.MIXED_FLICK }
+            .mapNotNull { it.keyId }.toSet()
         val newFlickKeyMaps = dbLayout.flickKeyMaps
             .mapNotNull { (uuid, flickActions) ->
-                val finalLabel = uuidToFinalLabelMap[uuid]
-                if (finalLabel != null) finalLabel to flickActions else null
+                val lookupKey = if (uuid in mixedKeyIds) uuid else uuidToFinalLabelMap[uuid]
+                lookupKey?.let { it to flickActions }
             }
             .toMap()
 
@@ -921,6 +921,7 @@ class KeyboardRepository @Inject constructor(
 
             val iconRef = keyIconRefFromDb(dbKey.iconType, dbKey.iconValue)
             val specialKeyColorStyle = SpecialKeyColorStyle.fromDbValue(dbKey.specialKeyColorStyle)
+            val longPressAction = KeyActionMapper.toKeyAction(dbKey.specialKeyLongPressAction)
             val doubleTapBinding = KeyActionMapper.toKeyAction(dbKey.doubleTapAction)
                 ?.takeIf { dbKey.isSpecialKey }
                 ?.let {
@@ -937,7 +938,7 @@ class KeyboardRepository @Inject constructor(
                     label = dbKey.label,
                     row = dbKey.row,
                     column = dbKey.column,
-                    isFlickable = dbKey.keyType != KeyType.NORMAL,
+                    isFlickable = dbKey.keyType !in setOf(KeyType.NORMAL, KeyType.QWERTY),
                     keyType = dbKey.keyType,
                     rowSpan = dbKey.rowSpan,
                     colSpan = dbKey.colSpan,
@@ -948,6 +949,10 @@ class KeyboardRepository @Inject constructor(
                     action = null,
                     specialKeyColorStyle = specialKeyColorStyle,
                     doubleTapBinding = doubleTapBinding,
+                    longPressAction = longPressAction,
+                    qwertyConfig = QwertyKeyConfigCodec.decode(dbKey.qwertyConfigJson),
+                    popupMapConfig = PopupKeyConfigCodec.decode(dbKey.popupMapConfigJson)
+                        ?.takeIf { dbKey.keyType == KeyType.FREE_FLICK }?.copy(keyId = dbKey.keyIdentifier),
                     textInputBehavior = KeyTextInputBehavior.fromDbValue(dbKey.textInputBehavior)
                 )
             } else {
@@ -955,7 +960,7 @@ class KeyboardRepository @Inject constructor(
                     label = dbKey.label,
                     row = dbKey.row,
                     column = dbKey.column,
-                    isFlickable = dbKey.keyType != KeyType.NORMAL,
+                    isFlickable = dbKey.keyType !in setOf(KeyType.NORMAL, KeyType.QWERTY),
                     keyType = dbKey.keyType,
                     rowSpan = dbKey.rowSpan,
                     colSpan = dbKey.colSpan,
@@ -966,6 +971,10 @@ class KeyboardRepository @Inject constructor(
                     action = restoredAction,
                     specialKeyColorStyle = specialKeyColorStyle,
                     doubleTapBinding = doubleTapBinding,
+                    longPressAction = longPressAction,
+                    qwertyConfig = QwertyKeyConfigCodec.decode(dbKey.qwertyConfigJson),
+                    popupMapConfig = PopupKeyConfigCodec.decode(dbKey.popupMapConfigJson)
+                        ?.takeIf { dbKey.keyType == KeyType.FREE_FLICK }?.copy(keyId = dbKey.keyIdentifier),
                     textInputBehavior = KeyTextInputBehavior.fromDbValue(dbKey.textInputBehavior)
                 )
             }
@@ -1083,8 +1092,8 @@ class KeyboardRepository @Inject constructor(
             is KeyAction.MoveToCustomKeyboard -> com.kazumaproject.core.R.drawable.keyboard_24px
             KeyAction.Paste -> com.kazumaproject.core.R.drawable.content_paste_24px
             KeyAction.SelectAll -> com.kazumaproject.core.R.drawable.text_select_start_24dp
-            KeyAction.SelectLeft -> com.kazumaproject.core.R.drawable.baseline_arrow_left_24
-            KeyAction.SelectRight -> com.kazumaproject.core.R.drawable.baseline_arrow_right_24
+            KeyAction.SelectLeft -> com.kazumaproject.core.R.drawable.outline_arrow_left_alt_24
+            KeyAction.SelectRight -> com.kazumaproject.core.R.drawable.outline_arrow_right_alt_24
             KeyAction.ShiftKey -> com.kazumaproject.core.R.drawable.shift_24px
             KeyAction.CapLockKey -> com.kazumaproject.core.R.drawable.caps_lock_outline
             KeyAction.SwitchRomajiEnglish -> com.kazumaproject.core.R.drawable.language_japanese_kana_right_bold_24px
@@ -1107,7 +1116,7 @@ class KeyboardRepository @Inject constructor(
             KeyAction.DeleteAfterCursorUntilSymbol -> com.kazumaproject.core.R.drawable.backspace_24px_after_cursor
             KeyAction.DeleteAfterCursor -> com.kazumaproject.core.R.drawable.backspace_24px_after_cursor
             KeyAction.SwitchDirectMode -> com.kazumaproject.core.R.drawable.language_japanese_kana_right_24px
-            else -> null
+            else -> KeyActionMapper.iconResIdForAction(action)
         }
     }
 
@@ -1241,6 +1250,10 @@ class KeyboardRepository @Inject constructor(
                         doubleTapBinding?.action
                     ),
                     doubleTapPolicy = doubleTapBinding?.policy?.serializedName,
+                    longPressAction = KeyActionMapper.fromKeyAction(keyData.effectiveLongPressAction),
+                    popupMapConfigJson = keyData.popupMapConfig?.takeIf { keyData.keyType == KeyType.FREE_FLICK }
+                        ?.let(PopupKeyConfigCodec::encode),
+                    qwertyConfigJson = keyData.qwertyConfig?.let(QwertyKeyConfigCodec::encode),
                     textInputBehavior = keyData.textInputBehavior.dbValue
                 )
             )

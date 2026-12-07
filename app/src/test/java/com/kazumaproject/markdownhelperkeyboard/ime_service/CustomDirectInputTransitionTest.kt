@@ -49,6 +49,7 @@ class CustomDirectInputTransitionTest {
         PreferenceManager.getDefaultSharedPreferences(context).edit().clear().commit()
         AppPreference.init(context)
         it.appPreference = AppPreference
+        ReflectionHelpers.setField(it, "runtimeInputSharedPreferences", PreferenceManager.getDefaultSharedPreferences(context))
         doReturn(editor).`when`(it).getCurrentInputConnection()
         ReflectionHelpers.callInstanceMethod<Unit>(it, "attachBaseContext",
             ClassParameter.from(Context::class.java, context))

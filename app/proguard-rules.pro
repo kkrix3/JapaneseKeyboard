@@ -42,6 +42,9 @@
 -keep class com.kazumaproject.markdownhelperkeyboard.ngram_rule.ui.ThreeNodeRuleBackup { *; }
 -keep class com.kazumaproject.markdownhelperkeyboard.ngram_rule.ui.NodeFeatureInput { *; }
 
+# Keyboard order preferences use Gson's reflective enum adapter, including MORSE.
+-keep enum com.kazumaproject.markdownhelperkeyboard.ime_service.state.KeyboardType { *; }
+
 # Keep Gson generic type metadata and annotations used by backup import/export parsing.
 -keepattributes Signature
 -keepattributes RuntimeVisibleAnnotations
@@ -60,3 +63,12 @@
 
 # LiteRT-LM references kotlin-reflect helper APIs from code paths we do not use.
 -dontwarn kotlin.reflect.full.KClasses
+
+# zstd-jni looks up these decompression cursor fields by name.
+-keepclassmembers class com.github.luben.zstd.ZstdInputStreamNoFinalizer {
+    long srcPos;
+    long dstPos;
+}
+
+# Pure-C++ ARM NEON JNI engine used by the offline KanaTypoCorrector.
+-keep class com.kazumaproject.markdownhelperkeyboard.kana_typo.KanaTypoNativeEngine { *; }

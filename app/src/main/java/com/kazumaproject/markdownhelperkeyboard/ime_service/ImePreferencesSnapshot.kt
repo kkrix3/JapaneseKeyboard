@@ -33,7 +33,6 @@ data class ImeKeyboardAppearance(
     val customThemeCandidateEmptyPopupTextColor: Int,
     val customThemeShortcutIconColor: Int,
     val liquidGlassThemePreference: Boolean,
-    val liquidGlassBlurRadiousPreference: Int,
     val liquidGlassKeyBlurRadiousPreference: Int,
     val keyboardTouchEffectTypePreference: String,
     val keyboardTouchEffectQualityPreference: String,
@@ -62,6 +61,8 @@ data class ImeKeyboardAppearance(
     val inputCompositionTextColor: Int,
     val inputConversionBackgroundColor: Int,
     val inputConversionTextColor: Int,
+    val candidateIndicatorStyles: com.kazumaproject.markdownhelperkeyboard.ime_service.adapters.CandidateIndicatorStyles =
+        com.kazumaproject.markdownhelperkeyboard.ime_service.adapters.CandidateIndicatorStyles(),
 )
 
 data class ImePreferencesSnapshot(
@@ -81,6 +82,8 @@ data class ImePreferencesSnapshot(
     val isTextMacroCandidateEnable: Boolean,
     val systemNgramDictionaryEnabled: Boolean,
     val customNgramDictionaryEnabled: Boolean,
+    val showCharacterIndicators: Boolean,
+    val showCharacterTypeLabels: Boolean,
     val showDictionaryCandidateLabels: Boolean,
     val suppressHentaiganaCandidates: Boolean,
     val zeroQuerySuggestionPreference: Boolean,
@@ -99,7 +102,7 @@ data class ImePreferencesSnapshot(
     val flickThresholdShapePreferenceValue: String,
     val tfbiDiagonalRecognitionModePreferenceValue: String,
     val tfbiFlickRotationPreferenceValue: String,
-    val sumireFlickInputModePreferenceValue: String,
+    val sumireModeKeyHighlight: Boolean,
     val longPressTimeoutPreferenceValue: Int,
     val qwertyShowIMEButtonPreference: Boolean,
     val qwertyShowEmojiButtonPreference: Boolean,
@@ -109,6 +112,10 @@ data class ImePreferencesSnapshot(
     val qwertyShowSwitchRomajiEnglishPreference: Boolean,
     val qwertyEnglishDirectInputPreference: Boolean,
     val qwertyGlideInputPreference: Boolean,
+    val qwertyRomajiGlideInputPreference: Boolean,
+    val qwertyRomajiGlideDeleteByWordPreference: Boolean,
+    val qwertyGlideTrailFadeMsPreference: Int,
+    val qwertyGlideTrailWidthDpPreference: Float,
     val qwertyGlideCommitPreviousCandidateOnNewGlidePreference: Boolean,
     val qwertyGlideInsertSpaceAfterCommittingPreviousCandidatePreference: Boolean,
     val qwertyShowPopupWindowPreference: Boolean,
@@ -233,10 +240,10 @@ data class ImePreferencesSnapshot(
     val qwertyLandscapePositionPreferenceValue: Boolean,
     val qwertyLandscapeBottomMarginPreferenceValue: Int,
     val zenzEnableStatePreference: Boolean,
-    val zenzaiEnableStatePreference: Boolean,
     val zenzProfilePreference: String,
     val zenzEnableLongPressConversionPreference: Boolean,
     val zenzRerankPreference: Boolean,
+    val zenzaiDraftPreference: Boolean,
     val qwertyKeyVerticalMargin: Float,
     val qwertyKeyHorizontalGap: Float,
     val qwertyKeyIndentLarge: Float,
@@ -258,7 +265,6 @@ data class ImePreferencesSnapshot(
     val learnDictionaryPredictionCandidateLimit: Int,
     val circularFlickWindowScale: Float,
     val circularFlickDirectionCount: Int,
-    val hierarchicalFlickModeSwitchAngleMargin: Int,
     val customKeyBorderWidth: Int,
     val qwertySwitchNumberKeyWithoutNumberPreference: Boolean,
     val customRomajiZenkakuConversionEnablePreference: Boolean,
@@ -285,7 +291,6 @@ data class ImePreferencesSnapshot(
     val customThemeCandidateEmptyPopupTextColor get() = appearance.customThemeCandidateEmptyPopupTextColor
     val customThemeShortcutIconColor get() = appearance.customThemeShortcutIconColor
     val liquidGlassThemePreference get() = appearance.liquidGlassThemePreference
-    val liquidGlassBlurRadiousPreference get() = appearance.liquidGlassBlurRadiousPreference
     val liquidGlassKeyBlurRadiousPreference get() = appearance.liquidGlassKeyBlurRadiousPreference
     val keyboardTouchEffectTypePreference get() = appearance.keyboardTouchEffectTypePreference
     val keyboardTouchEffectQualityPreference get() = appearance.keyboardTouchEffectQualityPreference
@@ -382,6 +387,8 @@ data class ImePreferencesSnapshot(
                     appPreference.system_ngram_dictionary_enable_preference,
                 customNgramDictionaryEnabled =
                     appPreference.custom_ngram_dictionary_enable_preference,
+                showCharacterIndicators = appPreference.candidate_character_type_indicators_preference,
+                showCharacterTypeLabels = appPreference.candidate_character_type_labels_preference,
                 showDictionaryCandidateLabels =
                     appPreference.show_dictionary_candidate_labels_preference,
                 suppressHentaiganaCandidates =
@@ -446,8 +453,7 @@ data class ImePreferencesSnapshot(
                     appPreference.tfbi_diagonal_recognition_mode_preference.preferenceValue,
                 tfbiFlickRotationPreferenceValue =
                     appPreference.sumire_flick_rotation_preference.preferenceValue,
-                sumireFlickInputModePreferenceValue =
-                    appPreference.sumire_flick_input_mode_preference.preferenceValue,
+                sumireModeKeyHighlight = appPreference.sumire_mode_key_highlight_preference,
                 longPressTimeoutPreferenceValue =
                     appPreference.long_press_timeout_preference ?: 300,
                 qwertyShowIMEButtonPreference = appPreference.qwerty_show_ime_button ?: true,
@@ -463,6 +469,12 @@ data class ImePreferencesSnapshot(
                 qwertyEnglishDirectInputPreference =
                     appPreference.qwerty_english_direct_input_preference,
                 qwertyGlideInputPreference = appPreference.qwerty_glide_input_preference,
+                qwertyRomajiGlideInputPreference = appPreference.qwerty_romaji_glide_input_preference,
+                qwertyRomajiGlideDeleteByWordPreference =
+                    appPreference.qwerty_romaji_glide_delete_by_word_preference,
+                qwertyGlideTrailFadeMsPreference = appPreference.qwerty_glide_trail_fade_ms_preference,
+                qwertyGlideTrailWidthDpPreference =
+                    appPreference.qwerty_glide_trail_width_tenths_dp_preference / 10f,
                 qwertyGlideCommitPreviousCandidateOnNewGlidePreference =
                     appPreference.qwerty_glide_commit_previous_candidate_on_new_glide_preference,
                 qwertyGlideInsertSpaceAfterCommittingPreviousCandidatePreference =
@@ -658,14 +670,21 @@ data class ImePreferencesSnapshot(
                 qwertyLandscapeBottomMarginPreferenceValue =
                     appPreference.qwerty_keyboard_vertical_margin_bottom_landscape ?: 0,
                 zenzEnableStatePreference =
-                    AppVariantConfig.hasZenz && appPreference.enable_zenz_preference,
-                zenzaiEnableStatePreference =
-                    AppVariantConfig.hasZenz && appPreference.enable_zenzai_preference,
+                    AppVariantConfig.hasZenz &&
+                        appPreference.enable_zenz_preference &&
+                        !(com.kazumaproject.markdownhelperkeyboard.joint_ime.CandidateRerankerProvider.isSupported &&
+                            appPreference.enable_joint_ime_reranker_preference),
                 zenzProfilePreference = appPreference.zenz_profile_preference,
                 zenzEnableLongPressConversionPreference =
-                    AppVariantConfig.hasZenz && appPreference.enable_zenz_long_press_preference,
+                    (AppVariantConfig.hasZenz ||
+                        com.kazumaproject.markdownhelperkeyboard.joint_ime.CandidateRerankerProvider.isSupported) &&
+                        appPreference.enable_zenz_long_press_preference,
                 zenzRerankPreference =
-                    AppVariantConfig.hasZenz && appPreference.enable_zenz_rerank_preference,
+                    AppVariantConfig.hasZenz &&
+                        appPreference.enable_zenz_rerank_preference &&
+                        !(com.kazumaproject.markdownhelperkeyboard.joint_ime.CandidateRerankerProvider.isSupported &&
+                            appPreference.enable_joint_ime_reranker_preference),
+                zenzaiDraftPreference = AppVariantConfig.hasZenz && appPreference.enable_zenzai_preference,
                 qwertyKeyVerticalMargin = appPreference.qwerty_key_vertical_margin ?: 5.0f,
                 qwertyKeyHorizontalGap = appPreference.qwerty_key_horizontal_gap ?: 2.0f,
                 qwertyKeyIndentLarge = appPreference.qwerty_key_indent_large ?: 23.0f,
@@ -678,6 +697,7 @@ data class ImePreferencesSnapshot(
                 qwertySpecialKeyIconSize = appPreference.qwerty_special_key_icon_size ?: 18.0f,
                 keyboardSkin = appPreference.keyboardSkin,
                 appearance = ImeKeyboardAppearance(
+                    candidateIndicatorStyles = appPreference.candidateIndicatorStyles,
                     keyboardThemeMode = appPreference.theme_mode,
                     customThemeBgColor = appPreference.custom_theme_bg_color,
                     customThemeKeyColor = appPreference.custom_theme_key_color,
@@ -706,7 +726,6 @@ data class ImePreferencesSnapshot(
                         appPreference.custom_theme_special_key_text_color
                     ),
                     liquidGlassThemePreference = appPreference.liquid_glass_preference,
-                    liquidGlassBlurRadiousPreference = appPreference.liquid_glass_blur_radius,
                     liquidGlassKeyBlurRadiousPreference = appPreference.liquid_glass_key_alpha,
                     keyboardTouchEffectTypePreference =
                         appPreference.keyboard_touch_effect_type_preference,
@@ -773,8 +792,6 @@ data class ImePreferencesSnapshot(
                     appPreference.learn_dictionary_prediction_candidate_limit_preference,
                 circularFlickWindowScale = appPreference.circular_flickWindow_scale,
                 circularFlickDirectionCount = appPreference.circularFlickDirectionCount,
-                hierarchicalFlickModeSwitchAngleMargin =
-                    appPreference.hierarchical_flick_mode_switch_angle_margin_preference,
                 customKeyBorderWidth = appPreference.custom_theme_border_width,
                 qwertySwitchNumberKeyWithoutNumberPreference =
                     appPreference.qwerty_switch_number_key_without_number_preference,

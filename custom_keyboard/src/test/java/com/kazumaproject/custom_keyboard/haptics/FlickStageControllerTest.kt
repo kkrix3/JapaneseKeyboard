@@ -87,15 +87,6 @@ class FlickStageControllerTest {
                 attach(button, provider)
                 this::cancel
             }
-            "hierarchical" -> TfbiHierarchicalFlickController(context, config).run {
-                stageHaptics = feedback
-                attach(button, TfbiFlickNode.StatefulKey(label = "tap", normalMap = mapOf(
-                    TfbiFlickDirection.TAP to TfbiFlickNode.Input("tap"),
-                    TfbiFlickDirection.UP to TfbiFlickNode.SubMenu(cancelOnTap = true,
-                        nextMap = mapOf(TfbiFlickDirection.UP to TfbiFlickNode.Input("first"),
-                            TfbiFlickDirection.RIGHT to TfbiFlickNode.Input("second"))))))
-                this::cancel
-            }
             "circular" -> CustomAngleFlickController(context, config).run {
                 stageHaptics = feedback
                 attach(button, listOf(mapOf(CircularFlickDirection.TAP to FlickAction.Input("tap")) +
@@ -117,7 +108,7 @@ class FlickStageControllerTest {
     }
 
     @Test fun allRecognizersEmitFirstStageOnlyDuringMoveAndCancelCleanly() {
-        for (kind in listOf("standard", "cross-text", "special", "center", "two-step", "sticky", "hierarchical", "circular")) {
+        for (kind in listOf("standard", "cross-text", "special", "center", "two-step", "sticky", "circular")) {
             val target = target(kind)
             played.clear()
             touch(target.view, MotionEvent.ACTION_DOWN)
@@ -148,19 +139,6 @@ class FlickStageControllerTest {
             touch(target.view, MotionEvent.ACTION_CANCEL)
             target.cancel()
         }
-    }
-
-    @Test fun hierarchicalEntryEchoIsOneStageThenSecondStageAndRootReturn() {
-        val target = target("hierarchical")
-        touch(target.view, MotionEvent.ACTION_DOWN)
-        touch(target.view, MotionEvent.ACTION_MOVE, y = -50f)
-        touch(target.view, MotionEvent.ACTION_MOVE, x = 150f)
-        assertEquals(listOf(HapticPatternKind.STAGE_ADVANCE, HapticPatternKind.STAGE_ADVANCE), played)
-        touch(target.view, MotionEvent.ACTION_MOVE)
-        touch(target.view, MotionEvent.ACTION_MOVE)
-        assertEquals(listOf(HapticPatternKind.STAGE_ADVANCE, HapticPatternKind.STAGE_ADVANCE,
-            HapticPatternKind.STAGE_RETREAT, HapticPatternKind.STAGE_RETREAT), played)
-        target.cancel()
     }
 
     @Test fun specialLongPressStopsStageFeedbackAndReleaseAddsNoStageCommand() {

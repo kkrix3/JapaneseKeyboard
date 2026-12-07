@@ -79,6 +79,13 @@ data class EditorUiState(
     val showRowColumnDeleteButtons: Boolean = true
 )
 
+internal val EditorUiState.placementSpan: GridSpan
+    get() = when (val mode = editorMode) {
+        is KeyboardEditorMode.PlacingNewKey -> mode.span
+        is KeyboardEditorMode.PlacingSpacer -> mode.span
+        is KeyboardEditorMode.MovingExistingItem, KeyboardEditorMode.Normal -> placementCursor?.span ?: GridSpan(1, 1)
+    }
+
 data class LayoutTemplate(val nameResId: Int, val layout: KeyboardLayout)
 
 private data class EditorContentSnapshot(
@@ -132,6 +139,14 @@ class KeyboardEditorViewModel @Inject constructor(
         LayoutTemplate(
             R.string.template_qwerty,
             KeyboardDefaultLayouts.createQwertyTemplateLayout()
+        ),
+        LayoutTemplate(
+            R.string.template_qwerty_number,
+            KeyboardDefaultLayouts.createQwertyNumberTemplateLayout()
+        ),
+        LayoutTemplate(
+            R.string.template_qwerty_symbol,
+            KeyboardDefaultLayouts.createQwertySymbolTemplateLayout()
         ),
         LayoutTemplate(
             R.string.template_empty_5x4_flexible,
@@ -233,13 +248,6 @@ class KeyboardEditorViewModel @Inject constructor(
                     _uiState.update { it.copy(navigateBack = true) }
                 }
         }
-    }
-
-    fun onCancelEditing() {
-        currentEditingId = null
-        initialContent = null
-        isButtonDeletionWarningSuppressed = false
-        _uiState.value = EditorUiState()
     }
 
     fun hasUnsavedChanges(): Boolean {
@@ -784,7 +792,6 @@ class KeyboardEditorViewModel @Inject constructor(
             twoStepFlickKeyMaps = twoStepFlickKeyMaps.filterKeys { it !in removedKeyIds },
             longPressFlickKeyMaps = longPressFlickKeyMaps.filterKeys { it !in removedKeyIds },
             twoStepLongPressKeyMaps = twoStepLongPressKeyMaps.filterKeys { it !in removedKeyIds },
-            hierarchicalFlickMaps = hierarchicalFlickMaps.filterKeys { it !in removedKeyIds }
         )
     }
 
@@ -797,7 +804,7 @@ class KeyboardEditorViewModel @Inject constructor(
         val placementTarget = adjustHalfRowHalfCellTarget(state, safeTarget, mode)
         val cursor = PlacementCursor(
             target = placementTarget,
-            span = mode.span(),
+            span = state.placementSpan,
             policy = mode.policy(),
             source = source
         )
@@ -959,16 +966,6 @@ class KeyboardEditorViewModel @Inject constructor(
             id = "spacer_${UUID.randomUUID()}",
             placement = GridPlacement(0, 0, span.rowSpanUnits, span.columnSpanUnits)
         )
-
-    private fun KeyboardEditorMode.span(): GridSpan = when (this) {
-        KeyboardEditorMode.Normal -> GridSpan(1, 1)
-        is KeyboardEditorMode.PlacingNewKey -> span
-        is KeyboardEditorMode.PlacingSpacer -> span
-        is KeyboardEditorMode.MovingExistingItem -> {
-            val item = _uiState.value.layout.items.first { it.id == itemId }
-            GridSpan(item.placement.rowSpanUnits, item.placement.columnSpanUnits)
-        }
-    }
 
     private fun KeyboardEditorMode.policy(): InsertionPolicy = when (this) {
         KeyboardEditorMode.Normal -> InsertionPolicy.Auto2D
@@ -1181,6 +1178,14 @@ class KeyboardEditorViewModel @Inject constructor(
         finalTwoStepLongPressMaps: MutableMap<String, Map<TfbiFlickDirection, Map<TfbiFlickDirection, String>>>
     ) {
         when (newKeyData.keyType) {
+            KeyType.FREE_FLICK -> {
+                finalFlickMaps.remove(keyId)
+                finalCircularFlickMaps.remove(keyId)
+                finalLongPressFlickMaps.remove(keyId)
+                finalTwoStepMaps.remove(keyId)
+                finalTwoStepLongPressMaps.remove(keyId)
+            }
+
             KeyType.TWO_STEP_FLICK,
             KeyType.FLICK_LONG_PRESS -> {
                 finalFlickMaps.remove(keyId)

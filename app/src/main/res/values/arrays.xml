@@ -1,5 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string-array name="qwerty_romaji_initial_input_mode_entries">
+        <item>@string/qwerty_romaji_initial_input_mode_japanese</item>
+        <item>@string/qwerty_romaji_initial_input_mode_english</item>
+    </string-array>
+    <string-array name="qwerty_romaji_initial_input_mode_values">
+        <item>japanese</item>
+        <item>english</item>
+    </string-array>
+
     <string-array name="ng_word_match_mode_entries">
         <item>@string/ng_word_match_mode_partial</item>
         <item>@string/ng_word_match_mode_exact</item>
@@ -255,11 +264,13 @@
     <string-array name="gemma_translation_backend_entries">
         <item>@string/gemma_translation_backend_cpu_only</item>
         <item>@string/gemma_translation_backend_gpu_if_available</item>
+        <item>@string/ai_npu_if_available</item>
     </string-array>
 
     <string-array name="gemma_translation_backend_values">
         <item>cpu</item>
         <item>gpu_if_available</item>
+        <item>npu_if_available</item>
     </string-array>
 
     <string-array name="gemma_translation_target_language_entries">
@@ -407,21 +418,59 @@
         <item>counterclockwise</item>
     </string-array>
 
-    <string-array name="sumire_flick_input_mode_entries">
-        <item>@string/sumire_flick_input_mode_contracted</item>
-        <item>@string/sumire_flick_input_mode_voiced</item>
-        <item>@string/sumire_flick_input_mode_all</item>
-    </string-array>
 
-    <string-array name="sumire_flick_input_mode_values">
-        <item>contracted</item>
-        <item>voiced</item>
-        <item>all</item>
-    </string-array>
 
     <string-array name="tfbi_diagonal_recognition_mode_values">
         <item>legacy</item>
         <item>stable</item>
+    </string-array>
+
+    <string-array name="joint_ime_reranker_style_entries">
+        <item>@string/joint_ime_reranker_style_standard</item>
+        <item>@string/joint_ime_reranker_style_formal</item>
+        <item>@string/joint_ime_reranker_style_kana</item>
+        <item>@string/joint_ime_reranker_style_none</item>
+    </string-array>
+
+    <string-array name="joint_ime_reranker_style_values">
+        <item>standard</item>
+        <item>formal</item>
+        <item>kana</item>
+        <item>none</item>
+    </string-array>
+
+    <string-array name="joint_ime_reranker_threads_entries">
+        <item>@string/joint_ime_reranker_threads_1</item>
+        <item>@string/joint_ime_reranker_threads_2</item>
+        <item>@string/joint_ime_reranker_threads_3</item>
+        <item>@string/joint_ime_reranker_threads_4</item>
+    </string-array>
+
+    <string-array name="joint_ime_reranker_threads_values">
+        <item>1</item>
+        <item>2</item>
+        <item>3</item>
+        <item>4</item>
+    </string-array>
+
+    <string-array name="joint_ime_reranker_max_candidates_entries">
+        <item>@string/joint_ime_reranker_max_candidates_2</item>
+        <item>@string/joint_ime_reranker_max_candidates_3</item>
+        <item>@string/joint_ime_reranker_max_candidates_4</item>
+        <item>@string/joint_ime_reranker_max_candidates_5</item>
+        <item>@string/joint_ime_reranker_max_candidates_6</item>
+        <item>@string/joint_ime_reranker_max_candidates_8</item>
+        <item>@string/joint_ime_reranker_max_candidates_10</item>
+    </string-array>
+
+    <string-array name="joint_ime_reranker_max_candidates_values">
+        <item>2</item>
+        <item>3</item>
+        <item>4</item>
+        <item>5</item>
+        <item>6</item>
+        <item>8</item>
+        <item>10</item>
     </string-array>
     <string-array name="emoji_rendering_style_entries">
         <item>@string/emoji_rendering_style_device</item>

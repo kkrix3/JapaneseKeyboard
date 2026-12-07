@@ -143,7 +143,7 @@ class SmallTsuTouchTest {
         assertEquals("たたた",h.reading)
     }
     @Test fun builtInKanaSurfacesKeepImmediateTapAndPairIdentity(){
-        for(style in listOf("default","circle","sumire","second-flick","third-flick","center-guide-flick")) {
+        for(style in listOf("default","circle","sumire","second-flick","center-guide-flick")) {
             val h=Harness(layout=singleSa(style));h.tap(100);assertEquals(style,"さ",h.reading)
             h.tap(200);assertEquals(style,"っさ",h.reading)
         }
@@ -156,25 +156,14 @@ class SmallTsuTouchTest {
         h.at(MotionEvent.ACTION_UP,200,900,.1f,1f)
         assertEquals("ばっじ",h.reading)
     }
-    @Test fun circleAndHierarchyKeepTheirExistingImeCallbackSemantics(){
-        for(style in listOf("circle","third-flick")) {
-            val h=Harness(layout=singleSa(style));h.tap(100);h.tap(200)
-            assertEquals(style,"っさ",h.reading)
-            assertEquals(style,listOf(true,true),h.legacyFlickFlags)
-        }
-    }
-    @Test fun hierarchicalStageUsesFinalMultiCharacterOutput(){
-        val h=Harness(layout=singleSa("third-flick"));h.tap(100)
-        h.at(MotionEvent.ACTION_DOWN,200,200,.5f,.5f)
-        h.at(MotionEvent.ACTION_MOVE,200,210,0f,.5f)
-        h.at(MotionEvent.ACTION_MOVE,200,220,.65f,1f)
-        h.at(MotionEvent.ACTION_UP,200,900,.65f,1f)
-        assertEquals("っしょ",h.reading)
-        assertEquals(2,h.releases)
-        assertEquals(listOf(false,true),h.hapticContexts.map { it.isTwoStepFlick })
+    @Test fun circleKeepsItsExistingImeCallbackSemantics() {
+        val h = Harness(layout = singleSa("circle"))
+        h.tap(100); h.tap(200)
+        assertEquals("っさ", h.reading)
+        assertEquals(listOf(true, true), h.legacyFlickFlags)
     }
     @Test fun independentModeKeepsSingleFingerSmallTsuAcrossBuiltInKanaSurfaces() {
-        for (style in listOf("default", "circle", "sumire", "second-flick", "third-flick", "center-guide-flick")) {
+        for (style in listOf("default", "circle", "sumire", "second-flick", "center-guide-flick")) {
             val h = Harness(layout = singleSa(style))
             h.view.setIndependentMultiTouchEnabled(true)
             h.tap(100); h.tap(200)
@@ -221,7 +210,7 @@ class SmallTsuTouchTest {
 
     @Test fun stageFeedbackKeepsSmallTsuPairsAndFinalFlickInBothRoutingModes() {
         for (stage in listOf(false, true)) for (independent in listOf(false, true)) {
-            for (style in listOf("default", "circle", "sumire", "second-flick", "third-flick", "center-guide-flick")) {
+            for (style in listOf("default", "circle", "sumire", "second-flick", "center-guide-flick")) {
                 val h = Harness(layout = singleSa(style), stage = stage)
                 h.view.setIndependentMultiTouchEnabled(independent)
                 h.tap(100); h.tap(200)
@@ -244,6 +233,6 @@ class SmallTsuTouchTest {
         return KeyboardLayout(keys=listOf(source.keys.first{it.label=="さ"}.copy(row=0,column=0)),
             flickKeyMaps=source.flickKeyMaps,columnCount=1,rowCount=1,
             circularFlickKeyMaps=source.circularFlickKeyMaps,
-            twoStepFlickKeyMaps=source.twoStepFlickKeyMaps,hierarchicalFlickMaps=source.hierarchicalFlickMaps)
+            twoStepFlickKeyMaps=source.twoStepFlickKeyMaps)
     }
 }

@@ -31,8 +31,8 @@ class IMEServiceCommitAndSpaceContractTest {
             end = "override fun onFlickActionUpAfterLongPress"
         )
 
-        assertTrue(longPress.contains("KeyAction.CommitAndInsertSpace -> {}"))
-        assertTrue(flickLongPress.contains("KeyAction.CommitAndInsertSpace -> {}"))
+        assertTrue(longPress.contains("KeyAction.CommitAndInsertSpace -> return false"))
+        assertTrue(flickLongPress.contains("KeyAction.CommitAndInsertSpace -> return false"))
     }
 
     private fun imeServiceSource(): String =

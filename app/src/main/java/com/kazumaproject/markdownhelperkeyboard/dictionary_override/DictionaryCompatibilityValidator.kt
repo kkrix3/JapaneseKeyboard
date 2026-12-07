@@ -38,36 +38,56 @@ class DictionaryCompatibilityException(
 @Singleton
 class DictionaryCompatibilityValidator @Inject constructor(
     private val resolver: DictionarySourceResolver,
+    private val reader: DictionaryBinaryReader,
 ) {
     fun validateActiveState(
         forceOverrideKeys: Set<DictionaryFileKey> = emptySet(),
-    ): DictionaryCompatibilityResult {
-        val categories = activeJapaneseTokenCategories()
-        return validateSources(
-            tokenCategories = categories,
-            sourceOpener = { key ->
-                resolver.openForKeyInPlan(
-                    key = key,
-                    forceOverrideKeys = forceOverrideKeys,
-                )
-            },
-        )
-    }
+    ): DictionaryCompatibilityResult =
+        validatePlan(activeJapaneseTokenCategories(), forceOverrideKeys = forceOverrideKeys)
 
     fun validateCategoryReplacement(
         category: DictionaryCategory,
     ): DictionaryCompatibilityResult {
         if (!category.hasJapaneseTokenArray()) return DictionaryCompatibilityResult.Compatible
-        return validateSources(
-            tokenCategories = listOf(category),
-            sourceOpener = { key ->
-                resolver.openForKeyInPlan(
-                    key = key,
-                    forceOverrideCategories = setOf(category),
-                )
-            },
-        )
+        return validatePlan(listOf(category), forceOverrideCategories = setOf(category))
     }
+
+    private fun validatePlan(
+        tokenCategories: List<DictionaryCategory>,
+        forceOverrideKeys: Set<DictionaryFileKey> = emptySet(),
+        forceOverrideCategories: Set<DictionaryCategory> = emptySet(),
+    ): DictionaryCompatibilityResult = validateSources(
+        tokenCategories = tokenCategories,
+        sourceOpener = { key -> resolver.openForKeyInPlan(key, forceOverrideKeys, forceOverrideCategories) },
+        bundledSystemTokens = {
+            if (resolver.shouldUseOverrideInPlan(DictionaryFileKey.SYSTEM_TOKEN, forceOverrideKeys, forceOverrideCategories)) {
+                null
+            } else {
+                reader.loadBundledSystemTokenArray()
+            }
+        },
+        bundledTokenArray = { key ->
+            if (resolver.shouldUseOverrideInPlan(key, forceOverrideKeys, forceOverrideCategories)) {
+                null
+            } else {
+                reader.loadBundledCompactTokenArray(key)
+            }
+        },
+        bundledPosTable = {
+            if (resolver.shouldUseOverrideInPlan(DictionaryFileKey.POS_TABLE, forceOverrideKeys, forceOverrideCategories)) {
+                null
+            } else {
+                reader.loadBundledPosTable()
+            }
+        },
+        bundledConnectionMatrixSize = {
+            if (resolver.shouldUseOverrideInPlan(DictionaryFileKey.CONNECTION_ID, forceOverrideKeys, forceOverrideCategories)) {
+                null
+            } else {
+                reader.loadBundledConnectionMatrixSize()
+            }
+        },
+    )
 
     fun requireActiveStateCompatible() {
         when (val result = validateActiveState()) {
@@ -96,10 +116,14 @@ class DictionaryCompatibilityValidator @Inject constructor(
         fun validateSources(
             tokenCategories: List<DictionaryCategory>,
             sourceOpener: (DictionaryFileKey) -> InputStream,
+            bundledSystemTokens: () -> TokenArray? = { null },
+            bundledTokenArray: (DictionaryFileKey) -> TokenArray? = { null },
+            bundledPosTable: () -> Pair<ShortArray, ShortArray>? = { null },
+            bundledConnectionMatrixSize: () -> Int? = { null },
         ): DictionaryCompatibilityResult {
             val problems = mutableListOf<DictionaryCompatibilityProblem>()
-            val posTableStats = readPosTableStats(sourceOpener, problems)
-            val connectionStats = readConnectionIdStats(sourceOpener, problems)
+            val posTableStats = readPosTableStats(sourceOpener, bundledPosTable, problems)
+            val connectionStats = readConnectionIdStats(sourceOpener, bundledConnectionMatrixSize, problems)
             val connectionMatrixSize = connectionStats?.matrixSize
 
             if (posTableStats != null) {
@@ -152,7 +176,7 @@ class DictionaryCompatibilityValidator @Inject constructor(
                         .firstOrNull { it.role == DictionaryFileRole.TOKEN }
                         ?.key
                         ?: return@forEach
-                    val tokenStats = readTokenStats(sourceOpener, tokenKey) ?: return@forEach
+                    val tokenStats = readTokenStats(sourceOpener, tokenKey, bundledSystemTokens, bundledTokenArray) ?: return@forEach
                     if (tokenStats.minPosTableIndex < 0) {
                         problems += DictionaryCompatibilityProblem(
                             affectedCategory = category,
@@ -185,41 +209,49 @@ class DictionaryCompatibilityValidator @Inject constructor(
         private fun readTokenStats(
             sourceOpener: (DictionaryFileKey) -> InputStream,
             key: DictionaryFileKey,
+            bundledSystemTokens: () -> TokenArray?,
+            bundledTokenArray: (DictionaryFileKey) -> TokenArray?,
         ): TokenStats? =
             runCatching {
-                sourceOpener(key).use { input ->
-                    DictionaryBinaryReader.openZipAwareObject(input, key.name).use { objectInput ->
-                        val tokenArray = TokenArray()
-                        tokenArray.readExternal(objectInput)
-                        TokenStats(
-                            minPosTableIndex = tokenArray.minPosTableIndex(),
-                            maxPosTableIndex = tokenArray.maxPosTableIndex(),
-                        )
+                val bundled = bundledTokenArray(key)
+                    ?: if (key == DictionaryFileKey.SYSTEM_TOKEN) bundledSystemTokens() else null
+                val tokenArray = bundled ?: sourceOpener(key).use { input ->
+                    DictionaryBinaryReader.openZipAwareObject(input, key.name).use {
+                        TokenArray().apply { readExternal(it) }
                     }
                 }
+                TokenStats(
+                    minPosTableIndex = tokenArray.minPosTableIndex(),
+                    maxPosTableIndex = tokenArray.maxPosTableIndex(),
+                )
             }.onFailure {
                 Timber.w(it, "Skipping compatibility check for unreadable token file: %s", key)
             }.getOrNull()
 
         private fun readPosTableStats(
             sourceOpener: (DictionaryFileKey) -> InputStream,
+            bundledPosTable: () -> Pair<ShortArray, ShortArray>?,
             problems: MutableList<DictionaryCompatibilityProblem>,
         ): PosTableStats? =
             runCatching {
-                sourceOpener(DictionaryFileKey.POS_TABLE).use { input ->
-                    DictionaryBinaryReader.openZipAwareObject(input, DictionaryFileKey.POS_TABLE.name).use { objectInput ->
-                        val tokenArray = TokenArray()
-                        tokenArray.readPOSTable(objectInput)
-                        val leftIds = tokenArray.leftIds
-                        val rightIds = tokenArray.rightIds
-                        PosTableStats(
-                            leftRowCount = leftIds.size,
-                            rightRowCount = rightIds.size,
-                            maxLeftId = leftIds.maxOrNull()?.toInt() ?: -1,
-                            maxRightId = rightIds.maxOrNull()?.toInt() ?: -1,
-                        )
+                val bundled = bundledPosTable()
+                val (leftIds, rightIds) = if (bundled != null) {
+                    bundled
+                } else {
+                    sourceOpener(DictionaryFileKey.POS_TABLE).use { input ->
+                        DictionaryBinaryReader.openZipAwareObject(input, DictionaryFileKey.POS_TABLE.name).use { objectInput ->
+                            val tokenArray = TokenArray()
+                            tokenArray.readPOSTable(objectInput)
+                            tokenArray.leftIds to tokenArray.rightIds
+                        }
                     }
                 }
+                PosTableStats(
+                    leftRowCount = leftIds.size,
+                    rightRowCount = rightIds.size,
+                    maxLeftId = leftIds.maxOrNull()?.toInt() ?: -1,
+                    maxRightId = rightIds.maxOrNull()?.toInt() ?: -1,
+                )
             }.getOrElse { error ->
                 problems += DictionaryCompatibilityProblem(
                     affectedCategory = DictionaryCategory.COMMON,
@@ -233,9 +265,17 @@ class DictionaryCompatibilityValidator @Inject constructor(
 
         private fun readConnectionIdStats(
             sourceOpener: (DictionaryFileKey) -> InputStream,
+            bundledConnectionMatrixSize: () -> Int?,
             problems: MutableList<DictionaryCompatibilityProblem>,
         ): ConnectionIdStats? =
             runCatching {
+                val bundledSize = bundledConnectionMatrixSize()
+                if (bundledSize != null) {
+                    return@runCatching ConnectionIdStats(
+                        shortArraySize = bundledSize * bundledSize,
+                        matrixSize = bundledSize,
+                    )
+                }
                 sourceOpener(DictionaryFileKey.CONNECTION_ID).use { input ->
                     DictionaryBinaryReader.openZipAwareRaw(input, DictionaryFileKey.CONNECTION_ID.name).use { raw ->
                         val size = ConnectionIdBuilder().readShortArrayFromBytes(raw).size
