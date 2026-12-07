@@ -13,6 +13,7 @@ import com.kazumaproject.markdownhelperkeyboard.ime_service.flick_preview.Compos
 import com.kazumaproject.markdownhelperkeyboard.ime_service.input_behavior.ResolvedInputBehavior
 import com.kazumaproject.markdownhelperkeyboard.ime_service.state.InputTypeForIME
 import com.kazumaproject.markdownhelperkeyboard.setting_activity.AppPreference
+import com.kazumaproject.markdownhelperkeyboard.zenz.runtime.ZenzRuntimeClient
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -44,15 +45,19 @@ class CustomDirectInputTransitionTest {
     }
 
     private val editor = Editor()
-    private val service = spy(IMEService().apply { appPreference = AppPreference }).also {
+    private val service = spy(IMEService().apply {
         val context = ApplicationProvider.getApplicationContext<Context>()
-        PreferenceManager.getDefaultSharedPreferences(context).edit().clear().commit()
+        val preferences = PreferenceManager.getDefaultSharedPreferences(context)
+        preferences.edit().clear().commit()
         AppPreference.init(context)
-        it.appPreference = AppPreference
-        ReflectionHelpers.setField(it, "runtimeInputSharedPreferences", PreferenceManager.getDefaultSharedPreferences(context))
-        doReturn(editor).`when`(it).getCurrentInputConnection()
-        ReflectionHelpers.callInstanceMethod<Unit>(it, "attachBaseContext",
+        appPreference = AppPreference
+        zenzRuntimeClient = mock(ZenzRuntimeClient::class.java)
+        ReflectionHelpers.callInstanceMethod<Unit>(this, "attachBaseContext",
             ClassParameter.from(Context::class.java, context))
+        // The cursor settings delegate captures this service before Mockito creates the spy.
+        ReflectionHelpers.setField(this, "runtimeInputSharedPreferences", preferences)
+    }).also {
+        doReturn(editor).`when`(it).getCurrentInputConnection()
         ReflectionHelpers.setField(it, "listAdapter", mock(FloatingCandidateListAdapter::class.java))
         ReflectionHelpers.setField(it, "currentInputType", InputTypeForIME.Text)
         ReflectionHelpers.setField(it, "currentInputBehavior", ResolvedInputBehavior.COMPOSING_TEXT)

@@ -117,12 +117,17 @@ jobs:
           assert source.count(marker) == 1
           path.write_text(source.replace(marker, marker + '        it.zenzRuntimeClient = mock()\n'))
           PYCODE
-          # The release screen gained two navigation rows before its category rows.
-          # Use the corrected category assertions against the same release resources.
-          settings_test=app/src/test/java/com/kazumaproject/markdownhelperkeyboard/setting_activity/ui/setting/SettingReclassificationTest.kt
-          test "$(git hash-object "$settings_test")" = 7031bbb3312f8154055cb5008292c48e1d1e2715
+          # Exercise the release's real Room migration path through schema 54 and the
+          # two new navigation rows in Common settings, using the same test fixtures.
+          test_root=app/src/test/java/com/kazumaproject/markdownhelperkeyboard
           git fetch --quiet --no-tags --depth=1 origin "$GITHUB_SHA"
-          git show "FETCH_HEAD:$settings_test" > "$settings_test"
+          git restore --source=FETCH_HEAD --worktree -- \
+            "$test_root/setting_activity/ui/setting/SettingReclassificationTest.kt" \
+            "$test_root/database/LegacyLearningSchemaFixture.kt" \
+            "$test_root/custom_keyboard/database/FreeFlickKeyMigrationTest.kt" \
+            "$test_root/custom_keyboard/database/LegacyKeySchemaMigrationTest.kt" \
+            "$test_root/custom_keyboard/database/QwertyKeyMigrationTest.kt" \
+            "$test_root/ng_word/database/NgWordMigrationTest.kt"
           git diff --stat
       - name: Upstream Full app regression tests
         id: upstream-app

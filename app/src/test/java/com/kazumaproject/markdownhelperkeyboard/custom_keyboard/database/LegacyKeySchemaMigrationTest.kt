@@ -7,6 +7,7 @@ import androidx.sqlite.db.SupportSQLiteOpenHelper
 import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import androidx.test.core.app.ApplicationProvider
 import com.kazumaproject.markdownhelperkeyboard.database.AppDatabase
+import com.kazumaproject.markdownhelperkeyboard.database.restoreVersion52LearningSchema
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -27,12 +28,14 @@ class LegacyKeySchemaMigrationTest {
                 db.execSQL("ALTER TABLE key_definitions DROP COLUMN qwertyConfigJson")
                 db.execSQL("ALTER TABLE key_definitions DROP COLUMN popupMapConfigJson")
                 db.execSQL("ALTER TABLE key_definitions DROP COLUMN longPressAction")
+                db.restoreVersion52LearningSchema()
                 db.execSQL("PRAGMA user_version = 48")
             } finally { initial.close() }
             val migrated = Room.databaseBuilder(context, AppDatabase::class.java, name)
                 .addMigrations(AppDatabase.MIGRATION_48_49, AppDatabase.MIGRATION_49_50,
-                    AppDatabase.MIGRATION_50_51, AppDatabase.MIGRATION_51_52).allowMainThreadQueries().build()
-            try { assertEquals(52, migrated.openHelper.writableDatabase.version) }
+                    AppDatabase.MIGRATION_50_51, AppDatabase.MIGRATION_51_52,
+                    AppDatabase.MIGRATION_52_53, AppDatabase.MIGRATION_53_54).allowMainThreadQueries().build()
+            try { assertEquals(54, migrated.openHelper.writableDatabase.version) }
             finally { migrated.close() }
         } finally { context.deleteDatabase(name) }
     }

@@ -7,6 +7,7 @@ import com.google.gson.Gson
 import com.kazumaproject.markdownhelperkeyboard.custom_romaji.database.RomajiMapEntity
 import com.kazumaproject.markdownhelperkeyboard.custom_romaji.ui.RomajiMapFragment
 import com.kazumaproject.markdownhelperkeyboard.database.AppDatabase
+import com.kazumaproject.markdownhelperkeyboard.database.restoreVersion52LearningSchema
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
@@ -61,7 +62,8 @@ class RomajiBehaviorPersistenceTest {
         val name = "romaji-migration-${System.nanoTime()}.db"
         fun open() = Room.databaseBuilder(context, AppDatabase::class.java, name)
             .addMigrations(AppDatabase.MIGRATION_47_48, AppDatabase.MIGRATION_48_49,
-                AppDatabase.MIGRATION_49_50, AppDatabase.MIGRATION_50_51, AppDatabase.MIGRATION_51_52)
+                AppDatabase.MIGRATION_49_50, AppDatabase.MIGRATION_50_51, AppDatabase.MIGRATION_51_52,
+                AppDatabase.MIGRATION_52_53, AppDatabase.MIGRATION_53_54)
             .allowMainThreadQueries().build()
         suspend fun withDatabase(block: suspend (AppDatabase) -> Unit) {
             val database = open()
@@ -78,6 +80,7 @@ class RomajiBehaviorPersistenceTest {
                 db.execSQL("ALTER TABLE key_definitions DROP COLUMN qwertyConfigJson")
                 db.execSQL("ALTER TABLE key_definitions DROP COLUMN popupMapConfigJson")
                 db.execSQL("ALTER TABLE key_definitions DROP COLUMN longPressAction")
+                db.restoreVersion52LearningSchema()
                 db.execSQL("PRAGMA user_version = 47")
             }
             withDatabase { database ->

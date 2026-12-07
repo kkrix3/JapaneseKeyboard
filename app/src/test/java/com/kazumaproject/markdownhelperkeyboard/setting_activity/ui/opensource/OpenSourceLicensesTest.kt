@@ -28,9 +28,12 @@ class OpenSourceLicensesTest {
             assertEquals(items.size, items.map { it.id }.toSet().size)
             assertTrue(items.all { it.title.isNotBlank() && it.summary.isNotBlank() })
         }
-        assertEquals(138, full.count { it.id.startsWith("library/") })
-        assertEquals(136, lite.count { it.id.startsWith("library/") })
-        assertEquals(lite.map { it.id }.toSet(), fdroid.map { it.id }.toSet())
+        assertEquals(140, full.count { it.id.startsWith("library/") })
+        assertEquals(138, lite.count { it.id.startsWith("library/") })
+        val zstdJni = "library/com.github.luben:zstd-jni/1.5.7-29"
+        assertTrue(full.any { it.id == zstdJni })
+        assertTrue(lite.any { it.id == zstdJni })
+        assertEquals(lite.map { it.id }.toSet() - zstdJni, fdroid.map { it.id }.toSet())
         assertTrue(full.any { it.id == "zenz-model" })
         assertFalse(lite.any { it.id in listOf("zenz-model", "llama.cpp", "external-models") })
         assertTrue(full.any { it.id.contains("litertlm-android") })

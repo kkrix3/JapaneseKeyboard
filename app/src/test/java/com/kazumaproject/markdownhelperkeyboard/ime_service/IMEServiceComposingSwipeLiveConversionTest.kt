@@ -18,6 +18,7 @@ import com.kazumaproject.markdownhelperkeyboard.ime_service.flick_preview.Compos
 import com.kazumaproject.markdownhelperkeyboard.ime_service.models.CandidateShowFlag
 import com.kazumaproject.core.domain.state.InputMode
 import com.kazumaproject.markdownhelperkeyboard.setting_activity.AppPreference
+import com.kazumaproject.markdownhelperkeyboard.zenz.runtime.ZenzRuntimeClient
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -77,6 +78,10 @@ class IMEServiceComposingSwipeLiveConversionTest {
 
     private val service = spy(
         IMEService().also { raw ->
+            raw.appPreference = mock(AppPreference::class.java)
+            raw.zenzRuntimeClient = mock(ZenzRuntimeClient::class.java)
+            ReflectionHelpers.setField(raw, "runtimeInputSharedPreferences",
+                PreferenceManager.getDefaultSharedPreferences(context))
             ReflectionHelpers.callInstanceMethod<Unit>(
                 raw,
                 "attachBaseContext",
@@ -105,13 +110,7 @@ class IMEServiceComposingSwipeLiveConversionTest {
                 copyText = { text -> android.text.SpannableString(text) },
             ),
         )
-        it.appPreference = mock(AppPreference::class.java)
         ReflectionHelpers.setField(it, "listAdapter", mock(FloatingCandidateListAdapter::class.java))
-        ReflectionHelpers.setField(
-            it,
-            "runtimeInputSharedPreferences",
-            PreferenceManager.getDefaultSharedPreferences(context),
-        )
         ReflectionHelpers.setField(it, "qwertyGlideInputCoordinator", mock(QwertyGlideInputCoordinator::class.java))
         ReflectionHelpers.setField(it, "isLiveConversionEnable", true)
         ReflectionHelpers.setField(it, "liveConversionStartLength", 1)

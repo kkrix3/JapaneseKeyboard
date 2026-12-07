@@ -38,7 +38,7 @@ class PredictionPreferenceTest {
         assertEquals(4, snapshot.nBest)
         assertEquals(4, snapshot.userDictionaryPredictionCandidateLimit)
         assertEquals(4, snapshot.learnDictionaryPredictionCandidateLimit)
-        assertEquals(4, snapshot.learnPredictionPreference)
+        assertEquals(2, snapshot.learnPredictionPreference)
     }
 
     @Test

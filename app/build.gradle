@@ -23,6 +23,28 @@ plugins {
 def zstdJniVersion = '1.5.7-29'
 def generatedDictionaryAssets = layout.buildDirectory.dir("generated/bundledDictionary/assets")
 
+// Full JVM tests load this host library through KanaTypoNativeEngine's Robolectric fallback.
+if (System.getProperty('os.name') == 'Linux') {
+    def hostLibrary = layout.buildDirectory.file('host-native/libkana_typo_neon.so')
+    def buildKanaTypoHost = tasks.register('buildKanaTypoHost', Exec) {
+        def cpp = file('src/main/cpp')
+        def jni = new File(System.getProperty('java.home'), 'include')
+        def engine = new File(cpp, 'kana_typo_neon.cpp')
+        def bridge = new File(cpp, 'kana_typo_jni.cpp')
+        inputs.files(engine, bridge, new File(cpp, 'kana_typo_neon.h'),
+            new File(jni, 'jni.h'), new File(jni, 'linux/jni_md.h'))
+        inputs.property('hostArchitecture', System.getProperty('os.arch'))
+        outputs.file(hostLibrary)
+        commandLine 'c++', '-std=c++17', '-O3', '-ffast-math', '-DNDEBUG', '-fPIC', '-fvisibility=hidden', '-shared',
+            "-I${jni}", "-I${jni}/linux", engine, bridge, '-o', hostLibrary.get().asFile
+    }
+    tasks.withType(Test).configureEach {
+        if (name.startsWith('testFull') && name.endsWith('UnitTest')) {
+            inputs.files(buildKanaTypoHost)
+        }
+    }
+}
+
 android {
     namespace 'com.kazumaproject.markdownhelperkeyboard'
     compileSdk = 37

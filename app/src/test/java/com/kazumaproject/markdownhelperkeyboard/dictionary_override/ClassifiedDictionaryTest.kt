@@ -3,11 +3,15 @@ package com.kazumaproject.markdownhelperkeyboard.dictionary_override
 import androidx.test.core.app.ApplicationProvider
 import android.content.Context
 import androidx.preference.PreferenceManager
+import com.google.gson.Gson
 import com.google.gson.JsonParser
 import com.kazumaproject.markdownhelperkeyboard.ime_service.adapters.classifiedCandidateLabel
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.mockito.kotlin.doReturn
+import org.mockito.kotlin.spy
+import org.mockito.kotlin.whenever
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.File
@@ -142,9 +146,20 @@ class ClassifiedDictionaryTest {
         val defaults = context.getSharedPreferences("classified-literal-defaults", Context.MODE_PRIVATE)
         val store = DictionaryOverrideStore(File(context.cacheDir, "classified-literal-repairs"), prefs, defaults)
         store.removeAllOverrides()
-        val reader = DictionaryBinaryReader(DictionarySourceResolver(context, store), store)
         val category = DictionaryCategory.CLASSIFIED_PERSON_COMEDIAN
         val expected = mapOf("-2\tくりき" to "くりきひなた", "-1\tしゅうじ" to "シュージ", "-1\tまつだ" to "ﾏﾂﾀﾞ")
+        // The current dictionary encodes these spellings directly. Exercise the repair
+        // format against the published hashes independently of which release needs repairs.
+        val distributionAssets = File("../tools/classified-dictionaries/distribution-manifest.json")
+            .reader().use { JsonParser.parseReader(it).asJsonObject.getAsJsonObject("assets") }
+        val hashes = DictionaryFileSpecs.forCategory(category).associate { spec ->
+            spec.bundledAssetPath to distributionAssets.get("app/src/main/assets/${spec.bundledAssetPath}").asString
+        }
+        val repair = mapOf("assets" to hashes, "surfaces" to expected)
+        val sidecar = Gson().toJson(mapOf("categories" to mapOf("person/comedian" to repair)))
+        val resolver = spy(DictionarySourceResolver(context, store))
+        doReturn(sidecar.byteInputStream()).whenever(resolver).openBundledAsset("categories/surface-overrides.json")
+        val reader = DictionaryBinaryReader(resolver, store)
         assertEquals(expected, reader.loadLiteralSurfaces(category))
         assertTrue(reader.loadLiteralSurfaces(DictionaryCategory.CLASSIFIED_PERSON_ACTOR).isEmpty())
         for (spec in DictionaryFileSpecs.forCategory(category)) {
