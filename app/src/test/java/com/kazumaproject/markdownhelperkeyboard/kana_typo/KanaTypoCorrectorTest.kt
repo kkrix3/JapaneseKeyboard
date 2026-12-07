@@ -177,12 +177,12 @@ class KanaTypoCorrectorTest {
             assertFalse("Clean text must stay unchanged: $text -> $res", res.changed)
         }
 
-        // Measure warmed-up pure-C++ Top-K latency (must stay well within real-time IME budget)
-        val t0 = System.nanoTime()
+        // Warm the same two-pass correction path measured below (including the JVM decoder).
+        val benchmarkReading = "きょうのゆうはんはかれーをつくます"
+        repeat(5) { corrector.correctTopK(benchmarkReading, KanaTypoMode.FLICK) }
         val runs = 20
-        repeat(runs) {
-            corrector.correctTopK("きょうのゆうはんはかれーをつくます", KanaTypoMode.FLICK)
-        }
+        val t0 = System.nanoTime()
+        repeat(runs) { corrector.correctTopK(benchmarkReading, KanaTypoMode.FLICK) }
         val avgMs = (System.nanoTime() - t0) / 1_000_000.0 / runs
         assertTrue("Expected real-time latency < 15ms on CPU, got ${avgMs}ms", avgMs < 15.0)
     }
