@@ -1,0 +1,16 @@
+{
+  "baseSha": "fe383cbc19e040335b0a7e3b28c4559a71756b92",
+  "featureRef": "feature/strip-composing-kana-modifiers",
+  "featureSha": "208c7f0d2c0b62759dfe31f94bab06f093c8254c",
+  "infrastructureRef": "build/feature-apk-v1.7.175",
+  "infrastructureSha": "f1a2b944ccce3f8610cbde242bcb7d2e095f3fed",
+  "appTestFilters": [
+    "*StripKanaModifiersTest",
+    "*IMEServiceComposingSwipeLiveConversionTest",
+    "*CandidateRefreshCoordinatorTest",
+    "*DataConverterExtensionsMoveToCustomKeyboardTest"
+  ],
+  "deviceTestClasses": [
+    "com.kazumaproject.markdownhelperkeyboard.TouchComposingRangeDeviceTest"
+  ]
+}
