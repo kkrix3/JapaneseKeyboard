@@ -3,7 +3,7 @@
   "featureRef": "feature/strip-composing-kana-modifiers",
   "featureSha": "208c7f0d2c0b62759dfe31f94bab06f093c8254c",
   "infrastructureRef": "build/feature-apk-v1.7.175",
-  "infrastructureSha": "f1a2b944ccce3f8610cbde242bcb7d2e095f3fed",
+  "infrastructureSha": "74c85986e085b355e99b9ae3d9025dc3f1e4652d",
   "appTestFilters": [
     "*StripKanaModifiersTest",
     "*IMEServiceComposingSwipeLiveConversionTest",
