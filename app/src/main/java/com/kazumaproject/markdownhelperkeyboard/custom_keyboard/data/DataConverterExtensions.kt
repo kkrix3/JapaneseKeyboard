@@ -72,6 +72,7 @@ fun FlickMapping.toFlickAction(): FlickAction {
         "TOGGLE_DAKUTEN" -> KeyAction.ToggleDakuten
         "ToggleDakutenOnly" -> KeyAction.ToggleDakutenOnly
         "ToggleHandakutenOnly" -> KeyAction.ToggleHandakutenOnly
+        "StripKanaModifiers" -> KeyAction.StripKanaModifiers
         "TOGGLE_CASE" -> KeyAction.ToggleCase
         "ForceHalfWidthSpace" -> KeyAction.ForceHalfWidthSpace
         "ForceFullWidthSpace" -> KeyAction.ForceFullWidthSpace
@@ -144,6 +145,7 @@ fun CircularFlickMapping.toFlickAction(): FlickAction {
         "TOGGLE_DAKUTEN" -> KeyAction.ToggleDakuten
         "ToggleDakutenOnly" -> KeyAction.ToggleDakutenOnly
         "ToggleHandakutenOnly" -> KeyAction.ToggleHandakutenOnly
+        "StripKanaModifiers" -> KeyAction.StripKanaModifiers
         "TOGGLE_CASE" -> KeyAction.ToggleCase
         "ForceHalfWidthSpace" -> KeyAction.ForceHalfWidthSpace
         "ForceFullWidthSpace" -> KeyAction.ForceFullWidthSpace
@@ -220,6 +222,7 @@ fun FlickAction.toDbStrings(): Pair<String, String?> {
             KeyAction.ToggleDakuten -> "TOGGLE_DAKUTEN" to null
             KeyAction.ToggleDakutenOnly -> "ToggleDakutenOnly" to null
             KeyAction.ToggleHandakutenOnly -> "ToggleHandakutenOnly" to null
+            KeyAction.StripKanaModifiers -> "StripKanaModifiers" to null
             KeyAction.ToggleCase -> "TOGGLE_CASE" to null
             KeyAction.ForceHalfWidthSpace -> "ForceHalfWidthSpace" to null
             KeyAction.ForceFullWidthSpace -> "ForceFullWidthSpace" to null

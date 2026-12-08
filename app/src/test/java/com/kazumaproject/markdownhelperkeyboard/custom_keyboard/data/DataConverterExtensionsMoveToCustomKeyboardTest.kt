@@ -14,6 +14,7 @@ class DataConverterExtensionsMoveToCustomKeyboardTest {
         val cases = listOf(
             KeyAction.ToggleDakutenOnly to "ToggleDakutenOnly",
             KeyAction.ToggleHandakutenOnly to "ToggleHandakutenOnly",
+            KeyAction.StripKanaModifiers to "StripKanaModifiers",
             KeyAction.ForceHalfWidthSpace to "ForceHalfWidthSpace",
             KeyAction.ForceFullWidthSpace to "ForceFullWidthSpace",
             KeyAction.DeleteAfterCursor to "DeleteAfterCursor",

@@ -44,7 +44,8 @@ internal class CandidateRefreshCoordinator {
     fun request(
         input: String,
         flag: CandidateShowFlag,
-    ): CandidateRefreshRequest = publishLocked(input, flag)
+        applyLiveImmediately: Boolean = false,
+    ): CandidateRefreshRequest = publishLocked(input, flag, applyLiveImmediately)
 
     @Synchronized
     fun isCurrent(request: CandidateRefreshRequest): Boolean = _requests.value == request
@@ -52,6 +53,7 @@ internal class CandidateRefreshCoordinator {
     private fun publishLocked(
         input: String,
         flag: CandidateShowFlag,
+        applyLiveImmediately: Boolean = false,
     ): CandidateRefreshRequest {
         revision += 1L
         return CandidateRefreshRequest(
@@ -59,6 +61,7 @@ internal class CandidateRefreshCoordinator {
             revision = revision,
             input = input,
             flag = flag,
+            applyLiveImmediately = applyLiveImmediately,
         ).also { _requests.value = it }
     }
 }
@@ -69,4 +72,5 @@ internal data class CandidateRefreshRequest(
     val input: String,
     val flag: CandidateShowFlag,
     val publishedAtNanos: Long = System.nanoTime(),
+    val applyLiveImmediately: Boolean = false,
 )
