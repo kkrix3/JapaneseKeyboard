@@ -106,9 +106,23 @@ android {
 
     variantFilter { variant ->
         def flavorNames = variant.flavors*.name
+        if (variant.buildType.name == 'feature' && flavorNames != ['full', 'standard']) {
+            setIgnore(true)
+        }
         if (flavorNames.contains("full") && flavorNames.contains("fdroid")) {
             setIgnore(true)
         }
+    }
+
+    // Share the existing Feature distribution identity and workflow version sequence.
+    def featureCodeText = providers.gradleProperty('featureVersionCode').orElse('1').get()
+    if (!(featureCodeText ==~ /[1-9][0-9]{0,9}/) || featureCodeText.toLong() > 2100000000L) {
+        throw new GradleException('featureVersionCode must be in 1..2100000000')
+    }
+    def featureCode = featureCodeText.toInteger()
+    def featureTag = providers.gradleProperty('featureBuildTag').orElse('local').get()
+    if (!(featureTag ==~ /[a-zA-Z0-9._-]{1,100}/)) {
+        throw new GradleException('Invalid featureBuildTag')
     }
 
     def shouldSplitApks = project.hasProperty('splitApks')
@@ -141,6 +155,23 @@ android {
         releaseUnsigned {
             initWith release
             signingConfig null
+            matchingFallbacks = ['release']
+        }
+    }
+    buildTypes {
+        debug {
+            // Disposable emulator harness only; never a Feature distribution APK.
+            if (providers.gradleProperty('featureDeviceTest').orElse('false').get() == 'true') {
+                applicationIdSuffix '.feature.testbench'
+                versionNameSuffix '-feature-testbench'
+            }
+        }
+        feature {
+            initWith releaseUnsigned
+            applicationIdSuffix '.feature'
+            versionNameSuffix "-feature-${featureTag}"
+            signingConfig null
+            debuggable false
             matchingFallbacks = ['release']
         }
     }
@@ -201,6 +232,11 @@ android {
 
     applicationVariants.configureEach { variant ->
         variant.outputs.each { output ->
+            if (variant.buildType.name == 'feature') {
+                if (shouldSplitApks) throw new GradleException('Feature requires a universal APK')
+                output.versionCodeOverride = featureCode
+                output.outputFileName = "sumire-feature-${featureTag}-${variant.flavorName}-unsigned.apk"
+            }
             def flavorPrefix = variant.flavorName ? "${variant.flavorName}-" : ""
             // 分割モードが有効な場合のみ実行
             if (shouldSplitApks) {
@@ -422,7 +458,7 @@ def buildZstdAndroidLibraries = tasks.register('buildZstdAndroidLibraries', Buil
 
 androidComponents {
     onVariants(selector().withFlavor("channel", "standard")) { variant ->
-        if (variant.buildType in ['release', 'releaseUnsigned']) {
+        if (variant.buildType in ['release', 'releaseUnsigned', 'feature']) {
             // Project JNI sources take precedence over the upstream AAR's pre-stripped copies.
             // Keep the AAR for the matching Java bindings and let AGP strip the rebuilt libraries.
             variant.sources.jniLibs.addGeneratedSourceDirectory(buildZstdAndroidLibraries) { it.jniLibraries }
@@ -438,7 +474,7 @@ androidComponents {
         // LiteRT-LM scans a filesystem directory for the Tensor dispatch library.
         variant.packaging.jniLibs.useLegacyPackaging.set(true)
         variant.packaging.jniLibs.useLegacyPackagingFromBundle.set(true)
-        if (variant.buildType in ['release', 'releaseUnsigned']) {
+        if (variant.buildType in ['release', 'releaseUnsigned', 'feature']) {
             // These vendor libraries ship without a symbol table. Running strip on them
             // changes their size by a few bytes and makes AGP include duplicate .sym files.
             variant.packaging.jniLibs.keepDebugSymbols.addAll([
@@ -449,7 +485,7 @@ androidComponents {
         }
     }
     onVariants(selector().all()) { variant ->
-        if (variant.buildType in ['release', 'releaseUnsigned']) {
+        if (variant.buildType in ['release', 'releaseUnsigned', 'feature']) {
             def licenses = tasks.register("generate${variant.name.capitalize()}DictionaryLicenses", GenerateDictionaryLicenseAssets) {
                 repositoryDirectory.set(dictionaryRepository)
                 licenseInputs.from(rootProject.fileTree('tools/classified-dictionaries') {
