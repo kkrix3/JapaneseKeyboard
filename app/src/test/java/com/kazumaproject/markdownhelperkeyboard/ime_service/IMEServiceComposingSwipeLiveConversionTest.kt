@@ -13,16 +13,20 @@ import com.kazumaproject.markdownhelperkeyboard.converter.candidate.CandidateCon
 import com.kazumaproject.markdownhelperkeyboard.databinding.MainLayoutBinding
 import com.kazumaproject.markdownhelperkeyboard.ime_service.adapters.FloatingCandidateListAdapter
 import com.kazumaproject.markdownhelperkeyboard.ime_service.adapters.SuggestionAdapter
+import com.kazumaproject.markdownhelperkeyboard.ime_service.candidate.CandidateRequestToken
 import com.kazumaproject.markdownhelperkeyboard.ime_service.candidate.CandidateRefreshCoordinator
 import com.kazumaproject.markdownhelperkeyboard.ime_service.flick_preview.ComposingTextArbiter
 import com.kazumaproject.markdownhelperkeyboard.ime_service.models.CandidateShowFlag
 import com.kazumaproject.core.domain.state.InputMode
 import com.kazumaproject.markdownhelperkeyboard.setting_activity.AppPreference
+import com.kazumaproject.markdownhelperkeyboard.zenz.runtime.ZenzRuntimeClient
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -34,6 +38,8 @@ import org.robolectric.annotation.Config
 import org.robolectric.util.ReflectionHelpers
 import org.robolectric.util.ReflectionHelpers.ClassParameter
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.Continuation
+import kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
@@ -106,6 +112,7 @@ class IMEServiceComposingSwipeLiveConversionTest {
             ),
         )
         it.appPreference = mock(AppPreference::class.java)
+        it.zenzRuntimeClient = mock(ZenzRuntimeClient::class.java)
         ReflectionHelpers.setField(it, "listAdapter", mock(FloatingCandidateListAdapter::class.java))
         ReflectionHelpers.setField(
             it,
@@ -175,6 +182,112 @@ class IMEServiceComposingSwipeLiveConversionTest {
         if (nextStart != start || nextEnd != end || nextSel != target) {
             service.onUpdateSelection(target, target, nextSel, nextSel, nextStart, nextEnd)
         }
+    }
+
+    private fun stripKanaModifiers() {
+        ReflectionHelpers.callInstanceMethod<Unit>(service, "stripModifiersFromComposingReading")
+    }
+
+    private suspend fun applyLiveResult(reading: String, candidate: Candidate): Boolean =
+        suspendCoroutineUninterceptedOrReturn { continuation ->
+            IMEService::class.java.getDeclaredMethod(
+                "applyFirstSuggestionOnMainIfCurrent",
+                String::class.java, Candidate::class.java, CandidateRequestToken::class.java, Continuation::class.java,
+            ).apply { isAccessible = true }.invoke(service, reading, candidate, null, continuation)
+        }
+
+    @Test
+    fun strippingModifiersRequeriesTheWholeReadingBehindTheDisplayedCandidate() = runBlocking {
+        ReflectionHelpers.setField(service, "isFlickOnlyMode", false)
+        applyLiveCandidate(
+            reading = "がぐ",
+            tail = "せい",
+            candidate = Candidate(string = "雅具", type = 1, length = 2u, score = 100),
+        )
+        assertEquals("雅具せい", editor.content.toString())
+
+        stripKanaModifiers()
+
+        assertEquals("かくせい", inputFlow.value)
+        assertEquals("", tailRef.get())
+        assertEquals("かくせい", editor.content.toString())
+        assertEquals(0, editor.composingStart())
+        assertEquals(4, editor.composingEnd())
+        assertEquals(4, editor.selectionEnd())
+        assertEquals(CandidateShowFlag.Updating, refreshCoordinator.requests.value.flag)
+        assertEquals("かくせい", refreshCoordinator.requests.value.input)
+        assertEquals(0L, liveDelayMs())
+
+        // The regular flow collector must not demote the explicit refresh to a delayed request.
+        val request = refreshCoordinator.requests.value
+        ReflectionHelpers.callInstanceMethod<Unit>(
+            service,
+            "processInputString",
+            ClassParameter.from(String::class.java, inputFlow.value),
+            ClassParameter.from(MainLayoutBinding::class.java, mock(MainLayoutBinding::class.java)),
+        )
+        assertEquals(request, refreshCoordinator.requests.value)
+
+        val student = Candidate(string = "学生", type = 1, length = 4u, score = 100)
+        ReflectionHelpers.callInstanceMethod<Unit>(
+            service,
+            "publishSuggestionCandidates",
+            ClassParameter.from(String::class.java, "かくせい"),
+            ClassParameter.from(List::class.java, listOf(student)),
+            ClassParameter.from(List::class.java, listOf(student)),
+            ClassParameter.from(Boolean::class.javaPrimitiveType, true),
+        )
+        assertTrue(applyLiveResult("かくせい", student))
+        assertFalse(applyLiveResult("がぐ", Candidate(string = "雅具", type = 1, length = 2u, score = 100)))
+        assertEquals("学生", editor.content.toString())
+        assertEquals(0, editor.composingStart())
+        assertEquals(2, editor.composingEnd())
+        assertEquals("かくせい", inputFlow.value)
+
+        // A subsequent input does not inherit the explicit action's bypass of the toggle delay.
+        inputFlow.value += "か"
+        assertTrue(liveDelayMs() > 0)
+        ReflectionHelpers.callInstanceMethod<Unit>(
+            service,
+            "processInputString",
+            ClassParameter.from(String::class.java, inputFlow.value),
+            ClassParameter.from(MainLayoutBinding::class.java, mock(MainLayoutBinding::class.java)),
+        )
+        assertEquals("かくせいか", refreshCoordinator.requests.value.input)
+        assertFalse(refreshCoordinator.requests.value.applyLiveImmediately)
+    }
+
+    @Test
+    fun strippingModifiersKeepsTheCursorBoundaryWhenTheReadingIsUnchanged() {
+        inputFlow.value = "かく"
+        tailRef.set("せい")
+        val request = refreshCoordinator.requests.value
+        stripKanaModifiers()
+        assertEquals("かく", inputFlow.value)
+        assertEquals("せい", tailRef.get())
+        assertEquals(request, refreshCoordinator.requests.value)
+        assertEquals(0, editor.setComposingCalls)
+    }
+
+    @Test
+    fun strippingModifiersDoesNotDuplicateTheSuffixOfAPartialCandidate() {
+        inputFlow.value = "がくせい"
+        ReflectionHelpers.callInstanceMethod<Unit>(service, "beginHenkan")
+        ReflectionHelpers.setField(service, "suggestionClickNum", 1)
+        ReflectionHelpers.callInstanceMethod<Unit>(
+            service,
+            "setSuggestionComposingText",
+            ClassParameter.from(List::class.java, listOf(Candidate(string = "学", type = 5, length = 2u, score = 100))),
+            ClassParameter.from(String::class.java, inputFlow.value),
+        )
+        assertEquals("せい", tailRef.get())
+
+        stripKanaModifiers()
+
+        assertEquals("かくせい", inputFlow.value)
+        assertEquals("", tailRef.get())
+        assertEquals("かくせい", refreshCoordinator.requests.value.input)
+        assertEquals(4, editor.composingEnd())
     }
 
     @Test

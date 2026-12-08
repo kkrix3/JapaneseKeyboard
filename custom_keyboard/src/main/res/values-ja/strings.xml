@@ -22,6 +22,7 @@
     <string name="action_toggle_dakuten">濁点、小文字</string>
     <string name="action_toggle_dakuten_only">濁点 / 清音</string>
     <string name="action_toggle_handakuten_only">半濁点 / 清音</string>
+    <string name="action_strip_kana_modifiers">読み全体の濁点・半濁点（ゔ以外）を外し、っ・ぁぃぅぇぉ・ゃゅょを大きくする</string>
     <string name="action_toggle_case">英語、小文字</string>
     <string name="action_shift_key">Shift キー</string>
     <string name="action_cap_lock_key">CapLock キー</string>
