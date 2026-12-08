@@ -22,7 +22,7 @@
     <string name="action_toggle_dakuten">Dakuten / Small Characters</string>
     <string name="action_toggle_dakuten_only">Dakuten / Clear</string>
     <string name="action_toggle_handakuten_only">Handakuten / Clear</string>
-    <string name="action_strip_kana_modifiers">Clear voicing marks and expand small ya, yu, and yo in the reading</string>
+    <string name="action_strip_kana_modifiers">Clear voicing marks (except vu) and expand small tsu, vowels, ya, yu, and yo in the reading</string>
     <string name="action_toggle_case">English / Lowercase</string>
     <string name="action_shift_key">Shift Key</string>
     <string name="action_cap_lock_key">CapLock Key</string>
