@@ -118,6 +118,11 @@ object KeyActionMapper {
                 com.kazumaproject.core.R.drawable.custom_key_kana_case_24
             ),
             DisplayAction(
+                KeyAction.StripKanaModifiers,
+                context.getString(R.string.action_strip_kana_modifiers),
+                iconResIdForAction(KeyAction.StripKanaModifiers)
+            ),
+            DisplayAction(
                 KeyAction.ToggleCase,
                 context.getString(R.string.action_toggle_case),
                 com.kazumaproject.core.R.drawable.custom_key_english_case_24
@@ -242,7 +247,8 @@ object KeyActionMapper {
             KeyAction.ShowEmojiKeyboard -> com.kazumaproject.core.R.drawable.baseline_emoji_emotions_24
             KeyAction.ToggleDakuten,
             KeyAction.ToggleDakutenOnly,
-            KeyAction.ToggleHandakutenOnly -> com.kazumaproject.core.R.drawable.custom_key_kana_case_24
+            KeyAction.ToggleHandakutenOnly,
+            KeyAction.StripKanaModifiers -> com.kazumaproject.core.R.drawable.custom_key_kana_case_24
             KeyAction.ToggleCase -> com.kazumaproject.core.R.drawable.custom_key_english_case_24
             KeyAction.ShiftKey -> com.kazumaproject.core.R.drawable.shift_24px
             KeyAction.CapLockKey -> com.kazumaproject.core.R.drawable.caps_lock
@@ -311,6 +317,7 @@ object KeyActionMapper {
             is KeyAction.ToggleDakuten -> "小゛゜"
             is KeyAction.ToggleDakutenOnly -> "ToggleDakutenOnly"
             is KeyAction.ToggleHandakutenOnly -> "ToggleHandakutenOnly"
+            is KeyAction.StripKanaModifiers -> "StripKanaModifiers"
             is KeyAction.ToggleCase -> "a/A"
             is KeyAction.SwitchToKanaLayout -> "SwitchToKana"
             is KeyAction.SwitchToEnglishLayout -> "SwitchToEnglish"
@@ -386,6 +393,7 @@ object KeyActionMapper {
             "小゛゜" -> KeyAction.ToggleDakuten
             "ToggleDakutenOnly" -> KeyAction.ToggleDakutenOnly
             "ToggleHandakutenOnly" -> KeyAction.ToggleHandakutenOnly
+            "StripKanaModifiers" -> KeyAction.StripKanaModifiers
             "a/A" -> KeyAction.ToggleCase
             "SwitchToKana" -> KeyAction.SwitchToKanaLayout
             "SwitchToEnglish" -> KeyAction.SwitchToEnglishLayout

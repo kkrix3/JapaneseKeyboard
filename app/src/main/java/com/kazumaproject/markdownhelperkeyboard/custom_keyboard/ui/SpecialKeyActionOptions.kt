@@ -66,6 +66,7 @@ private fun KeyAction.specialKeyCategory(): SpecialKeyActionCategory = when (thi
     KeyAction.ToggleDakuten,
     KeyAction.ToggleDakutenOnly,
     KeyAction.ToggleHandakutenOnly,
+    KeyAction.StripKanaModifiers,
     KeyAction.ToggleCase,
     KeyAction.ToggleKatakana,
     KeyAction.ShiftKey,
