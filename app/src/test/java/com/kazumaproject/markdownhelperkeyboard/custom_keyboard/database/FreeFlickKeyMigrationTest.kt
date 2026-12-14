@@ -46,11 +46,12 @@ class FreeFlickKeyMigrationTest {
             } finally { initial.close() }
             val migrated = Room.databaseBuilder(context, AppDatabase::class.java, name)
                 .addMigrations(AppDatabase.MIGRATION_50_51, AppDatabase.MIGRATION_51_52,
-                    AppDatabase.MIGRATION_52_53, AppDatabase.MIGRATION_53_54)
+                    AppDatabase.MIGRATION_52_53, AppDatabase.MIGRATION_53_54,
+                    AppDatabase.MIGRATION_54_55, AppDatabase.MIGRATION_55_56)
                 .allowMainThreadQueries().build()
             try {
                 val db = migrated.openHelper.writableDatabase
-                assertEquals(54, db.version)
+                assertEquals(56, db.version)
                 db.query("SELECT keyId, keyIdentifier, keyType, popupMapConfigJson, longPressAction FROM key_definitions ORDER BY keyId").use {
                     assertTrue(it.moveToFirst()); assertEquals(10, it.getInt(0)); assertEquals("old", it.getString(1))
                     assertEquals("NORMAL", it.getString(2)); assertTrue(it.isNull(3))

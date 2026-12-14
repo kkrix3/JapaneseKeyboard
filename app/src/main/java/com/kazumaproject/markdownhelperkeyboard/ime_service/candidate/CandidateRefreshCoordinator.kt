@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.asStateFlow
 internal class CandidateRefreshCoordinator {
     private var sessionId: Long = 0L
     private var revision: Long = 0L
+    private var cancelSequence: Long = 0L
 
     private val _requests = MutableStateFlow(
         CandidateRefreshRequest(
@@ -22,47 +23,77 @@ internal class CandidateRefreshCoordinator {
             revision = revision,
             input = "",
             flag = CandidateShowFlag.Idle,
+            cancelRevision = 0L,
         )
     )
     val requests: StateFlow<CandidateRefreshRequest> = _requests.asStateFlow()
 
-    @Synchronized
-    fun restart(): CandidateRefreshRequest {
-        sessionId += 1L
-        revision = 0L
-        return publishLocked(input = "", flag = CandidateShowFlag.Idle)
+    fun restart(onBeforePublish: ((CandidateRefreshRequest) -> Unit)? = null): CandidateRefreshRequest {
+        val next = synchronized(this) {
+            sessionId += 1L
+            revision = 0L
+            nextRequestLocked(input = "", flag = CandidateShowFlag.Idle)
+        }
+        onBeforePublish?.invoke(next)
+        publishMonotonic(next)
+        return next
     }
 
-    @Synchronized
-    fun invalidate(): CandidateRefreshRequest {
-        sessionId += 1L
-        revision = 0L
-        return publishLocked(input = "", flag = CandidateShowFlag.Idle)
+    fun invalidate(onBeforePublish: ((CandidateRefreshRequest) -> Unit)? = null): CandidateRefreshRequest {
+        val next = synchronized(this) {
+            sessionId += 1L
+            revision = 0L
+            nextRequestLocked(input = "", flag = CandidateShowFlag.Idle)
+        }
+        onBeforePublish?.invoke(next)
+        publishMonotonic(next)
+        return next
     }
 
-    @Synchronized
     fun request(
         input: String,
         flag: CandidateShowFlag,
         applyLiveImmediately: Boolean = false,
-    ): CandidateRefreshRequest = publishLocked(input, flag, applyLiveImmediately)
+        onBeforePublish: ((CandidateRefreshRequest) -> Unit)? = null,
+    ): CandidateRefreshRequest {
+        val next = synchronized(this) {
+            nextRequestLocked(input = input, flag = flag, applyLiveImmediately = applyLiveImmediately)
+        }
+        onBeforePublish?.invoke(next)
+        publishMonotonic(next)
+        return next
+    }
 
-    @Synchronized
     fun isCurrent(request: CandidateRefreshRequest): Boolean = _requests.value == request
 
-    private fun publishLocked(
+    private fun nextRequestLocked(
         input: String,
         flag: CandidateShowFlag,
         applyLiveImmediately: Boolean = false,
     ): CandidateRefreshRequest {
         revision += 1L
+        cancelSequence += 1L
         return CandidateRefreshRequest(
             sessionId = sessionId,
             revision = revision,
             input = input,
             flag = flag,
             applyLiveImmediately = applyLiveImmediately,
-        ).also { _requests.value = it }
+            cancelRevision = cancelSequence,
+        )
+    }
+
+    private fun publishMonotonic(next: CandidateRefreshRequest) {
+        while (true) {
+            val current = _requests.value
+            if (
+                current.sessionId > next.sessionId ||
+                (current.sessionId == next.sessionId && current.revision >= next.revision)
+            ) {
+                return
+            }
+            if (_requests.compareAndSet(current, next)) return
+        }
     }
 }
 
@@ -72,5 +103,6 @@ internal data class CandidateRefreshRequest(
     val input: String,
     val flag: CandidateShowFlag,
     val publishedAtNanos: Long = System.nanoTime(),
+    val cancelRevision: Long = revision,
     val applyLiveImmediately: Boolean = false,
 )

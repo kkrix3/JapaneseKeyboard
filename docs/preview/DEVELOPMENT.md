@@ -1,6 +1,6 @@
 # Sumire development fork
 
-Preview tracks upstream release v1.7.175 (code 918). Its Full APK includes the bundled
+Preview tracks upstream release v1.7.183 (code 942). Its Full APK includes the bundled
 Nazuna model, the Zenz runtime for external models, and the compressed system dictionary.
 The Preview application ID, version-code sequence and signing environment carry forward.
 
@@ -50,7 +50,7 @@ The Preview application ID, version-code sequence and signing environment carry 
 - origin: https://github.com/kkrix3/JapaneseKeyboard.git (formal public fork)
 - upstream: https://github.com/KazumaProject/JapaneseKeyboard.git
 - PoC, read only: https://github.com/kkrix3/sumire-haptics
-- Current stable upstream baseline: `fe383cbc19e040335b0a7e3b28c4559a71756b92` (1.7.175, code 918).
+- Current stable upstream baseline: `f176a62a2294f211069155b51250b8f16fd94460` (1.7.183, code 942).
 - PoC source: `fde1890dbd0c17322cf8f063e2557cd4ef7c68de`, feature/custom-haptics.
 
 | Branch | Role |
@@ -76,7 +76,7 @@ before PR submission. Never rebase dev/preview or force-push them as a routine u
 ```bash
 git fetch upstream
 git switch dev
-git merge --ff-only v1.7.175  # Use the tag for the selected stable release.
+git merge --ff-only v1.7.183  # Use the tag for the selected stable release.
 git push origin dev
 git switch feature/custom-haptics
 git merge dev
@@ -114,13 +114,13 @@ Gradle signingConfig is explicitly null. Only the isolated Actions job handles t
 | --- | --- | --- | --- |
 | PR targeting `preview` | core, custom_keyboard, selected app regressions, changed library suites and matching app tests | API 35 for input changes, API 24/34 for emoji/font changes. Shared build or CI changes select both. | Inspected unsigned Preview for packaging changes |
 | Manual, `sign=false` (default) | Preview suites | API 35 and API 24/34 | Inspected unsigned Preview |
-| Manual, `compare_upstream=true` | Also run pinned upstream v1.7.175 suites | Same | Also build Full Standard Debug |
+| Manual, `compare_upstream=true` | Also run pinned upstream v1.7.183 suites | Same | Also build Full Standard Debug |
 | Owner on `preview`, manual, `sign=true` | Preview and pinned upstream suites | API 35 and API 24/34 | Sign this run's inspected Preview after all checks and Environment approval |
 
 To verify a PR's APK before merging, run **Sumire Full Preview CI** on that branch with
 `sign=false`. For a daily installable build select `preview`, set `sign=true`, and follow
 [SIGNING.md](SIGNING.md). A push to `preview` does not repeat the PR or manual build.
-The pinned comparison uses `fe383cbc19e040335b0a7e3b28c4559a71756b92`; Preview tests the
+The pinned comparison uses `f176a62a2294f211069155b51250b8f16fd94460`; Preview tests the
 event SHA (the merge commit for PRs). PR path selection is in `scripts/preview/pr_checks.py`.
 
 For a standalone Feature APK, manually dispatch **Sumire Full Feature CI** on its prepared

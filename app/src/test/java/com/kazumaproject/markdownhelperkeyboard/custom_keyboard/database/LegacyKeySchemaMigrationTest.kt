@@ -34,8 +34,9 @@ class LegacyKeySchemaMigrationTest {
             val migrated = Room.databaseBuilder(context, AppDatabase::class.java, name)
                 .addMigrations(AppDatabase.MIGRATION_48_49, AppDatabase.MIGRATION_49_50,
                     AppDatabase.MIGRATION_50_51, AppDatabase.MIGRATION_51_52,
-                    AppDatabase.MIGRATION_52_53, AppDatabase.MIGRATION_53_54).allowMainThreadQueries().build()
-            try { assertEquals(54, migrated.openHelper.writableDatabase.version) }
+                    AppDatabase.MIGRATION_52_53, AppDatabase.MIGRATION_53_54,
+                    AppDatabase.MIGRATION_54_55, AppDatabase.MIGRATION_55_56).allowMainThreadQueries().build()
+            try { assertEquals(56, migrated.openHelper.writableDatabase.version) }
             finally { migrated.close() }
         } finally { context.deleteDatabase(name) }
     }

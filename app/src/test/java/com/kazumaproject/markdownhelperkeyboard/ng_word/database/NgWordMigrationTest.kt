@@ -52,11 +52,12 @@ class NgWordMigrationTest {
                 .addMigrations(AppDatabase.MIGRATION_46_47, AppDatabase.MIGRATION_47_48,
                     AppDatabase.MIGRATION_48_49, AppDatabase.MIGRATION_49_50, AppDatabase.MIGRATION_50_51,
                     AppDatabase.MIGRATION_51_52,
-                    AppDatabase.MIGRATION_52_53, AppDatabase.MIGRATION_53_54)
+                    AppDatabase.MIGRATION_52_53, AppDatabase.MIGRATION_53_54,
+                    AppDatabase.MIGRATION_54_55, AppDatabase.MIGRATION_55_56)
                 .allowMainThreadQueries().build()
             try {
                 val db = migrated.openHelper.writableDatabase
-                assertEquals(54, db.version)
+                assertEquals(56, db.version)
                 db.query("SELECT matchMode FROM ng_word").use { cursor ->
                     assertTrue(cursor.moveToFirst())
                     assertEquals("PARTIAL", cursor.getString(0))

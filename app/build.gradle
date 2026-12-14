@@ -75,8 +75,8 @@ android {
         applicationId "com.kazumaproject.markdownhelperkeyboard"
         minSdk 24
         targetSdk 37
-        versionCode 918
-        versionName "1.7.175"
+        versionCode 942
+        versionName "1.7.183"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
 
         externalNativeBuild {
@@ -422,6 +422,8 @@ abstract class PackageRuntimeDictionaryAssets extends DefaultTask {
                 'symbol/tango_symbol.dat', 'symbol/yomi_symbol.dat', 'symbol/token_symbol.dat',
                 'reading_correction/tango_reading_correction.dat', 'reading_correction/yomi_reading_correction.dat', 'reading_correction/token_reading_correction.dat',
                 'kotowaza/tango_kotowaza.dat', 'kotowaza/yomi_kotowaza.dat', 'kotowaza/token_kotowaza.dat',
+                'categories/**/*.dat.zip',
+                'english_reading/*.dat.zip',
             )
         }
         if (liteEdition.get() && useZstandard.get()) {
@@ -430,8 +432,9 @@ abstract class PackageRuntimeDictionaryAssets extends DefaultTask {
                 new File(packagedAssets.get().asFile, glidePath))
         }
         def records = [:]
-        ['system/system.compact.kdict', 'english/reading.compact', 'english/word.compact',
-            'english/token.compact', 'english/english.lookup.index', 'english/grammar/categories.erol'].each { path ->
+        ['system/system.compact.kdict', 'categories/classified.compact.kdict', 'english/reading.compact',
+            'english/word.compact', 'english/token.compact', 'english/english.lookup.index',
+            'english/grammar/categories.erol'].each { path ->
             def source = new File(packagedAssets.get().asFile, path)
             boolean zstandard = useZstandard.get()
             def digest = java.security.MessageDigest.getInstance('SHA-256')
@@ -747,8 +750,11 @@ def bundledCoreDictionaryTriples = [
     [id: 4, zipped: false, tango: file("src/main/assets/symbol/tango_symbol.dat"), yomi: file("src/main/assets/symbol/yomi_symbol.dat"), token: file("src/main/assets/symbol/token_symbol.dat")],
     [id: 5, zipped: false, tango: file("src/main/assets/reading_correction/tango_reading_correction.dat"), yomi: file("src/main/assets/reading_correction/yomi_reading_correction.dat"), token: file("src/main/assets/reading_correction/token_reading_correction.dat")],
     [id: 6, zipped: false, tango: file("src/main/assets/kotowaza/tango_kotowaza.dat"), yomi: file("src/main/assets/kotowaza/yomi_kotowaza.dat"), token: file("src/main/assets/kotowaza/token_kotowaza.dat")],
+    [id: 7, zipped: true, tango: file("src/main/assets/english_reading/tango.dat.zip"), yomi: file("src/main/assets/english_reading/yomi.dat.zip"), token: file("src/main/assets/english_reading/token.dat.zip")],
 ]
 def compactSystemDictionaryAsset = generatedDictionaryAssets.map { it.file("system/system.compact.kdict") }
+def compactClassifiedDictionaryAsset = generatedDictionaryAssets.map { it.file("categories/classified.compact.kdict") }
+def bundledCategoriesDir = file("src/main/assets/categories")
 def bundledEnglishReading = file("src/main/assets/english/reading.dat.zip")
 def bundledEnglishWord = file("src/main/assets/english/word.dat")
 def bundledEnglishToken = file("src/main/assets/english/token.dat.zip")
@@ -759,6 +765,7 @@ tasks.register("generateCompactSystemDictionary") {
         bundledCoreDictionaryTriples.collectMany { [it.tango, it.yomi, it.token] } +
             [bundledPosTable, bundledEnglishReading, bundledEnglishWord, bundledEnglishToken]
     )
+    inputs.dir(bundledCategoriesDir)
     outputs.dir(generatedDictionaryAssets)
 
     doLast {
@@ -1109,6 +1116,101 @@ tasks.register("generateCompactSystemDictionary") {
         }
         if (destination.length() <= 0L) {
             throw new GradleException("Compact system dictionary was not generated")
+        }
+
+        // Pack all bundled optional classified category dictionaries into a single
+        // zero-copy KDC1 container reusing the exact same KDS2 v4 section format.
+        // (`english_reading` is enabled by default and ~70 KB, so it lives in `system.compact.kdict`
+        // to ensure default-settings users never decompress `classified.compact.kdict`.)
+        def classifiedSources = []
+        def categoriesRootPath = bundledCategoriesDir.toPath()
+        bundledCategoriesDir.eachFileRecurse(groovy.io.FileType.DIRECTORIES) { File dir ->
+            def tangoFile = new File(dir, "tango.dat.zip")
+            def yomiFile = new File(dir, "yomi.dat.zip")
+            def tokenFile = new File(dir, "token.dat.zip")
+            if (tangoFile.isFile() && yomiFile.isFile() && tokenFile.isFile()) {
+                def id = categoriesRootPath.relativize(dir.toPath()).toString().replace(File.separatorChar, '/' as char)
+                classifiedSources.add([id: id, tango: tangoFile, yomi: yomiFile, token: tokenFile])
+            }
+        }
+        classifiedSources.sort { it.id }
+
+        def encodedClassified = classifiedSources.collect { source ->
+            def tango = readObjects(source.tango as File, true, 3)
+            def yomi = readObjects(source.yomi as File, true, 4)
+            def token = readObjects(source.token as File, true, 4)
+            int[] rawTermIds = (int[]) yomi[3]
+            boolean identityTerms = isIdentityTermIds(rawTermIds)
+            boolean sortedSiblings = areYomiSiblingsSorted((BitSet) yomi[0], (char[]) yomi[2])
+            int flags = (identityTerms ? 1 : 0) | (sortedSiblings ? 2 : 0)
+            def w = makeLeBuffer()
+            w.writeSuccinctSection((BitSet) tango[0])
+            w.writePackedCharSection(packChars((char[]) tango[2]))
+            w.writeSuccinctSection((BitSet) yomi[0])
+            w.writeSuccinctSection((BitSet) yomi[1])
+            w.writePackedCharSection(packChars((char[]) yomi[2]))
+            if (identityTerms) {
+                w.writeIntLE(rawTermIds.length)
+                w.writeIntLE(0)
+            } else {
+                w.writePackedIntSection(packInts(rawTermIds))
+            }
+            w.writeSuccinctSection((BitSet) token[3])
+            w.writeShortArraySection((short[]) token[0])
+            w.writeShortArraySection((short[]) token[1])
+            w.writePackedIntSection(packInts((int[]) token[2]))
+            w.align8()
+            [
+                id: source.id as String,
+                idBytes: (source.id as String).getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                flags: flags,
+                bytes: w.baos.toByteArray(),
+            ]
+        }
+
+        def classifiedStrBuf = makeLeBuffer()
+        def strOffsets = encodedClassified.collect { item ->
+            int off = classifiedStrBuf.baos.size()
+            byte[] b = (byte[]) item.idBytes
+            classifiedStrBuf.baos.write(b)
+            [offset: off, length: b.length]
+        }
+        classifiedStrBuf.align8()
+        byte[] strTableBytes = classifiedStrBuf.baos.toByteArray()
+
+        int kdcHeaderAndDir = 16 + encodedClassified.size() * 20
+        int kdcAlignedDir = (kdcHeaderAndDir + 7) & ~7
+        int kdcStringTableOffset = kdcAlignedDir
+        int kdcCursorOffset = kdcStringTableOffset + strTableBytes.length
+
+        def kdcHeaderBuf = makeLeBuffer()
+        kdcHeaderBuf.baos.write([(byte) 0x4B, (byte) 0x44, (byte) 0x43, (byte) 0x31] as byte[]) // KDC1
+        kdcHeaderBuf.writeIntLE(1)
+        kdcHeaderBuf.writeIntLE(encodedClassified.size())
+        kdcHeaderBuf.writeIntLE(kdcStringTableOffset)
+        encodedClassified.eachWithIndex { item, idx ->
+            int secOff = kdcCursorOffset
+            int secLen = ((byte[]) item.bytes).length
+            kdcCursorOffset += secLen
+            kdcHeaderBuf.writeIntLE(strOffsets[idx].offset as int)
+            kdcHeaderBuf.writeIntLE(strOffsets[idx].length as int)
+            kdcHeaderBuf.writeIntLE(item.flags as int)
+            kdcHeaderBuf.writeIntLE(secOff)
+            kdcHeaderBuf.writeIntLE(secLen)
+        }
+        kdcHeaderBuf.align8()
+
+        def classifiedDest = compactClassifiedDictionaryAsset.get().asFile
+        classifiedDest.parentFile.mkdirs()
+        new BufferedOutputStream(new FileOutputStream(classifiedDest)).withCloseable { output ->
+            output.write(kdcHeaderBuf.baos.toByteArray())
+            output.write(strTableBytes)
+            encodedClassified.each { item ->
+                output.write((byte[]) item.bytes)
+            }
+        }
+        if (classifiedDest.length() <= 0L) {
+            throw new GradleException("Compact classified dictionary was not generated")
         }
 
         def englishReading = readObjects(bundledEnglishReading, true, 4)
@@ -1932,4 +2034,199 @@ tasks.matching { it.name.startsWith("generateFull") && it.name.endsWith("Assets"
 // Full lint reads the generated model directory directly from the flavor source set.
 tasks.matching { it.name.contains("Full") && it.name.toLowerCase(Locale.ROOT).contains("lint") }.configureEach {
     dependsOn(prepareNazunaModel)
+}
+
+abstract class VerifyLearnBackupR8RoundTripTask extends DefaultTask {
+    @PathSensitive(PathSensitivity.RELATIVE)
+    @InputFile
+    abstract RegularFileProperty getProguardRulesFile()
+
+    @PathSensitive(PathSensitivity.RELATIVE)
+    @InputDirectory
+    abstract DirectoryProperty getKotlinClassesDir()
+
+    @Classpath
+    abstract ConfigurableFileCollection getRuntimeClasspath()
+
+    @OutputFile
+    abstract RegularFileProperty getStampFile()
+
+    @TaskAction
+    void verify() {
+        File classesRoot = kotlinClassesDir.get().asFile
+        File workDir = stampFile.get().asFile.parentFile
+        workDir.mkdirs()
+
+        File inputJar = new File(workDir, "learn-backup-input.jar")
+        File minifiedJar = new File(workDir, "learn-backup-r8.jar")
+        File extraRules = new File(workDir, "r8-test-extra.pro")
+
+        List<File> targetClasses = []
+        [
+            "com/kazumaproject/markdownhelperkeyboard/learning/backup",
+            "com/kazumaproject/markdownhelperkeyboard/learning/database",
+        ].each { relDir ->
+            File dir = new File(classesRoot, relDir)
+            if (dir.isDirectory()) {
+                dir.listFiles()?.each { f ->
+                    if (f.isFile() && f.name.endsWith(".class") &&
+                        (relDir.endsWith("/backup") || f.name == "LearnEntity.class" || f.name.startsWith("LearnEntity\$"))) {
+                        targetClasses.add(f)
+                    }
+                }
+            }
+        }
+        if (targetClasses.isEmpty()) {
+            throw new GradleException("verifyLearnBackupR8RoundTrip: no compiled backup/LearnEntity classes found in ${classesRoot}")
+        }
+
+        new java.util.jar.JarOutputStream(new FileOutputStream(inputJar)).withCloseable { jos ->
+            targetClasses.each { classFile ->
+                String entryName = classesRoot.toPath().relativize(classFile.toPath()).toString().replace(File.separatorChar, '/' as char)
+                jos.putNextEntry(new java.util.jar.JarEntry(entryName))
+                jos.write(classFile.bytes)
+                jos.closeEntry()
+            }
+        }
+
+        List<File> gsonJars = []
+        List<File> libraryJars = []
+        runtimeClasspath.files.each { f ->
+            if (!f.exists() || !f.name.endsWith(".jar")) return
+            if (f.name.startsWith("gson-")) {
+                gsonJars.add(f)
+            } else {
+                libraryJars.add(f)
+            }
+        }
+        if (gsonJars.isEmpty()) {
+            throw new GradleException("verifyLearnBackupR8RoundTrip: gson jar not found on runtime classpath")
+        }
+
+        // Only silence missing Android/optional references in the minimal subset; keep rules come
+        // solely from app/proguard-rules.pro so missing keep rules genuinely fail this check.
+        extraRules.text = """
+            -dontwarn **
+            -ignorewarnings
+        """.stripIndent()
+
+        List<String> r8Args = [
+            "--release",
+            "--classfile",
+            "--pg-conf", proguardRulesFile.get().asFile.absolutePath,
+            "--pg-conf", extraRules.absolutePath,
+            "--lib", System.getProperty("java.home"),
+            "--output", minifiedJar.absolutePath,
+        ]
+        libraryJars.each { lib ->
+            r8Args.add("--classpath")
+            r8Args.add(lib.absolutePath)
+        }
+        r8Args.add(inputJar.absolutePath)
+        gsonJars.each { g ->
+            r8Args.add(g.absolutePath)
+        }
+
+        Class<?> r8Class = Class.forName("com.android.tools.r8.R8")
+        r8Class.getMethod("main", String[].class).invoke(null, [r8Args as String[]] as Object[])
+
+        List<URL> loaderUrls = [minifiedJar.toURI().toURL()]
+        libraryJars.each { lib -> loaderUrls.add(lib.toURI().toURL()) }
+
+        ClassLoader platformParent = ClassLoader.getPlatformClassLoader()
+        new URLClassLoader(loaderUrls as URL[], platformParent).withCloseable { loader ->
+            Class<?> entityCls = loader.loadClass("com.kazumaproject.markdownhelperkeyboard.learning.database.LearnEntity")
+            Class<?> codecCls = loader.loadClass("com.kazumaproject.markdownhelperkeyboard.learning.backup.LearnDictionaryBackupCodec")
+            Object codec = codecCls.getField("INSTANCE").get(null)
+
+            def ctor = entityCls.getConstructor(
+                String.class, String.class, int.class, Short.class, Short.class,
+                int.class, long.class, boolean.class, int.class, int.class,
+                int.class, boolean.class, long.class, Integer.class,
+            )
+            Object umbrella = ctor.newInstance(
+                "かさ", "傘", 2772, (short) 1851, (short) 1851,
+                2, 1_700_000_000_000L, false, 4500, 1,
+                0, false, 1L, 7,
+            )
+
+            // Resolve encode/decode regardless of obfuscated Gson class name in minified JAR.
+            def encodeMethod = codecCls.methods.find { it.name == "encode" && it.parameterCount == 3 }
+            def decodeMethod = codecCls.methods.find { it.name == "decode" && it.parameterCount == 2 }
+            if (encodeMethod == null || decodeMethod == null) {
+                throw new GradleException("verifyLearnBackupR8RoundTrip: encode/decode methods missing after R8")
+            }
+            Class<?> gsonCls = encodeMethod.parameterTypes[2]
+            Object gson = gsonCls.getDeclaredConstructor().newInstance()
+
+            String encoded = (String) encodeMethod.invoke(codec, [umbrella], 10_000L, gson)
+            if (!encoded.contains('"formatVersion":2') ||
+                !encoded.contains('"lastEventSeq":10000') ||
+                !encoded.contains('"entries":') ||
+                !encoded.contains('"input":"かさ"') ||
+                !encoded.contains('"out":"傘"')) {
+                throw new GradleException("verifyLearnBackupR8RoundTrip: unexpected R8-encoded JSON: ${encoded}")
+            }
+
+            Object payload = decodeMethod.invoke(codec, encoded, gson)
+            long decodedSeq = (long) payload.class.getMethod("getLastEventSeq").invoke(payload)
+            List<?> decodedEntries = (List<?>) payload.class.getMethod("getEntries").invoke(payload)
+            if (decodedSeq != 10_000L || decodedEntries.size() != 1) {
+                throw new GradleException("verifyLearnBackupR8RoundTrip: unexpected decoded payload seq=${decodedSeq}, size=${decodedEntries.size()}")
+            }
+            Object restored = decodedEntries[0]
+            if (!entityCls.isInstance(restored)) {
+                throw new GradleException("verifyLearnBackupR8RoundTrip: decoded element is ${restored?.class?.name}, expected LearnEntity")
+            }
+            if (entityCls.getMethod("getInput").invoke(restored) != "かさ" ||
+                entityCls.getMethod("getOut").invoke(restored) != "傘" ||
+                entityCls.getMethod("getLastUsedEventSeq").invoke(restored) != 1L) {
+                throw new GradleException("verifyLearnBackupR8RoundTrip: decoded LearnEntity fields mismatch: ${restored}")
+            }
+
+            // Legacy JSON array format must also round-trip on the R8-minified bytecode.
+            String legacyJson = '[{"input":"かさ","out":"傘","score":2772,"usageCount":2,"lastUsedAt":1700000000000,"isPhrase":false,"baseScore":4500,"explicitCount":1,"penaltyCount":0,"isManualScore":false,"lastUsedEventSeq":1}]'
+            Object legacyPayload = decodeMethod.invoke(codec, legacyJson, gson)
+            List<?> legacyEntries = (List<?>) legacyPayload.class.getMethod("getEntries").invoke(legacyPayload)
+            if (legacyEntries.size() != 1 || !entityCls.isInstance(legacyEntries[0])) {
+                throw new GradleException("verifyLearnBackupR8RoundTrip: legacy array decode failed on R8 bytecode")
+            }
+
+            // Foreign backup JSON (e.g. N-gram rule backup) must be rejected with IllegalArgumentException.
+            boolean rejectedForeign = false
+            try {
+                decodeMethod.invoke(codec, '{"version":2,"rules":[]}', gson)
+            } catch (java.lang.reflect.InvocationTargetException ite) {
+                if (ite.targetException instanceof IllegalArgumentException) {
+                    rejectedForeign = true
+                } else {
+                    throw ite.targetException
+                }
+            }
+            if (!rejectedForeign) {
+                throw new GradleException("verifyLearnBackupR8RoundTrip: foreign N-gram JSON was not rejected on R8 bytecode")
+            }
+        }
+
+        stampFile.get().asFile.text = "OK\n"
+    }
+}
+
+def verifyLearnBackupR8RoundTrip = tasks.register("verifyLearnBackupR8RoundTrip", VerifyLearnBackupR8RoundTripTask) {
+    dependsOn("compileFullStandardDebugKotlin")
+    proguardRulesFile.set(layout.projectDirectory.file("proguard-rules.pro"))
+    kotlinClassesDir.set(layout.buildDirectory.dir("intermediates/built_in_kotlinc/fullStandardDebug/compileFullStandardDebugKotlin/classes"))
+    runtimeClasspath.from(
+        configurations.named("fullStandardDebugCompileClasspath").map { cfg ->
+            cfg.incoming.artifactView { view ->
+                view.attributes { attrs ->
+                    attrs.attribute(Attribute.of("artifactType", String), "android-classes-jar")
+                }
+            }.files
+        }
+    )
+    stampFile.set(layout.buildDirectory.file("intermediates/verifyLearnBackupR8RoundTrip/verified.stamp"))
+}
+tasks.named("check").configure {
+    dependsOn(verifyLearnBackupR8RoundTrip)
 }

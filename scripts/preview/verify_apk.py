@@ -55,10 +55,10 @@ def main():
             assert f'lib/{abi}/libzenz.so' in names, f'Missing Zenz runtime: {abi}'
             assert any(n.startswith(f'lib/{abi}/') and 'litert' in n.lower() for n in names), f'Missing Gemma runtime: {abi}'
         assert not any(re.match(r'META-INF/[^/]+\.(RSA|DSA|EC|SF)$', n) for n in names)
-        dictionary = 'system/system.compact.kdict'
         dictionary_assets = json.loads(archive.read('assets/dictionary-assets.json'))
-        assert dictionary_assets['assets'][dictionary]['compression'] == 'zstd'
-        assert f'assets/{dictionary}.zst' in names, 'Missing compressed system dictionary'
+        for dictionary in ('system/system.compact.kdict', 'categories/classified.compact.kdict'):
+            assert dictionary_assets['assets'][dictionary]['compression'] == 'zstd'
+            assert f'assets/{dictionary}.zst' in names, f'Missing compressed dictionary: {dictionary}'
         assert 'assets/nazuna/nazuna-xsmall-q4_k_m.gguf' in names, 'Missing bundled Nazuna model'
         font_hash = '15671215ab769fdc7162a045d56fd7d7e477c51b04e6b3c761d914d8fdd6cc44'
         emoji_fonts = [n for n in names if n.endswith('.ttf') and

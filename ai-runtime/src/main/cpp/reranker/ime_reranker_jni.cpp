@@ -13,6 +13,7 @@ namespace {
 
 struct RerankerHandle {
     std::mutex mu;
+    std::atomic<int64_t> cancel_revision{0};
     ime::FimReranker reranker;
 };
 
@@ -96,7 +97,11 @@ Java_com_kazumaproject_ai_ImeRerankerEngine_nativeLoad(
     opts.quiet_logs = true;
 
     auto holder = std::make_shared<RerankerHandle>();
-    if (!holder->reranker.load(path, opts)) {
+    try {
+        if (!holder->reranker.load(path, opts)) {
+            return 0;
+        }
+    } catch (...) {
         return 0;
     }
 
@@ -133,10 +138,31 @@ Java_com_kazumaproject_ai_ImeRerankerEngine_nativeSetThreads(
     holder->reranker.set_n_threads(static_cast<int32_t>(n_threads));
 }
 
+JNIEXPORT void JNICALL
+Java_com_kazumaproject_ai_ImeRerankerEngine_nativeSetCancelRevision(
+    JNIEnv * /*env*/,
+    jobject /*thiz*/,
+    jlong handle_id,
+    jlong revision
+) {
+    auto holder = get_handle(handle_id);
+    if (!holder) return;
+    const int64_t next = static_cast<int64_t>(revision);
+    if (next <= 0) {
+        holder->cancel_revision.store(0, std::memory_order_relaxed);
+        return;
+    }
+    int64_t cur = holder->cancel_revision.load(std::memory_order_relaxed);
+    while (cur < next &&
+           !holder->cancel_revision.compare_exchange_weak(
+               cur, next, std::memory_order_relaxed, std::memory_order_relaxed)) {
+    }
+}
+
 /**
  * Returns a flat float[] of length (2 + K):
  *   [0] = elapsed_ms (float)
- *   [1] = timed_out  (1.0f if timed out, 0.0f otherwise)
+ *   [1] = timed_out  (1.0f if timed out or cancelled, 0.0f otherwise)
  *   [2..2+K-1] = length-normalized log-likelihood scores for each candidate.
  */
 JNIEXPORT jfloatArray JNICALL
@@ -150,10 +176,19 @@ Java_com_kazumaproject_ai_ImeRerankerEngine_nativeScore(
     jobjectArray candidates,
     jfloat length_penalty,
     jdouble timeout_ms,
-    jstring style
+    jstring style,
+    jlong expected_revision
 ) {
     auto holder = get_handle(handle_id);
     if (!holder || !candidates) return nullptr;
+
+    const int64_t exp_rev = static_cast<int64_t>(expected_revision);
+    if (exp_rev > 0) {
+        const int64_t cur_rev = holder->cancel_revision.load(std::memory_order_relaxed);
+        if (cur_rev > 0 && cur_rev != exp_rev) {
+            return nullptr;
+        }
+    }
 
     const jsize count = env->GetArrayLength(candidates);
     if (count <= 0) return nullptr;
@@ -172,9 +207,15 @@ Java_com_kazumaproject_ai_ImeRerankerEngine_nativeScore(
     }
 
     ime::ScoreResult res;
-    {
+    try {
         std::lock_guard<std::mutex> lock(holder->mu);
         if (!holder->reranker.is_loaded()) return nullptr;
+        if (exp_rev > 0) {
+            const int64_t cur_rev = holder->cancel_revision.load(std::memory_order_relaxed);
+            if (cur_rev > 0 && cur_rev != exp_rev) {
+                return nullptr;
+            }
+        }
         res = holder->reranker.score_with_metrics(
             left,
             right,
@@ -182,8 +223,12 @@ Java_com_kazumaproject_ai_ImeRerankerEngine_nativeScore(
             cands,
             static_cast<float>(length_penalty),
             static_cast<double>(timeout_ms),
-            style_str
+            style_str,
+            &holder->cancel_revision,
+            exp_rev
         );
+    } catch (...) {
+        return nullptr;
     }
 
     if (static_cast<jsize>(res.scores.size()) != count) return nullptr;

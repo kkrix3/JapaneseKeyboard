@@ -6,6 +6,7 @@ import android.provider.OpenableColumns
 import androidx.preference.PreferenceManager
 import com.kazumaproject.markdownhelperkeyboard.converter.candidate.Candidate
 import com.kazumaproject.markdownhelperkeyboard.converter.path_algorithm.ChunkLattice
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -171,7 +172,11 @@ object CandidateRerankerProvider {
      * Ensures the active Nazuna GGUF exists on disk (extracting the bundled APK asset atomically
      * on first run or after an app update changes asset byte size). Safe to call on Dispatchers.IO.
      */
-    fun ensureModelReady(context: Context): File? {
+    fun ensureModelReady(
+        context: Context,
+        checkCancelled: () -> Unit = {},
+    ): File? {
+        checkCancelled()
         val prefs = PreferenceManager.getDefaultSharedPreferences(context)
         val customPath = prefs.getString(PREF_CUSTOM_MODEL_PATH, "").orEmpty()
         if (customPath.isNotBlank()) {
@@ -181,6 +186,7 @@ object CandidateRerankerProvider {
 
         if (hasBundledModelAsset(context)) {
             synchronized(extractLock) {
+                checkCancelled()
                 val destDir = File(context.filesDir, MODEL_SUBDIR).apply { mkdirs() }
                 val dest = File(destDir, TARGET_GGUF_FILENAME)
                 val expectedSize = bundledModelSizeBytes(context)
@@ -191,8 +197,19 @@ object CandidateRerankerProvider {
                     val tmp = File(destDir, "$TARGET_GGUF_FILENAME.tmp")
                     try {
                         context.assets.open(BUNDLED_ASSET_PATH).use { input ->
-                            FileOutputStream(tmp).use { output -> input.copyTo(output) }
+                            checkCancelled()
+                            FileOutputStream(tmp).use { output ->
+                                val buffer = ByteArray(64 * 1024)
+                                while (true) {
+                                    checkCancelled()
+                                    val count = input.read(buffer)
+                                    if (count < 0) break
+                                    checkCancelled()
+                                    output.write(buffer, 0, count)
+                                }
+                            }
                         }
+                        checkCancelled()
                         if (!tmp.renameTo(dest)) {
                             tmp.copyTo(dest, overwrite = true)
                             tmp.delete()
@@ -202,6 +219,9 @@ object CandidateRerankerProvider {
                             dest.name,
                             dest.length() / (1024.0 * 1024.0),
                         )
+                    } catch (cancellation: CancellationException) {
+                        tmp.delete()
+                        throw cancellation
                     } catch (t: Throwable) {
                         tmp.delete()
                         Timber.e(t, "Nazuna: failed to extract bundled asset %s", BUNDLED_ASSET_PATH)
@@ -253,6 +273,95 @@ object CandidateRerankerProvider {
         }
         return ProseBayesianCandidateReranker(scorer, fusionConfig) to scorer
     }
+
+    internal fun buildRerankCacheKey(
+        leftContext: String,
+        rightContext: String,
+        rawInput: String,
+        style: String,
+        candidates: List<RerankCandidateInput>,
+    ): String {
+        val clippedLeft = CandidateReranker.clipLeftContext(leftContext)
+        val clippedRight = CandidateReranker.clipRightContext(rightContext)
+        val normalizedStyle = style.ifEmpty { "standard" }
+        return buildString(clippedLeft.length + clippedRight.length + rawInput.length + normalizedStyle.length + candidates.size * 32) {
+            append(normalizedStyle).append('\u001F')
+            append(clippedLeft).append('\u001F')
+            append(clippedRight).append('\u001F')
+            append(rawInput).append('\u001F')
+            fun appendCandidateFeatures(c: RerankCandidateInput) {
+                append(c.surface).append('\u001D')
+                append(c.reading).append('\u001D')
+                append(c.viterbiCost).append('\u001D')
+                append(if (c.typoChannelCost == 0f) 0 else c.typoChannelCost.toBits()).append('\u001D')
+                append(c.predictedExtraChars).append('\u001D')
+                append(if (c.isUserOrLearnedExact) '1' else '0')
+                append(if (c.isStandaloneUnigram) '1' else '0').append('\u001D')
+                append(c.candidate.correctionMask).append('\u001D')
+                append(c.sourceBucket.ordinal)
+            }
+            for (c in candidates) {
+                appendCandidateFeatures(c)
+                if (c.alternateHypotheses.isNotEmpty()) {
+                    for (alt in c.alternateHypotheses) {
+                        append('\u001C')
+                        appendCandidateFeatures(alt)
+                    }
+                }
+                append('\u001E')
+            }
+        }
+    }
+
+    internal data class CachedRerankSelection(
+        val surface: String,
+        /** `0` = primary [RerankCandidateInput.candidate], `1..k` = `alternateHypotheses[idx - 1].candidate`. */
+        val hypothesisIndex: Int = 0,
+    )
+
+    internal fun encodeRerankCacheSelection(
+        reranked: List<Candidate>,
+        candidates: List<RerankCandidateInput>,
+    ): List<CachedRerankSelection> {
+        val bySurface = candidates.associateBy { it.surface }
+        return reranked.map { chosen ->
+            val entry = bySurface[chosen.string]
+            val hypIdx = when {
+                entry == null -> 0
+                entry.candidate === chosen -> 0
+                else -> {
+                    val altRefIdx = entry.alternateHypotheses.indexOfFirst { it.candidate === chosen }
+                    when {
+                        altRefIdx >= 0 -> altRefIdx + 1
+                        entry.candidate == chosen -> 0
+                        else -> {
+                            val altEqIdx = entry.alternateHypotheses.indexOfFirst { it.candidate == chosen }
+                            if (altEqIdx >= 0) altEqIdx + 1 else 0
+                        }
+                    }
+                }
+            }
+            CachedRerankSelection(surface = chosen.string, hypothesisIndex = hypIdx)
+        }
+    }
+
+    internal fun resolveRerankCacheSelection(
+        selections: List<CachedRerankSelection>,
+        candidates: List<RerankCandidateInput>,
+    ): List<Candidate>? {
+        val bySurface = candidates.associateBy { it.surface }
+        val resolved = ArrayList<Candidate>(selections.size)
+        for (sel in selections) {
+            val entry = bySurface[sel.surface] ?: return null
+            val cand = if (sel.hypothesisIndex == 0) {
+                entry.candidate
+            } else {
+                entry.alternateHypotheses.getOrNull(sel.hypothesisIndex - 1)?.candidate ?: return null
+            }
+            resolved.add(cand)
+        }
+        return if (resolved.size == candidates.size) resolved else null
+    }
 }
 
 /**
@@ -262,20 +371,23 @@ object CandidateRerankerProvider {
 private class LazyAiRuntimeCandidateReranker(
     private val appContext: Context,
     @Volatile
-    private var threads: Int = DEFAULT_NAZUNA_THREADS,
+    private var threads: Int = defaultNazunaThreads(),
     private val fusionConfig: JointCandidateFusion.Config = JointCandidateFusion.Config(),
 ) : CandidateReranker {
 
     private companion object {
         const val PREF_THREADS: String = "joint_ime_reranker_threads_preference"
-        const val DEFAULT_NAZUNA_THREADS: Int = 2
+        fun defaultNazunaThreads(
+            availableProcessors: Int = Runtime.getRuntime().availableProcessors(),
+        ): Int = CandidateReranker.defaultNazunaThreads(availableProcessors)
     }
 
     private fun readConfiguredThreads(): Int {
         val prefs = PreferenceManager.getDefaultSharedPreferences(appContext)
+        val defaultThreads = defaultNazunaThreads()
         val raw = runCatching { prefs.getString(PREF_THREADS, null)?.toIntOrNull() }.getOrNull()
-            ?: runCatching { prefs.getInt(PREF_THREADS, DEFAULT_NAZUNA_THREADS) }.getOrNull()
-            ?: threads
+            ?: runCatching { prefs.getInt(PREF_THREADS, defaultThreads) }.getOrNull()
+            ?: defaultThreads
         return raw.coerceIn(1, 4)
     }
 
@@ -286,13 +398,18 @@ private class LazyAiRuntimeCandidateReranker(
         scorer.setThreads(clamped)
     }
 
+    override fun setCancelRevision(revision: Long) {
+        scorer.setCancelRevision(revision)
+    }
+
     private val lifecycleMutex = Mutex()
     private val scorer = AiRuntimeProseLmScorer(defaultThreads = threads)
     private val delegate = ProseBayesianCandidateReranker(scorer, fusionConfig)
     private val cacheLock = Any()
-    private val rerankCache = object : LinkedHashMap<String, List<String>>(64, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<String>>?): Boolean =
-            size > 64
+    private val rerankCache = object : LinkedHashMap<String, List<CandidateRerankerProvider.CachedRerankSelection>>(64, 0.75f, true) {
+        override fun removeEldestEntry(
+            eldest: MutableMap.MutableEntry<String, List<CandidateRerankerProvider.CachedRerankSelection>>?,
+        ): Boolean = size > 64
     }
 
     @Volatile
@@ -311,20 +428,13 @@ private class LazyAiRuntimeCandidateReranker(
         rawInput: String,
         style: String,
         candidates: List<RerankCandidateInput>,
-    ): String {
-        val clippedLeft = CandidateReranker.clipLeftContext(leftContext)
-        val clippedRight = CandidateReranker.clipRightContext(rightContext)
-        val normalizedStyle = style.ifEmpty { "standard" }
-        return buildString(clippedLeft.length + clippedRight.length + rawInput.length + normalizedStyle.length + candidates.size * 8) {
-            append(normalizedStyle).append('\u001F')
-            append(clippedLeft).append('\u001F')
-            append(clippedRight).append('\u001F')
-            append(rawInput).append('\u001F')
-            for (c in candidates) {
-                append(c.surface).append('\u001E')
-            }
-        }
-    }
+    ): String = CandidateRerankerProvider.buildRerankCacheKey(
+        leftContext = leftContext,
+        rightContext = rightContext,
+        rawInput = rawInput,
+        style = style,
+        candidates = candidates,
+    )
 
     override fun getCachedRerank(
         leftContext: String,
@@ -335,10 +445,8 @@ private class LazyAiRuntimeCandidateReranker(
     ): List<Candidate>? {
         if (!isReady || candidates.size <= 1) return null
         val key = buildCacheKey(leftContext, rightContext, rawInput, style, candidates)
-        val orderedSurfaces = synchronized(cacheLock) { rerankCache[key] } ?: return null
-        val bySurface = candidates.associateBy { it.surface }
-        val resolved = orderedSurfaces.mapNotNull { bySurface[it]?.candidate }
-        return if (resolved.size == candidates.size) resolved else null
+        val selections = synchronized(cacheLock) { rerankCache[key] } ?: return null
+        return CandidateRerankerProvider.resolveRerankCacheSelection(selections, candidates)
     }
 
     override suspend fun syncEnabled(enabled: Boolean): Boolean {
@@ -425,25 +533,48 @@ private class LazyAiRuntimeCandidateReranker(
         style: String,
         candidates: List<RerankCandidateInput>,
         timeoutMs: Long,
+        expectedRevision: Long,
+    ): List<Candidate>? = rerankWithPrecomputedScores(
+        leftContext = leftContext,
+        rightContext = rightContext,
+        rawInput = rawInput,
+        style = style,
+        candidates = candidates,
+        precomputedLmScores = emptyMap(),
+        timeoutMs = timeoutMs,
+        expectedRevision = expectedRevision,
+    )
+
+    override suspend fun rerankWithPrecomputedScores(
+        leftContext: String,
+        rightContext: String,
+        rawInput: String,
+        style: String,
+        candidates: List<RerankCandidateInput>,
+        precomputedLmScores: Map<String, Float>,
+        timeoutMs: Long,
+        expectedRevision: Long,
     ): List<Candidate>? {
         if (!isReady || candidates.size <= 1) return null
         val effectiveStyle = style.ifEmpty { "standard" }
         getCachedRerank(leftContext, rightContext, rawInput, effectiveStyle, candidates)?.let { return it }
         val t0 = System.nanoTime()
         val beforeTop1 = candidates.firstOrNull()?.surface
-        val reranked = delegate.rerank(
+        val reranked = delegate.rerankWithPrecomputedScores(
             leftContext = leftContext,
             rightContext = rightContext,
             rawInput = rawInput,
             style = effectiveStyle,
             candidates = candidates,
+            precomputedLmScores = precomputedLmScores,
             timeoutMs = timeoutMs,
+            expectedRevision = expectedRevision,
         )
         val elapsedMs = (System.nanoTime() - t0) / 1e6
         if (reranked != null) {
             val key = buildCacheKey(leftContext, rightContext, rawInput, effectiveStyle, candidates)
             synchronized(cacheLock) {
-                rerankCache[key] = reranked.map { it.string }
+                rerankCache[key] = CandidateRerankerProvider.encodeRerankCacheSelection(reranked, candidates)
             }
             Timber.d(
                 "JointReranker: K=%d %.1fms style=%s left='%s'(%d) '%s' -> '%s' (was '%s')",
@@ -477,10 +608,28 @@ private class LazyAiRuntimeCandidateReranker(
         style: String,
         chunkLattice: ChunkLattice?,
         timeoutMs: Long,
-    ): List<Candidate> {
-        if (!isReady || chunkLattice == null) return emptyList()
+    ): List<Candidate> = decodeChunkLatticeWithScores(
+        leftContext = leftContext,
+        rightContext = rightContext,
+        rawInput = rawInput,
+        style = style,
+        chunkLattice = chunkLattice,
+        timeoutMs = timeoutMs,
+    ).candidates
+
+    override suspend fun decodeChunkLatticeWithScores(
+        leftContext: String,
+        rightContext: String,
+        rawInput: String,
+        style: String,
+        chunkLattice: ChunkLattice?,
+        timeoutMs: Long,
+    ): BunsetsuNazunaBeamDecoder.BeamDecodeResult {
+        if (!isReady || chunkLattice == null) {
+            return BunsetsuNazunaBeamDecoder.BeamDecodeResult(emptyList(), 0.0, false)
+        }
         val effectiveStyle = style.ifEmpty { "standard" }
-        return delegate.decodeChunkLattice(
+        return delegate.decodeChunkLatticeWithScores(
             leftContext = leftContext,
             rightContext = rightContext,
             rawInput = rawInput,

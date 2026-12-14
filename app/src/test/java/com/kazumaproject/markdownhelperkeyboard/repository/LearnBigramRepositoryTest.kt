@@ -40,7 +40,13 @@ class LearnBigramRepositoryTest {
         val bonuses = repository.lookupContextBonuses("お疲れ様です", "よろしく", nowMs = now)
         assertTrue((bonuses["よろしくお願いします"] ?: 0) > 0)
 
+        // Cached fast-path returns the exact same map without hitting the DAO.
+        val cachedBonuses = repository.lookupContextBonusesIfCached("お疲れ様です", "よろしく", nowMs = now)
+        assertEquals(bonuses, cachedBonuses)
+        assertEquals(null, repository.lookupContextBonusesIfCached("未キャッシュの語", "よろしく", nowMs = now))
+
         repository.deleteAll()
+        assertEquals(null, repository.lookupContextBonusesIfCached("お疲れ様です", "よろしく", nowMs = now))
         assertTrue(repository.lookupZeroQueryNext("お疲れ様です", limit = 6, nowMs = now).isEmpty())
     }
 
@@ -70,6 +76,22 @@ class LearnBigramRepositoryTest {
             listOf("frequent"),
             repository.lookupZeroQueryNext("p3", limit = 6, nowMs = now).map { it.nextOut },
         )
+    }
+
+    @Test
+    fun contextOptInPreservesSpecialTokensInBothDirections() = runBlocking {
+        val repository = LearnBigramRepository(InMemoryLearnBigramDao())
+        for (token in listOf("★", "😀", "(^^)", "！")) {
+            val transitions = listOf(
+                LearnBigramRepository.Transition("今日", "よみ", token),
+                LearnBigramRepository.Transition(token, "です", "です"),
+            )
+            repository.recordBigrams(transitions)
+            assertTrue(repository.lookupZeroQueryNext(token).isEmpty())
+            repository.recordBigrams(transitions, allowSpecialTokens = true)
+            assertEquals("です", repository.lookupZeroQueryNext(token).single().nextOut)
+            assertTrue(repository.lookupZeroQueryNext("今日").any { it.nextOut == token })
+        }
     }
 
     private class InMemoryLearnBigramDao : LearnBigramDao {

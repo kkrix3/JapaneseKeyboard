@@ -14,6 +14,8 @@ import com.kazumaproject.markdownhelperkeyboard.converter.engine.PredictionAggre
 import com.kazumaproject.markdownhelperkeyboard.converter.engine.PredictionConfig
 import com.kazumaproject.markdownhelperkeyboard.converter.utility.UtilityCandidateConfig
 import com.kazumaproject.markdownhelperkeyboard.converter.date.DateCandidateConfig
+import com.kazumaproject.markdownhelperkeyboard.learning.LearningEligibilityPolicy
+import com.kazumaproject.markdownhelperkeyboard.learning.LearningStrength
 import com.kazumaproject.markdownhelperkeyboard.setting_activity.AppPreference
 import com.kazumaproject.markdownhelperkeyboard.ime_service.voice_input.VoiceInputSettings
 import com.kazumaproject.markdownhelperkeyboard.variant.AppVariantConfig
@@ -75,6 +77,7 @@ data class ImePreferencesSnapshot(
     val isOmissionSearchEnable: Boolean,
     val delayTime: Int,
     val isLearnDictionaryMode: Boolean,
+    val learningStrength: LearningStrength = if (isLearnDictionaryMode) LearningStrength.HIGH else LearningStrength.OFF,
     val incognitoModeDetectionPreference: Boolean,
     val showLearnedCandidatesInIncognitoPreference: Boolean,
     val isUserDictionaryEnable: Boolean,
@@ -87,6 +90,8 @@ data class ImePreferencesSnapshot(
     val showDictionaryCandidateLabels: Boolean,
     val suppressHentaiganaCandidates: Boolean,
     val zeroQuerySuggestionPreference: Boolean,
+    val zeroQueryDisplayAsNormalCandidate: Boolean = true,
+    val zeroQueryToggleEnabled: Boolean = true,
     val hankakuPreference: Boolean,
     val customDirectModeSpaceHankakuPreference: Boolean,
     val isLiveConversionEnable: Boolean,
@@ -150,6 +155,7 @@ data class ImePreferencesSnapshot(
     val candidateColumnsLandscape: String,
     val candidateTabVisibility: Boolean,
     val stabilizeCandidateStripHeightPreference: Boolean,
+    val candidateFullscreenButtonVisibility: Boolean = true,
     val symbolKeyboardFirstItem: SymbolMode,
     val defaultEmojiSkinTone: String,
     val isCustomKeyboardTwoWordsOutputEnable: Boolean,
@@ -258,7 +264,7 @@ data class ImePreferencesSnapshot(
     val conversionCandidatesRomajiEnablePreference: Boolean,
     val enableZenzRightContextPreference: Boolean,
     val learnFirstCandidateDictionaryPreference: Boolean,
-    val learnDictionaryAllowMixedSymbolsNumbersPreference: Boolean,
+    val learningEligibilityPolicy: LearningEligibilityPolicy,
     val enablePredictionSearchLearnDictionaryPreference: Boolean,
     val learnPredictionPreference: Int,
     val userDictionaryPredictionCandidateLimit: Int,
@@ -375,7 +381,8 @@ data class ImePreferencesSnapshot(
                 flickEditorPreviewDelayMillis = appPreference.flick_editor_preview_delay_ms,
                 isOmissionSearchEnable = appPreference.omission_search_preference ?: false,
                 delayTime = appPreference.time_same_pronounce_typing_preference ?: 1000,
-                isLearnDictionaryMode = appPreference.learn_dictionary_preference ?: true,
+                isLearnDictionaryMode = appPreference.learningStrength.isEnabled,
+                learningStrength = appPreference.learningStrength,
                 incognitoModeDetectionPreference =
                     appPreference.incognito_mode_detection_preference,
                 showLearnedCandidatesInIncognitoPreference =
@@ -394,6 +401,9 @@ data class ImePreferencesSnapshot(
                 suppressHentaiganaCandidates =
                     appPreference.suppress_hentaigana_candidates_preference,
                 zeroQuerySuggestionPreference = appPreference.zero_query_suggestion_preference,
+                zeroQueryDisplayAsNormalCandidate =
+                    appPreference.zero_query_display_as_normal_candidate_preference,
+                zeroQueryToggleEnabled = appPreference.zero_query_toggle_visibility_preference,
                 hankakuPreference = appPreference.space_hankaku_preference ?: false,
                 customDirectModeSpaceHankakuPreference =
                     appPreference.custom_direct_mode_space_hankaku_preference ?: true,
@@ -524,6 +534,8 @@ data class ImePreferencesSnapshot(
                 candidateTabVisibility = appPreference.candidate_tab_preference,
                 stabilizeCandidateStripHeightPreference =
                     appPreference.stabilize_candidate_strip_height_preference,
+                candidateFullscreenButtonVisibility =
+                    appPreference.candidate_fullscreen_button_visibility_preference,
                 symbolKeyboardFirstItem = appPreference.symbol_mode_preference,
                 defaultEmojiSkinTone = appPreference.default_emoji_skin_tone_preference,
                 isCustomKeyboardTwoWordsOutputEnable =
@@ -781,8 +793,7 @@ data class ImePreferencesSnapshot(
                     AppVariantConfig.hasZenz && appPreference.enable_zenz_right_context_preference,
                 learnFirstCandidateDictionaryPreference =
                     appPreference.learn_first_candidate_dictionary_preference,
-                learnDictionaryAllowMixedSymbolsNumbersPreference =
-                    appPreference.learn_dictionary_allow_mixed_symbols_numbers_preference,
+                learningEligibilityPolicy = appPreference.learningEligibilityPolicy,
                 enablePredictionSearchLearnDictionaryPreference =
                     appPreference.enable_prediction_search_learn_dictionary_preference,
                 learnPredictionPreference = appPreference.learn_prediction_preference,

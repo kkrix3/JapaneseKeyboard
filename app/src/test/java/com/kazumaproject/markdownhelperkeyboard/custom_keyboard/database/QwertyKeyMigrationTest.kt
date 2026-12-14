@@ -40,10 +40,11 @@ class QwertyKeyMigrationTest {
             val migrated = Room.databaseBuilder(context, AppDatabase::class.java, name)
                 .addMigrations(AppDatabase.MIGRATION_49_50, AppDatabase.MIGRATION_50_51,
                     AppDatabase.MIGRATION_51_52,
-                    AppDatabase.MIGRATION_52_53, AppDatabase.MIGRATION_53_54).allowMainThreadQueries().build()
+                    AppDatabase.MIGRATION_52_53, AppDatabase.MIGRATION_53_54,
+                    AppDatabase.MIGRATION_54_55, AppDatabase.MIGRATION_55_56).allowMainThreadQueries().build()
             try {
                 val db = migrated.openHelper.writableDatabase
-                assertEquals(54, db.version)
+                assertEquals(56, db.version)
                 db.query("SELECT name FROM keyboard_layouts WHERE layoutId = 1").use {
                     assertTrue(it.moveToFirst())
                     assertEquals("Original", it.getString(0))

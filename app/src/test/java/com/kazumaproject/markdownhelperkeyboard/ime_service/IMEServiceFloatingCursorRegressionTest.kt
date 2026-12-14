@@ -43,7 +43,6 @@ class IMEServiceFloatingCursorRegressionTest {
     private val service = IMEService().also {
         ReflectionHelpers.callInstanceMethod<Unit>(it, "attachBaseContext", ClassParameter.from(Context::class.java, context))
         it.appPreference = mock<AppPreference>()
-        // This partial service fixture does not run Hilt injection. Full builds still cancel Zenz.
         it.zenzRuntimeClient = mock()
         ReflectionHelpers.setField(it, "listAdapter", mock<FloatingCandidateListAdapter>())
         ReflectionHelpers.setField(it, "runtimeInputSharedPreferences", PreferenceManager.getDefaultSharedPreferences(context))
