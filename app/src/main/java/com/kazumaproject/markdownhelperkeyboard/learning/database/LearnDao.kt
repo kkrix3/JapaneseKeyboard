@@ -55,6 +55,27 @@ interface LearnDao {
     @Query("SELECT COUNT(*) FROM learn_table")
     suspend fun countAll(): Int
 
+    @Query("SELECT COALESCE(MAX(lastUsedEventSeq), 0) FROM learn_table")
+    suspend fun maxLastUsedEventSeq(): Long
+
+    @Query("SELECT lastEventSeq FROM learn_event_seq_meta WHERE id = 1")
+    suspend fun getPersistedEventSeq(): Long?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertPersistedEventSeq(meta: LearnEventSeqMeta)
+
+    suspend fun persistEventSeq(seq: Long) {
+        upsertPersistedEventSeq(
+            LearnEventSeqMeta(
+                id = LearnEventSeqMeta.SINGLETON_ID,
+                lastEventSeq = seq.coerceAtLeast(0L),
+            ),
+        )
+    }
+
+    @Query("UPDATE learn_table SET lastUsedEventSeq = lastUsedEventSeq + :delta WHERE lastUsedEventSeq > 0")
+    suspend fun shiftLastUsedEventSeq(delta: Long): Int
+
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertAll(learnDataList: List<LearnEntity>)
 
@@ -78,6 +99,47 @@ interface LearnDao {
         prefix: String,
         prefixUpperBound: String,
         limit: Int,
+    ): List<LearnEntity>
+
+    /**
+     * Strength-aware predictive search that returns all strength-eligible rows for the prefix so
+     * [LearnRepository] can rank every candidate under the active [LearningStrength], time decay,
+     * and event decay before applying the display limit (avoiding truncation by stale stored scores).
+     *
+     * `strengthLevel`: 0 = HIGH, 1 = MEDIUM, 2 = LOW.
+     */
+    @Query(
+        """
+        SELECT * FROM learn_table
+        WHERE input >= :prefix AND input < :prefixUpperBound
+          AND (
+            CASE :strengthLevel
+                WHEN 0 THEN
+                    input = :prefix
+                    OR isPhrase = 0
+                    OR usageCount > 1
+                    OR :allowOneShotPhrase = 1
+                WHEN 1 THEN
+                    isManualScore = 1
+                    OR (input = :prefix AND penaltyCount = 0 AND usageCount >= 3 AND explicitCount >= 2)
+                    OR (input != :prefix AND (
+                        (isPhrase = 1 AND usageCount >= 2)
+                        OR (isPhrase = 0 AND (usageCount >= 2 OR (explicitCount >= 1 AND :allowMediumShortExplicit = 1)))
+                    ))
+                WHEN 2 THEN
+                    isManualScore = 1
+                    OR (input != :prefix AND isPhrase = 0 AND usageCount >= 3)
+                ELSE 0
+            END
+          )
+        """
+    )
+    suspend fun predictiveSearchByInputForStrength(
+        prefix: String,
+        prefixUpperBound: String,
+        strengthLevel: Int,
+        allowOneShotPhrase: Int,
+        allowMediumShortExplicit: Int,
     ): List<LearnEntity>
 
     @Query("SELECT * FROM learn_table WHERE :searchTerm LIKE input || '%' ORDER BY LENGTH(input) DESC")
@@ -138,6 +200,7 @@ interface LearnDao {
                     ).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
                 val nextPenalty = (existing.penaltyCount - 1).coerceAtLeast(0)
                 val nextLastUsedAt = maxOf(existing.lastUsedAt, nowMs)
+                val nextLastUsedEventSeq = maxOf(existing.lastUsedEventSeq, incoming.lastUsedEventSeq)
                 val nextBase = if (existing.baseScore > 0) {
                     existing.baseScore
                 } else {
@@ -150,6 +213,7 @@ interface LearnDao {
                     explicitCount = nextExplicit,
                     penaltyCount = nextPenalty,
                     lastUsedAt = nextLastUsedAt,
+                    lastUsedEventSeq = nextLastUsedEventSeq,
                     isPhrase = existing.isPhrase || incoming.isPhrase,
                     baseScore = nextBase,
                 )
@@ -161,7 +225,36 @@ interface LearnDao {
                 updateLearnedData(merged.copy(score = nextScore))
             }
         }
+        val maxEventSeq = learnDataList.maxOfOrNull { it.lastUsedEventSeq } ?: 0L
+        if (maxEventSeq > 0L) {
+            val currentPersisted = getPersistedEventSeq() ?: 0L
+            if (maxEventSeq > currentPersisted) {
+                persistEventSeq(maxEventSeq)
+            }
+        }
         return insertedKeys
+    }
+
+    @Transaction
+    suspend fun mergeImportedEntriesWithLocalShift(
+        learnDataList: List<LearnEntity>,
+        localShiftDelta: Long = 0L,
+        targetEventSeq: Long = 0L,
+    ) {
+        if (localShiftDelta > 0L) {
+            shiftLastUsedEventSeq(localShiftDelta)
+            val currentPersisted = getPersistedEventSeq() ?: 0L
+            if (currentPersisted > 0L) {
+                persistEventSeq(currentPersisted + localShiftDelta)
+            }
+        }
+        mergeImportedEntries(learnDataList)
+        if (targetEventSeq > 0L) {
+            val currentPersisted = getPersistedEventSeq() ?: 0L
+            if (targetEventSeq > currentPersisted) {
+                persistEventSeq(targetEventSeq)
+            }
+        }
     }
 
     @Transaction
@@ -185,6 +278,16 @@ interface LearnDao {
             } else {
                 val mergedManual = existing.isManualScore || incoming.isManualScore
                 val mergedLastUsed = maxOf(existing.lastUsedAt, incoming.lastUsedAt)
+                val incomingHasNewerUsage =
+                    incoming.lastUsedAt > existing.lastUsedAt ||
+                        incoming.usageCount > existing.usageCount ||
+                        incoming.explicitCount > existing.explicitCount
+                val mergedLastUsedEventSeq = when {
+                    existing.lastUsedEventSeq <= 0L -> incoming.lastUsedEventSeq
+                    incoming.lastUsedEventSeq <= 0L -> existing.lastUsedEventSeq
+                    incomingHasNewerUsage -> maxOf(existing.lastUsedEventSeq, incoming.lastUsedEventSeq)
+                    else -> existing.lastUsedEventSeq
+                }
                 val mergedUsage = maxOf(existing.usageCount, incoming.usageCount)
                 val mergedExplicit = maxOf(existing.explicitCount, incoming.explicitCount)
                 val mergedBase = minOf(
@@ -198,6 +301,7 @@ interface LearnDao {
                     explicitCount = mergedExplicit,
                     penaltyCount = minOf(existing.penaltyCount, incoming.penaltyCount),
                     lastUsedAt = mergedLastUsed,
+                    lastUsedEventSeq = mergedLastUsedEventSeq,
                     isPhrase = existing.isPhrase || incoming.isPhrase,
                     baseScore = mergedBase,
                     isManualScore = mergedManual,
@@ -211,6 +315,13 @@ interface LearnDao {
                     )
                 }
                 updateLearnedData(merged.copy(score = mergedScore))
+            }
+        }
+        val maxEventSeq = learnDataList.maxOfOrNull { it.lastUsedEventSeq } ?: 0L
+        if (maxEventSeq > 0L) {
+            val currentPersisted = getPersistedEventSeq() ?: 0L
+            if (maxEventSeq > currentPersisted) {
+                persistEventSeq(maxEventSeq)
             }
         }
     }
@@ -263,7 +374,7 @@ interface LearnDao {
         WHERE id IN (
             SELECT id FROM learn_table
             WHERE isManualScore = 0
-            ORDER BY usageCount ASC, explicitCount ASC, lastUsedAt ASC, id ASC
+            ORDER BY usageCount ASC, explicitCount ASC, lastUsedEventSeq ASC, lastUsedAt ASC, id ASC
             LIMIT :limit
         )
         """
@@ -275,6 +386,12 @@ interface LearnDao {
 
     @Query("DELETE FROM learn_table")
     suspend fun deleteAll()
+
+    @Transaction
+    suspend fun deleteAllWithEventSeqReset() {
+        deleteAll()
+        persistEventSeq(0L)
+    }
 
     @Query("DELETE FROM learn_table WHERE input = :input")
     suspend fun deleteByInput(input: String): Int

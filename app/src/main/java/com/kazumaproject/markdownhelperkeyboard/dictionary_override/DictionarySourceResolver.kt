@@ -4,6 +4,12 @@ import android.content.Context
 import android.content.res.AssetFileDescriptor
 import android.os.ParcelFileDescriptor
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import java.io.InputStream
 import java.io.File
 import java.io.FileInputStream
@@ -33,10 +39,28 @@ class DictionarySourceResolver @Inject constructor(
         }
     }
 
-    internal fun prepareBundledAssetCache(paths: List<String>) {
+    internal fun isBundledAssetReadyForFastMmap(path: String): Boolean {
+        val cache = mappedDictionaryCache ?: return true
+        if (!cache.contains(path)) return true
+        return cache.isCached(path)
+    }
+
+    internal suspend fun prepareBundledAssetCache(paths: List<String>) {
         val cache = mappedDictionaryCache ?: return
-        for (path in paths) {
-            if (cache.contains(path)) cache.fileFor(path)
+        val targets = paths.filter(cache::contains)
+        if (targets.isEmpty()) return
+        if (targets.size == 1) {
+            val ctx = currentCoroutineContext()
+            cache.fileFor(targets[0], checkCancelled = ctx::ensureActive)
+            return
+        }
+        coroutineScope {
+            targets.map { path ->
+                async(Dispatchers.IO) {
+                    val ctx = currentCoroutineContext()
+                    cache.fileFor(path, checkCancelled = ctx::ensureActive)
+                }
+            }.awaitAll()
         }
     }
 
@@ -162,14 +186,6 @@ class DictionarySourceResolver @Inject constructor(
 
     fun resolveCategoryLoadState(category: DictionaryCategory): DictionaryCategoryLoadState {
         val specs = DictionaryFileSpecs.forCategory(category)
-        val hasAny = specs.any { store.hasOverride(it.key) }
-        val hasAll = specs.all { store.hasOverride(it.key) }
-        val validAll = specs.all { store.isValidOverride(it.key) }
-        val hasInvalid = specs.any {
-            store.hasOverride(it.key) &&
-                (store.getOverrideMetadata(it.key)?.validationStatus == ValidationStatus.INVALID)
-        }
-
         if (specs.all { !it.partOfTripleDictionary }) {
             return DictionaryCategoryLoadState.Bundled
         }
@@ -178,6 +194,33 @@ class DictionarySourceResolver @Inject constructor(
         ) {
             return DictionaryCategoryLoadState.Disabled
         }
+
+        // Fast path: if the override directory does not exist, no override files can exist.
+        if (!store.directory.exists()) {
+            return DictionaryCategoryLoadState.Bundled
+        }
+
+        var hasAny = false
+        var hasAll = true
+        var validAll = true
+        var hasInvalid = false
+        for (spec in specs) {
+            val exists = store.hasOverride(spec.key)
+            if (exists) {
+                hasAny = true
+                val meta = store.getOverrideMetadata(spec.key)
+                if (meta?.validationStatus == ValidationStatus.INVALID) {
+                    hasInvalid = true
+                }
+                if (meta?.validationStatus != ValidationStatus.VALID) {
+                    validAll = false
+                }
+            } else {
+                hasAll = false
+                validAll = false
+            }
+        }
+
         // An enabled classified dictionary remains usable while an external
         // replacement is incomplete or invalid; the reader opens the bundled triple.
         if (category in ClassifiedDictionaries.categories &&
@@ -186,13 +229,6 @@ class DictionarySourceResolver @Inject constructor(
         if (hasInvalid) return DictionaryCategoryLoadState.Invalid
         if (hasAny && (!hasAll || !validAll)) return DictionaryCategoryLoadState.Partial
         if (validAll && store.isExternalEnabledForCategory(category)) return DictionaryCategoryLoadState.User
-        if (category.isDisableableBundledDictionary()) {
-            return if (store.isOptionalBundledEnabled(category)) {
-                DictionaryCategoryLoadState.Bundled
-            } else {
-                DictionaryCategoryLoadState.Disabled
-            }
-        }
         return DictionaryCategoryLoadState.Bundled
     }
 }

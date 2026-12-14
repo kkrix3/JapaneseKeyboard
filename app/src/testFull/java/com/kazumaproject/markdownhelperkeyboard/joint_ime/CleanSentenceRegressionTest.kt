@@ -61,6 +61,8 @@ class CleanSentenceRegressionTest {
             engine.configureLexicalEdgeScorer(lexScorer)
             val expectedTop1s = listOf(
                 "わたしのなまえはなかのです" to "私の名前は中野です",
+                "わたしはなかのです" to "私は中野です",
+                "わたしはうえのです" to "私は上野です",
                 "わたしのなまえはたなかです" to "私の名前は田中です",
                 "わたしのなまえはすずきです" to "私の名前は鈴木です",
                 "わたしのなまえはやまだです" to "私の名前は山田です",
@@ -85,6 +87,67 @@ class CleanSentenceRegressionTest {
             }
         } finally {
             engine.configureLexicalEdgeScorer(LexicalEdgeScorer.NO_OP)
+        }
+    }
+
+    @Test
+    fun truncatedPos1924NoFragmentsAreExcludedAcrossPredictionAndExactPaths() = runBlocking {
+        val predCfg = PredictionConfig(
+            japanesePredictionEnabled = true,
+            aggressiveness = PredictionAggressiveness.STANDARD,
+        )
+        val sakuraCandidates = engine.getCandidates(
+            input = "さくら",
+            n = 16,
+            enabledDictionaryCategories = emptySet(),
+            userDictionaryRepository = userDict,
+            learnRepository = null,
+            isOmissionSearchEnable = true,
+            enableTypoCorrectionJapaneseFlick = true,
+            typoCorrectionOffsetScore = 3000,
+            omissionSearchOffsetScore = 1900,
+            beamWidth = 20,
+            predictionConfig = predCfg,
+        )
+        org.junit.Assert.assertFalse(
+            "Truncated POS 1924 fragment 桜の must not appear in さくら predictions",
+            sakuraCandidates.any { it.string == "桜の" && it.leftId == 1924.toShort() && it.rightId == 1924.toShort() },
+        )
+        for ((reading, forbiddenSurface) in listOf("なかの" to "仲の", "うえの" to "上の")) {
+            val predCands = engine.getCandidates(
+                input = reading,
+                n = 16,
+                enabledDictionaryCategories = emptySet(),
+                userDictionaryRepository = userDict,
+                learnRepository = null,
+                isOmissionSearchEnable = true,
+                enableTypoCorrectionJapaneseFlick = true,
+                typoCorrectionOffsetScore = 3000,
+                omissionSearchOffsetScore = 1900,
+                beamWidth = 20,
+                predictionConfig = predCfg,
+            )
+            org.junit.Assert.assertFalse(
+                "Truncated POS 1924 fragment $forbiddenSurface must not appear in $reading prediction candidates",
+                predCands.any { it.string == forbiddenSurface && it.leftId == 1924.toShort() && it.rightId == 1924.toShort() },
+            )
+            val convCands = engine.getCandidatesWithoutPrediction(
+                input = reading,
+                n = 16,
+                enabledDictionaryCategories = emptySet(),
+                userDictionaryRepository = userDict,
+                learnRepository = null,
+                isOmissionSearchEnable = true,
+                enableTypoCorrectionJapaneseFlick = true,
+                typoCorrectionOffsetScore = 3000,
+                omissionSearchOffsetScore = 1900,
+                beamWidth = 20,
+                predictionConfig = predCfg.copy(japanesePredictionEnabled = false),
+            )
+            org.junit.Assert.assertFalse(
+                "Truncated POS 1924 fragment $forbiddenSurface must not appear in $reading conversion candidates",
+                convCands.any { it.string == forbiddenSurface && it.leftId == 1924.toShort() && it.rightId == 1924.toShort() },
+            )
         }
     }
 
@@ -268,6 +331,8 @@ class CleanSentenceRegressionTest {
             for ((reading, expectedTop1) in listOf(
                 "わたしのなまえはなかのです" to "私の名前は中野です",
                 "わたしのなまえはなかのてす" to "私の名前は中野です",
+                "わたしはなかのです" to "私は中野です",
+                "わたしはうえのです" to "私は上野です",
                 "わたしのなまえはたなかです" to "私の名前は田中です",
                 "わたしのなまえはすずきです" to "私の名前は鈴木です",
                 "わたしのなまえはやまだです" to "私の名前は山田です",
@@ -291,6 +356,182 @@ class CleanSentenceRegressionTest {
                     JointCandidatePoolBuilder.mergeRerankedWithRemainder(reranked, cands)
                 } else cands).firstOrNull()?.string
                 org.junit.Assert.assertEquals("Rank #1 mismatch for $reading", expectedTop1, finalTop1)
+            }
+
+            // Verify contextual stability across editor variations, OOV emoji/rare kanji, and
+            // right-boundary cursor splits.
+            data class ContextualCase(
+                val left: String,
+                val right: String,
+                val reading: String,
+                val expected: String,
+            )
+            val contextualCases = listOf(
+                ContextualCase("私は", "", "なかのです", "中野です"),
+                ContextualCase("だから複数のフレームにすれば", "", "れんぶんせつ", "連文節"),
+                ContextualCase("だから複数のフレームにすれば", "", "れんぶんせつを", "連文節を"),
+                ContextualCase(" だから複数のフレームにすれば", "", "れんぶんせつを", "連文節を"),
+                ContextualCase("- だから複数のフレームにすれば", "", "れんぶんせつを", "連文節を"),
+                ContextualCase("だから複数のフレームにすれば", "。", "れんぶんせつを", "連文節を"),
+                ContextualCase("単一フレームでは難しい。だから複数のフレームにすれば", "", "れんぶんせつを", "連文節を"),
+                ContextualCase("フレームにすれば", "", "れんぶんせつを", "連文節を"),
+                ContextualCase("", "😊", "きのうはえいがをみました", "昨日は映画を見ました"),
+                ContextualCase("間違って", "会場に行ってしまった", "ひろうえんの", "披露宴の"),
+                ContextualCase("弊社が", "生き残るには", "このさき", "この先"),
+            )
+            for (tc in contextualCases) {
+                val cands = engine.getCandidates(
+                    input = tc.reading,
+                    n = 16,
+                    enabledDictionaryCategories = emptySet(),
+                    userDictionaryRepository = userDict,
+                    learnRepository = null,
+                    isOmissionSearchEnable = true,
+                    enableTypoCorrectionJapaneseFlick = true,
+                    typoCorrectionOffsetScore = 3000,
+                    omissionSearchOffsetScore = 1900,
+                    beamWidth = 20,
+                    predictionConfig = predCfg,
+                )
+                val pool = JointCandidatePoolBuilder.buildPool(tc.reading, cands, maxPoolSize = 5)
+                val reranked = reranker.rerank(tc.left, tc.right, tc.reading, "standard", pool, timeoutMs = 500L)
+                val finalTop1 = (if (reranked != null) {
+                    JointCandidatePoolBuilder.mergeRerankedWithRemainder(reranked, cands)
+                } else cands).firstOrNull()?.string
+                org.junit.Assert.assertEquals(
+                    "Contextual Rank #1 mismatch for L='${tc.left}' in='${tc.reading}' R='${tc.right}'",
+                    tc.expected,
+                    finalTop1,
+                )
+            }
+
+            // Verify real-GGUF notation stability across zero-context and left contexts for
+            // standard / formal / kana styles.
+            val styleContexts = listOf("", "これは", "東京の", "ランチの", "本当に", "ここ")
+            val osusumeNoCands = engine.getCandidatesWithoutPrediction(
+                input = "おすすめの",
+                n = 16,
+                enabledDictionaryCategories = emptySet(),
+                userDictionaryRepository = userDict,
+                learnRepository = null,
+                isOmissionSearchEnable = true,
+                enableTypoCorrectionJapaneseFlick = true,
+                typoCorrectionOffsetScore = 3000,
+                omissionSearchOffsetScore = 1900,
+                beamWidth = 20,
+                predictionConfig = predCfg.copy(japanesePredictionEnabled = false),
+            )
+            val osusumeNoPool = JointCandidatePoolBuilder.buildPool("おすすめの", osusumeNoCands, maxPoolSize = 5)
+            for ((style, expectedSurface) in listOf("standard" to "おすすめの", "formal" to "お勧めの", "kana" to "おすすめの")) {
+                for (left in styleContexts) {
+                    val reranked = reranker.rerank(left, "", "おすすめの", style, osusumeNoPool, timeoutMs = 500L)
+                    val top1 = (if (reranked != null) {
+                        JointCandidatePoolBuilder.mergeRerankedWithRemainder(reranked, osusumeNoCands)
+                    } else osusumeNoCands).firstOrNull()?.string
+                    org.junit.Assert.assertEquals(
+                        "Style wobble on おすすめの (style=$style, left='$left')",
+                        expectedSurface,
+                        top1,
+                    )
+                }
+            }
+
+            // Regression: standard-style hiragana stability guard must not suppress contextual
+            // katakana (`目元に` + `ますから` -> `マスカラ`) or katakana+particle phrases
+            // (`動物園で` + `いるかの` -> `イルカの`), both prediction ON and OFF.
+            data class ContextualKatakanaCase(val left: String, val input: String, val expected: String)
+            val contextualKatakanaCases = listOf(
+                ContextualKatakanaCase("目元に", "ますから", "マスカラ"),
+                ContextualKatakanaCase("動物園で", "いるかの", "イルカの"),
+            )
+            for (kc in contextualKatakanaCases) {
+                for (predEnabled in listOf(false, true)) {
+                    val cands = if (predEnabled) {
+                        engine.getCandidates(
+                            input = kc.input,
+                            n = 16,
+                            enabledDictionaryCategories = emptySet(),
+                            userDictionaryRepository = userDict,
+                            learnRepository = null,
+                            isOmissionSearchEnable = true,
+                            enableTypoCorrectionJapaneseFlick = true,
+                            typoCorrectionOffsetScore = 3000,
+                            omissionSearchOffsetScore = 1900,
+                            beamWidth = 20,
+                            predictionConfig = predCfg.copy(japanesePredictionEnabled = true),
+                        )
+                    } else {
+                        engine.getCandidatesWithoutPrediction(
+                            input = kc.input,
+                            n = 16,
+                            enabledDictionaryCategories = emptySet(),
+                            userDictionaryRepository = userDict,
+                            learnRepository = null,
+                            isOmissionSearchEnable = true,
+                            enableTypoCorrectionJapaneseFlick = true,
+                            typoCorrectionOffsetScore = 3000,
+                            omissionSearchOffsetScore = 1900,
+                            beamWidth = 20,
+                            predictionConfig = predCfg.copy(japanesePredictionEnabled = false),
+                        )
+                    }
+                    val pool = JointCandidatePoolBuilder.buildPool(kc.input, cands, maxPoolSize = 5)
+                    val reranked = reranker.rerank(kc.left, "", kc.input, "standard", pool, timeoutMs = 500L)
+                    val top1 = (if (reranked != null) {
+                        JointCandidatePoolBuilder.mergeRerankedWithRemainder(reranked, cands)
+                    } else cands).firstOrNull()?.string
+                    org.junit.Assert.assertEquals(
+                        "Standard style must not suppress katakana conversion for ${kc.left}+${kc.input} (pred=$predEnabled)",
+                        kc.expected,
+                        top1,
+                    )
+                }
+            }
+
+            // Regression: explicit `formal` style must preserve semantic homophone disambiguation
+            // (`贅沢で` + `りっち` -> `リッチ`, `ほんの` + `さっき` -> `さっき`) while still
+            // applying consistent kanji orthography at line-start and in context (`ばら` -> `薔薇`).
+            data class FormalCheck(val left: String, val input: String, val expected: String)
+            for (fc in listOf(
+                FormalCheck("贅沢で", "りっち", "リッチ"),
+                FormalCheck("ほんの", "さっき", "さっき"),
+                FormalCheck("", "ばら", "薔薇"),
+                FormalCheck("庭に", "ばら", "薔薇"),
+            )) {
+                val cands = engine.getCandidatesWithoutPrediction(
+                    input = fc.input,
+                    n = 16,
+                    enabledDictionaryCategories = emptySet(),
+                    userDictionaryRepository = userDict,
+                    learnRepository = null,
+                    isOmissionSearchEnable = true,
+                    enableTypoCorrectionJapaneseFlick = true,
+                    typoCorrectionOffsetScore = 3000,
+                    omissionSearchOffsetScore = 1900,
+                    beamWidth = 20,
+                    predictionConfig = predCfg.copy(japanesePredictionEnabled = false),
+                )
+                if (fc.input == "ばら" && fc.left.isEmpty()) {
+                    org.junit.Assert.assertTrue(
+                        "Expected IME line-start short-word helper to allow reranking ばら under formal",
+                        JointCandidateFusion.hasExplicitStyleScriptPairInTopCandidates(
+                            candidates = cands,
+                            style = "formal",
+                            reading = "ばら",
+                            limit = 5,
+                        ),
+                    )
+                }
+                val pool = JointCandidatePoolBuilder.buildPool(fc.input, cands, maxPoolSize = 5)
+                val reranked = reranker.rerank(fc.left, "", fc.input, "formal", pool, timeoutMs = 500L)
+                val top1 = (if (reranked != null) {
+                    JointCandidatePoolBuilder.mergeRerankedWithRemainder(reranked, cands)
+                } else cands).firstOrNull()?.string
+                org.junit.Assert.assertEquals(
+                    "Formal style mismatch for L='${fc.left}' in='${fc.input}'",
+                    fc.expected,
+                    top1,
+                )
             }
         } finally {
             engine.configureLexicalEdgeScorer(LexicalEdgeScorer.NO_OP)

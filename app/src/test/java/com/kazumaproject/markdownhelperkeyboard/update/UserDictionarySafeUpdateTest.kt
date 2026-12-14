@@ -7,6 +7,7 @@ import androidx.lifecycle.LiveData
 import androidx.lifecycle.MutableLiveData
 import com.kazumaproject.markdownhelperkeyboard.learning.database.LearnDao
 import com.kazumaproject.markdownhelperkeyboard.learning.database.LearnEntity
+import com.kazumaproject.markdownhelperkeyboard.learning.database.LearnEventSeqMeta
 import com.kazumaproject.markdownhelperkeyboard.learning.model.LearnResult
 import com.kazumaproject.markdownhelperkeyboard.repository.LearnRepository
 import com.kazumaproject.markdownhelperkeyboard.repository.LearnUpdateResult
@@ -218,6 +219,27 @@ private class FakeLearnDao(
 
     override suspend fun countAll(): Int = entries.size
 
+    private var persistedEventSeq: Long? = null
+
+    override suspend fun maxLastUsedEventSeq(): Long = entries.maxOfOrNull { it.lastUsedEventSeq } ?: 0L
+
+    override suspend fun getPersistedEventSeq(): Long? = persistedEventSeq
+
+    override suspend fun upsertPersistedEventSeq(meta: LearnEventSeqMeta) {
+        persistedEventSeq = meta.lastEventSeq
+    }
+
+    override suspend fun shiftLastUsedEventSeq(delta: Long): Int {
+        var count = 0
+        for (i in entries.indices) {
+            if (entries[i].lastUsedEventSeq > 0L) {
+                entries[i] = entries[i].copy(lastUsedEventSeq = entries[i].lastUsedEventSeq + delta)
+                count++
+            }
+        }
+        return count
+    }
+
     override suspend fun deleteRejectedEntries(): Int = 0
 
     override suspend fun deleteStaleOneShotPhrases(cutoffMs: Long): Int = 0
@@ -234,6 +256,14 @@ private class FakeLearnDao(
         limit: Int,
     ): List<LearnEntity> =
         entries.filter { it.input.startsWith(prefix) }.take(limit)
+
+    override suspend fun predictiveSearchByInputForStrength(
+        prefix: String,
+        prefixUpperBound: String,
+        strengthLevel: Int,
+        allowOneShotPhrase: Int,
+        allowMediumShortExplicit: Int,
+    ): List<LearnEntity> = entries.filter { it.input.startsWith(prefix) }
 
     override suspend fun findCommonPrefixes(searchTerm: String): List<LearnEntity> =
         entries.filter { searchTerm.startsWith(it.input) }

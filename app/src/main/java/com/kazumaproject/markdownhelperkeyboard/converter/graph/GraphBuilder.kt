@@ -14,6 +14,7 @@ import com.kazumaproject.markdownhelperkeyboard.converter.ConnectionMatrix
 import com.kazumaproject.markdownhelperkeyboard.converter.Other.BOS
 import com.kazumaproject.markdownhelperkeyboard.converter.bitset.SuccinctBitVector
 import com.kazumaproject.markdownhelperkeyboard.converter.engine.PredictionConfig
+import com.kazumaproject.markdownhelperkeyboard.converter.engine.ClassifiedDictionarySearchIndex
 import com.kazumaproject.markdownhelperkeyboard.converter.engine.TripleDictionaryData
 import com.kazumaproject.markdownhelperkeyboard.dictionary_override.DictionaryCategory
 import com.kazumaproject.markdownhelperkeyboard.converter.mozc.MozcNodeAttributeTable
@@ -21,6 +22,7 @@ import com.kazumaproject.markdownhelperkeyboard.converter.native_engine.Converte
 import com.kazumaproject.markdownhelperkeyboard.converter.trace.GraphNodeTrace
 import com.kazumaproject.markdownhelperkeyboard.ime_service.extensions.isAllHalfWidthAscii
 import com.kazumaproject.markdownhelperkeyboard.kana_typo.SpatialCharPrior
+import com.kazumaproject.markdownhelperkeyboard.learning.LearningStrength
 import com.kazumaproject.markdownhelperkeyboard.learning.database.LearningScorePolicy
 import com.kazumaproject.markdownhelperkeyboard.repository.LearnRepository
 import com.kazumaproject.markdownhelperkeyboard.repository.UserDictionaryRepository
@@ -41,9 +43,9 @@ class GraphBuilder {
         val systemPrefixStates: Map<Int, Int>,
         val englishReadingPrefixStates: Map<Int, Int>,
         val systemUserPrefixStates: Map<Int, Int>,
-        val classifiedPrefixStates: Map<DictionaryCategory, Map<Int, Int>>,
         val unprunedPositions: Map<Int, MutableList<Node>>?,
         val spatialPriors: List<SpatialCharPrior?>? = null,
+        val canAppendFrom: Boolean = true,
     )
 
     /**
@@ -100,6 +102,7 @@ class GraphBuilder {
                 unprunedPositions.forEach { (position, nodes) ->
                     graph[position] = nodes.toMutableList()
                 }
+                graph.forwardDpCommittedLength = 0
             }
         }
 
@@ -177,7 +180,14 @@ class GraphBuilder {
         override var reusedThroughEndIndex: Int,
         override val conversionSignature: Int,
         override var forwardDpReusableThroughEndIndex: Int = reusedThroughEndIndex,
-    ) : LinkedHashMap<Int, MutableList<Node>>(), IncrementalGraphMetadata
+        override val graphId: Long = nextGraphId.getAndIncrement(),
+    ) : LinkedHashMap<Int, MutableList<Node>>(), IncrementalGraphMetadata {
+        internal var forwardDpCommittedLength: Int = 0
+
+        override fun markForwardDpCommitted(length: Int) {
+            forwardDpCommittedLength = length
+        }
+    }
 
     @Volatile
     private var cachedGraph: CachedGraph? = null
@@ -346,6 +356,7 @@ class GraphBuilder {
         userDictionaryRepository: UserDictionaryRepository?,
         learnRepository: LearnRepository?,
         classifiedDictionaries: Map<DictionaryCategory, TripleDictionaryData> = emptyMap(),
+        classifiedIndex: ClassifiedDictionarySearchIndex? = null,
         isOmissionSearchEnable: Boolean,
         enableTypoCorrectionJapaneseFlick: Boolean = false,
         typoCorrectionOffsetScore: Int,
@@ -358,6 +369,7 @@ class GraphBuilder {
         spatialPriors: List<SpatialCharPrior?>? = null,
         predictionConfig: PredictionConfig? = null,
         connectionMatrix: ConnectionMatrix.CostTable? = null,
+        learningStrength: LearningStrength = LearningStrength.HIGH,
     ): MutableMap<Int, MutableList<Node>> {
         val performanceStartNs = if (sessionState?.performanceProbeEnabled == true) {
             System.nanoTime()
@@ -374,10 +386,15 @@ class GraphBuilder {
             mozcNodeAttributeTable?.attributesFor(leftId.toInt()) ?: MozcNodeAttributes.NONE
 
         val tailPredictionActive = predictionConfig?.japanesePredictionEnabled == true && str.length >= 3
+        val classifiedIndex = when {
+            classifiedDictionaries.isEmpty() -> null
+            classifiedIndex != null -> classifiedIndex
+            else -> ClassifiedDictionarySearchIndex.build(classifiedDictionaries)
+        }
         val signature = conversionSignature(
             yomiTrie = yomiTrie,
             englishReadingYomiTrie = englishReadingYomiTrie,
-            classifiedDictionaries = classifiedDictionaries,
+            classifiedSignature = classifiedIndex?.signature ?: 0,
             userDictionaryRepository = userDictionaryRepository,
             learnRepository = learnRepository,
             isOmissionSearchEnable = isOmissionSearchEnable,
@@ -388,9 +405,11 @@ class GraphBuilder {
             graphNodeDedupMode = graphNodeDedupMode,
             mozcNodeAttributeTable = mozcNodeAttributeTable,
             tailPredictionEnabled = predictionConfig?.japanesePredictionEnabled == true,
+            learningStrength = learningStrength,
         )
         fun matchesAppendPrefix(candidate: CachedGraph): Boolean =
             graphNodeTrace == null &&
+                candidate.canAppendFrom &&
                 // Typo lookup introduces single-char grammar matches once str.length >= 5 (and
                 // starts at len >= 2 for suffixes). Once the cached prefix already has length >= 5,
                 // every prefix position has valid TypoSearchProgress and advances identically char-by-char.
@@ -409,7 +428,130 @@ class GraphBuilder {
                     .windowed(2)
                     .none { pair -> pair[0].isAsciiAlphabet() && pair[1].isAsciiAlphabet() }
 
+        fun matchesTruncatePrefix(candidate: CachedGraph): Boolean =
+            graphNodeTrace == null &&
+                sessionState != null &&
+                !candidate.unprunedPositions.isNullOrEmpty() &&
+                candidate.signature == signature &&
+                str.isNotEmpty() &&
+                str.length < candidate.input.length &&
+                candidate.input.startsWith(str) &&
+                // Preserve exact typo-search regime transitions:
+                // - len >= 5 enables `remLen == 1` single-char grammar typos at every position
+                // - len == 4 disables `remLen == 1` at the tail (`i == 3`) while enabling `allowTailSingleGrammar`
+                // - len 2..3 disables `allowTailSingleGrammar`
+                // - len 1 skips typo search entirely
+                (
+                    !enableTypoCorrectionJapaneseFlick ||
+                        (str.length >= 5 && candidate.input.length >= 5) ||
+                        (str.length in 2..3 && candidate.input.length in 2..3)
+                ) &&
+                // `hasNConsecutiveChars(4)` skips omission search for suffixes with 4+ identical chars.
+                (!isOmissionSearchEnable || !candidate.input.hasNConsecutiveChars(4)) &&
+                spatialPriorsPrefixMatches(candidate.spatialPriors, spatialPriors, str.length) &&
+                // Do not split a maximal ASCII alphabet run across the truncation boundary.
+                !(str.last().isAsciiAlphabet() && candidate.input[str.length].isAsciiAlphabet())
+
         val activeCache = if (sessionState != null) sessionState.cachedGraph else cachedGraph
+        // Fast path for backspace/delete: truncate the existing session lattice in-place with zero
+        // dictionary/JNI lookups and reuse Forward DP through `str.length - 1`.
+        val truncateReusable = activeCache?.takeIf(::matchesTruncatePrefix)
+        if (truncateReusable != null && sessionState != null) {
+            val sessionGraph = truncateReusable.graph as? IncrementalGraph
+            if (sessionGraph != null) {
+                val rollbackInputLength = truncateReusable.input.length
+                val rollbackPositions = (sessionGraph.keys + truncateReusable.unprunedPositions!!.keys).toSet()
+                sessionState.registerInPlaceAppend(
+                    graph = sessionGraph,
+                    previousReusedThroughEndIndex = sessionGraph.reusedThroughEndIndex,
+                    previousForwardDpReusableThroughEndIndex =
+                        sessionGraph.forwardDpReusableThroughEndIndex,
+                    previousInputLength = rollbackInputLength,
+                    positionsToRestore = rollbackPositions,
+                    previousEosIndex = rollbackInputLength + 1,
+                    previousEos = sessionGraph[rollbackInputLength + 1],
+                )
+                sessionState.cachedGraph = null
+                sessionGraph.keys.removeAll { it > str.length }
+                // Positions `1 until str.length` retain their exact beam-pruned Forward DP state;
+                // only the new frontier `str.length` needs its complete unpruned node list restored
+                // so Mozc suffix penalty + Forward DP recompute it for the new length.
+                truncateReusable.unprunedPositions[str.length]?.let { frontierNodes ->
+                    sessionGraph[str.length] = frontierNodes.toMutableList()
+                }
+                sessionGraph.reusedThroughEndIndex = str.length - 1
+                sessionGraph.forwardDpReusableThroughEndIndex =
+                    if (sessionGraph.forwardDpCommittedLength >= str.length) {
+                        str.length - 1
+                    } else {
+                        0
+                    }
+                sessionGraph[str.length + 1] = mutableListOf(
+                    Node(
+                        l = 0,
+                        r = 0,
+                        score = 0,
+                        f = 0,
+                        g = 0,
+                        tango = "EOS",
+                        yomiUsed = "EOS",
+                        len = 0,
+                        sPos = str.length + 1,
+                        mozcNodeType = MozcNodeType.EOS,
+                    )
+                )
+                val truncatedUnpruned = LinkedHashMap<Int, MutableList<Node>>(str.length + 1).apply {
+                    truncateReusable.unprunedPositions.forEach { (endIndex, nodes) ->
+                        if (endIndex <= str.length) put(endIndex, nodes)
+                    }
+                }
+                val updatedCache = CachedGraph(
+                    input = str,
+                    signature = signature,
+                    graph = sessionGraph,
+                    systemOmissionStates = emptyMap(),
+                    systemUserOmissionStates = emptyMap(),
+                    systemTypoProgress = emptyMap(),
+                    systemUserTypoProgress = emptyMap(),
+                    systemPrefixStates = emptyMap(),
+                    englishReadingPrefixStates = emptyMap(),
+                    systemUserPrefixStates = emptyMap(),
+                    unprunedPositions = truncatedUnpruned,
+                    spatialPriors = spatialPriors?.toList(),
+                    canAppendFrom = false,
+                )
+                sessionState.cachedGraph = updatedCache
+                sessionState.previousCachedGraph = null
+                sessionState.commitCompletedGraph(updatedCache, null)
+                if (sessionState.performanceProbeEnabled) {
+                    sessionState.lastAppendReused = true
+                    sessionState.lastConstructGraphNs = System.nanoTime() - performanceStartNs
+                }
+                if (tailPredictionActive) {
+                    val activePredictionConfig = predictionConfig!!
+                    TailLatticePredictor.appendTailPredictionNodes(
+                        str = str,
+                        graph = sessionGraph,
+                        yomiTrie = yomiTrie,
+                        tangoTrie = tangoTrie,
+                        tokenArray = tokenArray,
+                        succinctBitVectorLBSYomi = succinctBitVectorLBSYomi,
+                        succinctBitVectorIsLeafYomi = succinctBitVectorIsLeafYomi,
+                        succinctBitVectorTokenArray = succinctBitVectorTokenArray,
+                        succinctBitVectorTangoLBS = succinctBitVectorTangoLBS,
+                        connectionMatrix = connectionMatrix,
+                        predictionConfig = activePredictionConfig,
+                        isOmissionSearchEnable = isOmissionSearchEnable,
+                        enableTypoCorrectionJapaneseFlick = enableTypoCorrectionJapaneseFlick,
+                        typoCorrectionOffsetScore = typoCorrectionOffsetScore,
+                        omissionSearchOffsetScore = omissionSearchOffSetScore,
+                        mozcNodeAttributeTable = mozcNodeAttributeTable,
+                        spatialPriors = spatialPriors,
+                    )
+                }
+                return sessionGraph
+            }
+        }
         val reusableFromActive = activeCache?.takeIf(::matchesAppendPrefix)
         val reusableFromPrevious = if (reusableFromActive == null && sessionState != null) {
             sessionState.previousCachedGraph?.takeIf { prev ->
@@ -431,7 +573,6 @@ class GraphBuilder {
         val systemPrefixStates = LinkedHashMap<Int, Int>()
         val englishReadingPrefixStates = LinkedHashMap<Int, Int>()
         val systemUserPrefixStates = LinkedHashMap<Int, Int>()
-        val classifiedPrefixStates = classifiedDictionaries.keys.associateWith { LinkedHashMap<Int, Int>() }
         val typoTopTokenScratch = IntArray(8)
 
         fun prefixSearch(
@@ -442,6 +583,15 @@ class GraphBuilder {
             currentStates: MutableMap<Int, Int>,
         ): List<LOUDSWithTermId.CommonPrefixSearchResult> {
             val previousNodeIndex = previousStates?.get(start)
+            if (
+                sessionState != null &&
+                reusable != null &&
+                previousNodeIndex != null &&
+                previousNodeIndex < 0
+            ) {
+                currentStates[start] = -1
+                return emptyList()
+            }
             val progress = if (
                 sessionState != null &&
                 reusable != null &&
@@ -496,7 +646,10 @@ class GraphBuilder {
                     allowSingleCharGrammar = allowTailSingleGrammar,
                 )
             }
-            var current: LOUDSWithTermId.TypoSearchProgress = checkNotNull(previous)
+            if (previous.terminalStates.isEmpty()) {
+                return LOUDSWithTermId.TypoSearchProgress.EMPTY
+            }
+            var current: LOUDSWithTermId.TypoSearchProgress = previous
             val newResults = ArrayList<TypoCorrectionResult>()
             for (index in reusable.input.length until str.length) {
                 current = trie.advanceTypoCorrectionSearch(
@@ -512,7 +665,11 @@ class GraphBuilder {
                 newResults.addAll(current.results)
                 if (current.terminalStates.isEmpty()) break
             }
-            return current.copy(results = newResults)
+            return if (newResults.isEmpty() && current.terminalStates.isEmpty()) {
+                LOUDSWithTermId.TypoSearchProgress.EMPTY
+            } else {
+                current.copy(results = newResults)
+            }
         }
 
         fun omissionSearch(
@@ -546,6 +703,9 @@ class GraphBuilder {
                     )
                 }
             }
+            if (previous.isEmpty()) {
+                return LOUDSWithTermId.OmissionSearchProgress.EMPTY
+            }
             var states: List<LOUDSWithTermId.OmissionSearchState> = previous
             val newResults = ArrayList<OmissionSearchResult>()
             for (index in reusable.input.length until str.length) {
@@ -558,7 +718,11 @@ class GraphBuilder {
                 newResults.addAll(current.results)
                 if (states.isEmpty()) break
             }
-            return LOUDSWithTermId.OmissionSearchProgress(newResults, states)
+            return if (newResults.isEmpty() && states.isEmpty()) {
+                LOUDSWithTermId.OmissionSearchProgress.EMPTY
+            } else {
+                LOUDSWithTermId.OmissionSearchProgress(newResults, states)
+            }
         }
         val graph: MutableMap<Int, MutableList<Node>> = if (reusable != null) {
             val sessionGraph = reusable.graph as? IncrementalGraph
@@ -733,27 +897,29 @@ class GraphBuilder {
                 val yomiLen = m[off + 6]
                 val tango = String(u, tangoOff, tangoLen)
                 val yomiStr = if (tangoOff == yomiOff && tangoLen == yomiLen) tango else String(u, yomiOff, yomiLen)
-                addOrUpdateNode(
-                    graph,
-                    endIndex,
-                    Node(
-                        correctionMask = correctionMask,
-                        l = leftId,
-                        r = rightId,
-                        score = cost,
-                        f = cost,
-                        g = cost,
-                        tango = tango,
-                        yomiUsed = yomiStr,
-                        len = yomiLen.toShort(),
-                        sPos = sPos,
-                        mozcAttributes = mozcAttributesFor(leftId),
-                    ),
-                    graphNodeDedupMode,
-                    graphNodeTrace,
-                    str,
-                    traceSource,
-                )
+                if (!isTruncatedPos1924NoFragment(leftId, rightId, tango, yomiStr)) {
+                    addOrUpdateNode(
+                        graph,
+                        endIndex,
+                        Node(
+                            correctionMask = correctionMask,
+                            l = leftId,
+                            r = rightId,
+                            score = cost,
+                            f = cost,
+                            g = cost,
+                            tango = tango,
+                            yomiUsed = yomiStr,
+                            len = yomiLen.toShort(),
+                            sPos = sPos,
+                            mozcAttributes = mozcAttributesFor(leftId),
+                        ),
+                        graphNodeDedupMode,
+                        graphNodeTrace,
+                        str,
+                        traceSource,
+                    )
+                }
                 nativeNodeCursor++
             }
         }
@@ -800,19 +966,29 @@ class GraphBuilder {
             }
 
             // 2. 学習辞書
-            val learnedWords = learnRepository?.let { repository ->
-                if (reusable != null && str.length == reusable.input.length + 1) {
-                    repository.findExactMatchesForConversion(subStr())
-                } else {
-                    repository.findCommonPrefixes(subStr())
-                }
-            } ?: emptyList()
+            val learnedWords = if (learningStrength.isEnabled) {
+                learnRepository?.let { repository ->
+                    if (reusable != null && str.length == reusable.input.length + 1) {
+                        repository.findExactMatchesForConversion(subStr())
+                    } else {
+                        repository.findCommonPrefixes(subStr())
+                    }
+                } ?: emptyList()
+            } else {
+                emptyList()
+            }
             if (learnedWords.isNotEmpty()) foundInAnyDictionary = true
+            val learningEventSeq = learnRepository?.currentEventSeq ?: 0L
             learnedWords.forEach { learnedWord ->
                 val endIndex = i + learnedWord.input.length
                 if (endIndex <= reusablePrefixLength) return@forEach
-                val dynamicScore = LearningScorePolicy.effectiveCost(learnedWord, learningNowMs)
-                val source = if (LearningScorePolicy.isStrongLearned(learnedWord)) {
+                val dynamicScore = LearningScorePolicy.effectiveCost(
+                    learnedWord,
+                    learningNowMs,
+                    learningStrength,
+                    learningEventSeq,
+                )
+                val source = if (LearningScorePolicy.isStrongLearned(learnedWord, learningStrength)) {
                     CandidateSource.LEARNED_DICTIONARY
                 } else {
                     CandidateSource.WEAK_LEARNED_DICTIONARY
@@ -905,14 +1081,17 @@ class GraphBuilder {
                 }
 
                 // 1.x システムユーザー辞書 (Typo Correction Prefix)
-                if (enableTypoCorrectionJapaneseFlick && (subStr().length >= 2 || (str.length >= 5 && subStr().length == 1))) {
+                val remLen = str.length - i
+                if (enableTypoCorrectionJapaneseFlick && (remLen >= 2 || (str.length >= 5 && remLen == 1))) {
                     val typoProgress = typoSearch(
                         trie = localSystemUserYomiTrie,
                         bitVector = localSystemUserLBSYomi,
                         start = i,
                         previous = reusable?.systemUserTypoProgress?.get(i),
                     )
-                    systemUserTypoProgress[i] = typoProgress
+                    if (sessionState != null) {
+                        systemUserTypoProgress[i] = typoProgress.compactForCache()
+                    }
                     val typoPrefixResults = typoProgress.results
                     if (typoPrefixResults.isNotEmpty()) foundInAnyDictionary = true
 
@@ -1071,6 +1250,8 @@ class GraphBuilder {
                         termId,
                         succinctBitVectorTokenArray
                     ) { posTableIndex, wordCost, tokenNodeId ->
+                        val leftId = tokenArray.leftIds[posTableIndex.toInt()]
+                        val rightId = tokenArray.rightIds[posTableIndex.toInt()]
                         val tango = when (tokenNodeId) {
                             -2 -> yomiStr
                             -1 -> yomiStr.hiraToKata()
@@ -1079,10 +1260,12 @@ class GraphBuilder {
                                 succinctBitVector = succinctBitVectorTangoLBS
                             )
                         }
-                        val leftId = tokenArray.leftIds[posTableIndex.toInt()]
+                        if (isTruncatedPos1924NoFragment(leftId, rightId, tango, yomiStr)) {
+                            return@forEachDictionaryByYomiTermId
+                        }
                         val node = Node(
                             l = leftId,
-                            r = tokenArray.rightIds[posTableIndex.toInt()],
+                            r = rightId,
                             score = wordCost.toInt(),
                             f = wordCost.toInt(),
                             g = wordCost.toInt(),
@@ -1172,16 +1355,19 @@ class GraphBuilder {
             }
 
             // 3.x システム辞書 (Typo Correction Prefix)
+            val sysRemLen = str.length - i
             if (useNativeSystemDict) {
                 emitNativeSystemNodes(i, targetKind = 1, correctionMask = ConversionCorrection.JAPANESE_FLICK, traceSource = "SYSTEM_TYPO")
-            } else if (enableTypoCorrectionJapaneseFlick && (subStr().length >= 2 || (str.length >= 5 && subStr().length == 1))) {
+            } else if (enableTypoCorrectionJapaneseFlick && (sysRemLen >= 2 || (str.length >= 5 && sysRemLen == 1))) {
                 val typoProgress = typoSearch(
                     trie = yomiTrie,
                     bitVector = succinctBitVectorLBSYomi,
                     start = i,
                     previous = reusable?.systemTypoProgress?.get(i),
                 )
-                systemTypoProgress[i] = typoProgress
+                if (sessionState != null) {
+                    systemTypoProgress[i] = typoProgress.compactForCache()
+                }
                 val typoPrefixResults = typoProgress.results
 
                 // 見つかったら辞書ヒット扱いにして未知語フォールバック抑制
@@ -1213,10 +1399,15 @@ class GraphBuilder {
                         succinctBitVector = succinctBitVectorTokenArray,
                         scratchIndices = typoTopTokenScratch,
                     ) { posTableIndex, wordCost, tokenNodeId ->
+                        val leftId = tokenArray.leftIds[posTableIndex.toInt()]
+                        val rightId = tokenArray.rightIds[posTableIndex.toInt()]
                         val tango = when (tokenNodeId) {
                             -2 -> yomiStr
                             -1 -> yomiStr.hiraToKata()
                             else -> tangoTrie.getLetter(tokenNodeId, succinctBitVectorTangoLBS)
+                        }
+                        if (isTruncatedPos1924NoFragment(leftId, rightId, tango, yomiStr)) {
+                            return@forEachLowestCostDictionaryByYomiTermId
                         }
 
                         val cost = wordCost.toInt() + penalty
@@ -1226,8 +1417,8 @@ class GraphBuilder {
                             endIndex,
                             Node(
                                 correctionMask = ConversionCorrection.JAPANESE_FLICK,
-                                l = tokenArray.leftIds[posTableIndex.toInt()],
-                                r = tokenArray.rightIds[posTableIndex.toInt()],
+                                l = leftId,
+                                r = rightId,
                                 score = cost,
                                 f = cost,
                                 g = cost,
@@ -1251,76 +1442,99 @@ class GraphBuilder {
             // 4. システム辞書 (Omission Search)
             if (useNativeSystemDict) {
                 emitNativeSystemNodes(i, targetKind = 2, correctionMask = ConversionCorrection.OMISSION, traceSource = "SYSTEM_OMISSION")
-            } else if (isOmissionSearchEnable && !subStr().hasNConsecutiveChars(4)) {
-                val omissionProgress = omissionSearch(
-                    trie = yomiTrie,
-                    bitVector = succinctBitVectorLBSYomi,
-                    start = i,
-                    previous = reusable?.systemOmissionStates?.get(i),
-                )
-                systemOmissionStates[i] = omissionProgress.terminalStates
-                val omissionSearchResults: List<OmissionSearchResult> = omissionProgress.results
-                if (omissionSearchResults.isNotEmpty()) foundInAnyDictionary = true
-                for (omissionResult in omissionSearchResults) {
-                    val yomiStr = omissionResult.yomi
-                    val didOmit = omissionResult.omissionOccurred
-                    if (!didOmit) continue
-                    val nodeIndex = yomiTrie.getNodeIndex(yomiStr, succinctBitVectorLBSYomi)
-                    if (nodeIndex > 0) {
-                        val termId = yomiTrie.getTermId(nodeIndex, succinctBitVectorIsLeafYomi)
-                        val listToken = tokenArray.getListDictionaryByYomiTermId(
-                            termId,
-                            succinctBitVectorTokenArray
-                        )
-                        val endIndex = i + yomiStr.length
-                        if (endIndex <= reusablePrefixLength) continue
-                        listToken.sortedBy { it.wordCost }.take(12).forEach { token ->
-                            val tango = when (token.nodeId) {
-                                -2 -> yomiStr
-                                -1 -> yomiStr.hiraToKata()
-                                else -> tangoTrie.getLetter(
-                                    token.nodeId,
-                                    succinctBitVector = succinctBitVectorTangoLBS
-                                )
-                            }
-                            val scoreOffset = if (didOmit) omissionSearchOffSetScore else 0
-                            val node = Node(
-                                correctionMask = ConversionCorrection.OMISSION,
-                                l = tokenArray.leftIds[token.posTableIndex.toInt()],
-                                r = tokenArray.rightIds[token.posTableIndex.toInt()],
-                                score = token.wordCost.toInt() + scoreOffset,
-                                f = token.wordCost.toInt() + scoreOffset,
-                                g = token.wordCost.toInt() + scoreOffset,
-                                tango = tango,
-                                yomiUsed = yomiStr,
-                                len = yomiStr.length.toShort(),
-                                sPos = i,
-                                mozcAttributes = mozcAttributesFor(tokenArray.leftIds[token.posTableIndex.toInt()]),
+            } else if (isOmissionSearchEnable) {
+                val prevOmission = reusable?.systemOmissionStates?.get(i)
+                if (sessionState != null && reusable != null && prevOmission != null && prevOmission.isEmpty()) {
+                    systemOmissionStates[i] = emptyList()
+                } else if (!subStr().hasNConsecutiveChars(4)) {
+                    val omissionProgress = omissionSearch(
+                        trie = yomiTrie,
+                        bitVector = succinctBitVectorLBSYomi,
+                        start = i,
+                        previous = prevOmission,
+                    )
+                    if (sessionState != null) {
+                        systemOmissionStates[i] = omissionProgress.terminalStates
+                    }
+                    val omissionSearchResults: List<OmissionSearchResult> = omissionProgress.results
+                    if (omissionSearchResults.isNotEmpty()) foundInAnyDictionary = true
+                    for (omissionResult in omissionSearchResults) {
+                        val yomiStr = omissionResult.yomi
+                        val didOmit = omissionResult.omissionOccurred
+                        if (!didOmit) continue
+                        val nodeIndex = yomiTrie.getNodeIndex(yomiStr, succinctBitVectorLBSYomi)
+                        if (nodeIndex > 0) {
+                            val termId = yomiTrie.getTermId(nodeIndex, succinctBitVectorIsLeafYomi)
+                            val listToken = tokenArray.getListDictionaryByYomiTermId(
+                                termId,
+                                succinctBitVectorTokenArray
                             )
-                            addOrUpdateNode(graph, endIndex, node, graphNodeDedupMode, graphNodeTrace, str, "SYSTEM_OMISSION")
+                            val endIndex = i + yomiStr.length
+                            if (endIndex <= reusablePrefixLength) continue
+                            listToken.sortedBy { it.wordCost }.take(12).forEach { token ->
+                                val leftId = tokenArray.leftIds[token.posTableIndex.toInt()]
+                                val rightId = tokenArray.rightIds[token.posTableIndex.toInt()]
+                                val tango = when (token.nodeId) {
+                                    -2 -> yomiStr
+                                    -1 -> yomiStr.hiraToKata()
+                                    else -> tangoTrie.getLetter(
+                                        token.nodeId,
+                                        succinctBitVector = succinctBitVectorTangoLBS
+                                    )
+                                }
+                                if (isTruncatedPos1924NoFragment(leftId, rightId, tango, yomiStr)) {
+                                    return@forEach
+                                }
+                                val scoreOffset = if (didOmit) omissionSearchOffSetScore else 0
+                                val node = Node(
+                                    correctionMask = ConversionCorrection.OMISSION,
+                                    l = leftId,
+                                    r = rightId,
+                                    score = token.wordCost.toInt() + scoreOffset,
+                                    f = token.wordCost.toInt() + scoreOffset,
+                                    g = token.wordCost.toInt() + scoreOffset,
+                                    tango = tango,
+                                    yomiUsed = yomiStr,
+                                    len = yomiStr.length.toShort(),
+                                    sPos = i,
+                                    mozcAttributes = mozcAttributesFor(leftId),
+                                )
+                                addOrUpdateNode(graph, endIndex, node, graphNodeDedupMode, graphNodeTrace, str, "SYSTEM_OMISSION")
+                            }
                         }
                     }
                 }
             }
 
-            // 5. Wiki辞書
+            // 5. Wiki辞書 (indexed by first char + 2-char Bloom filter)
             val personalNodesForLabels = personalNodes
-            classifiedDictionaries.forEach { (category, data) ->
-                val results = prefixSearch(
-                    trie = data.yomiTrie,
-                    bitVector = data.succinctBitVectorLBSYomi,
-                    start = i,
-                    previousStates = reusable?.classifiedPrefixStates?.get(category),
-                    currentStates = classifiedPrefixStates.getValue(category),
-                )
-                if (results.isEmpty()) return@forEach
-                foundInAnyDictionary = true
-                val categoryLabels = setOf(category)
-                for (prefixResult in results) {
-                    val yomiStr = prefixResult.yomi
-                    val nodeIndex = prefixResult.nodeIndex
-                    val endIndex = i + yomiStr.length
-                    if (nodeIndex <= 0 || endIndex <= reusablePrefixLength) continue
+            val classifiedBucket = classifiedIndex?.bucketFor(str[i])
+            if (classifiedBucket != null) {
+                val entries = classifiedIndex.entries
+                val hasNextChar = i + 1 < str.length
+                val w1: Int
+                val m1: Long
+                val w2: Int
+                val m2: Long
+                if (hasNextChar) {
+                    val h1 = ClassifiedDictionarySearchIndex.bloomHash1(str[i], str[i + 1])
+                    val h2 = ClassifiedDictionarySearchIndex.bloomHash2(str[i], str[i + 1])
+                    w1 = h1 ushr 6
+                    m1 = 1L shl (h1 and 63)
+                    w2 = h2 ushr 6
+                    m2 = 1L shl (h2 and 63)
+                } else {
+                    w1 = 0; m1 = 0L; w2 = 0; m2 = 0L
+                }
+                fun emitClassifiedMatch(
+                    entry: ClassifiedDictionarySearchIndex.Entry,
+                    endIndex: Int,
+                    nodeIndex: Int,
+                ) {
+                    foundInAnyDictionary = true
+                    if (nodeIndex <= 0 || endIndex <= reusablePrefixLength) return
+                    val data = entry.data
+                    val yomiStr = str.substring(i, endIndex)
                     val termId = data.yomiTrie.getTermId(nodeIndex, data.succinctBitVectorIsLeafYomi)
                     data.tokenArray.forEachDictionaryByYomiTermId(termId, data.succinctBitVectorTokenArray) { pos, cost, tokenNodeId ->
                         val leftId = data.tokenArray.leftIds[pos.toInt()]
@@ -1329,13 +1543,33 @@ class GraphBuilder {
                             score = cost.toInt(), f = cost.toInt(), g = cost.toInt(),
                             tango = data.surfaceFor(tokenNodeId, yomiStr),
                             yomiUsed = yomiStr, len = yomiStr.length.toShort(), sPos = i,
-                            mozcAttributes = mozcAttributesFor(leftId), dictionaryCategories = categoryLabels,
+                            mozcAttributes = mozcAttributesFor(leftId), dictionaryCategories = entry.categoryLabels,
                         )
                         // Path search keeps only the cheapest path for each output. Preserve
                         // the enabled dictionary's label when an identical personal word wins,
                         // without replacing either node or changing its cost/source/POS.
                         personalNodesForLabels?.let { attachClassifiedLabelsToPersonalNodes(it, node) }
-                        addOrUpdateNode(graph, endIndex, node, graphNodeDedupMode, graphNodeTrace, str, category.name)
+                        addOrUpdateNode(graph, endIndex, node, graphNodeDedupMode, graphNodeTrace, str, entry.category.name)
+                    }
+                }
+                var k = 0
+                while (k < classifiedBucket.size) {
+                    val entry = entries[classifiedBucket[k]]
+                    val d1Node = classifiedBucket[k + 1]
+                    val d1Leaf = classifiedBucket[k + 2] != 0
+                    k += ClassifiedDictionarySearchIndex.BUCKET_STRIDE
+                    if (d1Leaf) {
+                        emitClassifiedMatch(entry, i + 1, d1Node)
+                    }
+                    if (hasNextChar && entry.mayHavePrefix2(w1, m1, w2, m2)) {
+                        entry.data.yomiTrie.commonPrefixSearchFromDepth1(
+                            depth1NodePos = d1Node,
+                            input = str,
+                            start = i,
+                            succinctBitVector = entry.data.succinctBitVectorLBSYomi,
+                        ) { endIndex, nodeIndex ->
+                            emitClassifiedMatch(entry, endIndex, nodeIndex)
+                        }
                     }
                 }
             }
@@ -1423,7 +1657,6 @@ class GraphBuilder {
             systemPrefixStates = systemPrefixStates,
             englishReadingPrefixStates = englishReadingPrefixStates,
             systemUserPrefixStates = systemUserPrefixStates,
-            classifiedPrefixStates = classifiedPrefixStates,
             unprunedPositions = if (sessionState != null) {
                 val incrementalGraph = graph as? IncrementalGraph
                 if (
@@ -1473,7 +1706,8 @@ class GraphBuilder {
         }
         // Append sentence-level tail prediction nodes AFTER snapshotting CachedGraph / unprunedPositions
         // so incremental prefix reuse never retains stale tail predictions at interior positions.
-        if (tailPredictionActive && predictionConfig != null) {
+        if (tailPredictionActive) {
+            val activePredictionConfig = predictionConfig!!
             TailLatticePredictor.appendTailPredictionNodes(
                 str = str,
                 graph = graph,
@@ -1485,7 +1719,7 @@ class GraphBuilder {
                 succinctBitVectorTokenArray = succinctBitVectorTokenArray,
                 succinctBitVectorTangoLBS = succinctBitVectorTangoLBS,
                 connectionMatrix = connectionMatrix,
-                predictionConfig = predictionConfig,
+                predictionConfig = activePredictionConfig,
                 isOmissionSearchEnable = isOmissionSearchEnable,
                 enableTypoCorrectionJapaneseFlick = enableTypoCorrectionJapaneseFlick,
                 typoCorrectionOffsetScore = typoCorrectionOffsetScore,
@@ -1517,7 +1751,7 @@ class GraphBuilder {
     private fun conversionSignature(
         yomiTrie: LOUDSWithTermId,
         englishReadingYomiTrie: LOUDSWithTermId?,
-        classifiedDictionaries: Map<DictionaryCategory, TripleDictionaryData>,
+        classifiedSignature: Int,
         userDictionaryRepository: UserDictionaryRepository?,
         learnRepository: LearnRepository?,
         isOmissionSearchEnable: Boolean,
@@ -1528,20 +1762,17 @@ class GraphBuilder {
         graphNodeDedupMode: GraphNodeDedupMode,
         mozcNodeAttributeTable: MozcNodeAttributeTable?,
         tailPredictionEnabled: Boolean = false,
+        learningStrength: LearningStrength = LearningStrength.HIGH,
     ): Int {
         var result = System.identityHashCode(yomiTrie)
         result = 31 * result + System.identityHashCode(englishReadingYomiTrie)
-        classifiedDictionaries.forEach { (category, data) ->
-            result = 31 * result + category.hashCode()
-            result = 31 * result + System.identityHashCode(data.yomiTrie)
-            result = 31 * result + System.identityHashCode(data.tangoTrie)
-            result = 31 * result + System.identityHashCode(data.tokenArray)
-        }
+        result = 31 * result + classifiedSignature
         result = 31 * result + System.identityHashCode(systemUserYomiTrie)
         result = 31 * result + System.identityHashCode(userDictionaryRepository)
         result = 31 * result + (userDictionaryRepository?.conversionRevision?.hashCode() ?: 0)
         result = 31 * result + System.identityHashCode(learnRepository)
         result = 31 * result + (learnRepository?.conversionRevision?.hashCode() ?: 0)
+        result = 31 * result + learningStrength.ordinal
         result = 31 * result + isOmissionSearchEnable.hashCode()
         result = 31 * result + enableTypoCorrectionJapaneseFlick.hashCode()
         result = 31 * result + typoCorrectionOffsetScore
@@ -1625,14 +1856,35 @@ class GraphBuilder {
         return omissionCost + slipCost
     }
 
-    private companion object {
+    internal companion object {
+        val nextGraphId = java.util.concurrent.atomic.AtomicLong(1L)
         // app/src/main/assets/id.def: 名詞,サ変接続,*,*,*,*,*
         const val MOZC_UNKNOWN_POS_ID: Short = 1841
+        // app/src/main/assets/id.def: 名詞,固有名詞,地域,一般,*,*,*
+        const val MOZC_PLACE_GENERAL_POS_ID: Short = 1924
         const val MOZC_MAX_WORD_COST = 32767
         const val SHORT_WORD_NON_SPATIAL_EXTRA_PENALTY = 1600
         const val LEN3_NON_SPATIAL_EXTRA_PENALTY = 1200
         const val COMPOUND_LEN3_EXTRA_PENALTY = 600
         const val LEN4_NON_SPATIAL_EXTRA_PENALTY = 750
         const val SINGLE_CHAR_GRAMMAR_EXTRA_PENALTY = 2200
+
+        /**
+         * Filters truncated POS 1924 (`名詞,固有名詞,地域,一般`) two-character `Xの` fragments
+         * from upstream system dictionaries (e.g., `仲の`, `上の`, `桜の`) at graph-build time
+         * so re-importing upstream dictionary releases preserves `中野`/`上野`/`桜野` conversions
+         * without mutating distributed dictionary archives.
+         */
+        internal fun isTruncatedPos1924NoFragment(
+            leftId: Short,
+            rightId: Short,
+            surface: String,
+            yomi: String,
+        ): Boolean =
+            leftId == MOZC_PLACE_GENERAL_POS_ID &&
+                rightId == MOZC_PLACE_GENERAL_POS_ID &&
+                surface.length == 2 &&
+                surface[1] == 'の' &&
+                yomi.endsWith('の')
     }
 }

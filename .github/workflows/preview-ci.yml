@@ -62,7 +62,7 @@ jobs:
       - name: Checkout source without persisted credentials
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: ${{ matrix.target == 'upstream' && 'fe383cbc19e040335b0a7e3b28c4559a71756b92' || github.sha }}
+          ref: ${{ matrix.target == 'upstream' && 'f176a62a2294f211069155b51250b8f16fd94460' || github.sha }}
           persist-credentials: false
           submodules: recursive
       - name: Record exact source commit
@@ -104,25 +104,14 @@ jobs:
         id: core
         continue-on-error: true
         run: bash ./gradlew :core:testDebugUnitTest --no-daemon --console=plain --max-workers=2
-      - name: Align reference test fixtures with the pinned release
+      - name: Align reference Room fixtures with the pinned release
         if: matrix.target == 'upstream'
         run: |
-          # The release fixture constructs the Full IME without injecting its Zenz client.
-          # Accepted paste cancels that client. Provide it only in the test setup.
-          python3 - <<'PYCODE'
-          from pathlib import Path
-          path = Path('app/src/test/java/com/kazumaproject/markdownhelperkeyboard/ime_service/IMEServiceFloatingCursorRegressionTest.kt')
-          source = path.read_text()
-          marker = '        it.appPreference = mock<AppPreference>()\n'
-          assert source.count(marker) == 1
-          path.write_text(source.replace(marker, marker + '        it.zenzRuntimeClient = mock()\n'))
-          PYCODE
-          # Exercise the release's real Room migration path through schema 54 and the
-          # two new navigation rows in Common settings, using the same test fixtures.
+          # v1.7.183's legacy keyboard and NG-word tests stop at schema 52.
+          # Use the same fixtures on both sides to exercise real migrations through 56.
           test_root=app/src/test/java/com/kazumaproject/markdownhelperkeyboard
           git fetch --quiet --no-tags --depth=1 origin "$GITHUB_SHA"
           git restore --source=FETCH_HEAD --worktree -- \
-            "$test_root/setting_activity/ui/setting/SettingReclassificationTest.kt" \
             "$test_root/database/LegacyLearningSchemaFixture.kt" \
             "$test_root/custom_keyboard/database/FreeFlickKeyMigrationTest.kt" \
             "$test_root/custom_keyboard/database/LegacyKeySchemaMigrationTest.kt" \
@@ -136,7 +125,7 @@ jobs:
         run: |
           bash ./gradlew :app:testFullStandardDebugUnitTest \
             --tests '*Independent*Test' --tests '*KeyboardLayout*Test' --tests '*Backup*Test' \
-            --tests '*Cursor*Test' --tests '*FlickPreview*Test' --tests '*MigrationTest' \
+            --tests '*Cursor*Test' --tests '*FlickPreview*Test' --tests '*Migration*Test' \
             --tests '*Setting*Test' \
             --no-daemon --console=plain --max-workers=2
       - name: Full app regression tests
@@ -179,7 +168,7 @@ jobs:
             --tests '*CustomHapticBackupCompatibilityTest' \
             --tests '*KeyboardLayout*Test' \
             --tests '*Backup*Test' \
-            --tests '*Cursor*Test' --tests '*FlickPreview*Test' --tests '*MigrationTest' \
+            --tests '*Cursor*Test' --tests '*FlickPreview*Test' --tests '*Migration*Test' \
             --tests '*Setting*Test' || result=$?
           exit "$result"
       - name: Upload test reports
@@ -205,7 +194,7 @@ jobs:
             --no-daemon --console=plain --max-workers=2
           python3 scripts/preview/verify_apk.py \
             app/build/outputs/apk/fullStandard/preview/sumire-preview-fullStandard-unsigned.apk \
-            --version-code "$PREVIEW_VERSION_CODE" --version-name "1.7.175-preview" \
+            --version-code "$PREVIEW_VERSION_CODE" --version-name "1.7.183-preview" \
             --commit "$(git rev-parse HEAD)" --output-dir preview-artifact
       - name: Upload Full Debug for build inspection
         if: matrix.target == 'upstream'

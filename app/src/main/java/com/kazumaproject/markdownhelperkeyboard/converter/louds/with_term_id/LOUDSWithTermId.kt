@@ -53,7 +53,11 @@ class LOUDSWithTermId {
     data class OmissionSearchProgress(
         val results: List<OmissionSearchResult>,
         val terminalStates: List<OmissionSearchState>,
-    )
+    ) {
+        companion object {
+            val EMPTY = OmissionSearchProgress(emptyList(), emptyList())
+        }
+    }
 
     data class TypoSearchState(
         val nodeIndex: Int,
@@ -71,7 +75,24 @@ class LOUDSWithTermId {
         val results: List<TypoCorrectionResult>,
         val terminalStates: List<TypoSearchState>,
         val acceptedPenalties: Map<String, Int>,
-    )
+    ) {
+        /**
+         * Returns a minimal cache-safe copy for incremental session retention:
+         * - Exhausted frontiers (`terminalStates.isEmpty()`) can never match additional characters,
+         *   so their `acceptedPenalties` map and `results` list are released immediately.
+         * - Active frontiers never read `results` on subsequent `advanceTypoCorrectionSearch` calls,
+         *   so `results` is dropped once consumed by `GraphBuilder`.
+         */
+        fun compactForCache(): TypoSearchProgress = when {
+            terminalStates.isEmpty() -> EMPTY
+            results.isEmpty() -> this
+            else -> copy(results = emptyList())
+        }
+
+        companion object {
+            val EMPTY = TypoSearchProgress(emptyList(), emptyList(), emptyMap())
+        }
+    }
 
     val LBSTemp: MutableList<Boolean> = arrayListOf()
     var LBS: BitSet = BitSet()
@@ -470,6 +491,63 @@ class LOUDSWithTermId {
         return CommonPrefixSearchProgress(resultWithNodeIndex, n)
     }
 
+    internal inline fun forEachDirectChild(
+        pos: Int,
+        succinctBitVector: SuccinctBitVector,
+        action: (char: Char, childPos: Int, isLeafChild: Boolean) -> Unit,
+    ) {
+        if (pos < 0) return
+        val r = succinctBitVector.rank1(pos)
+        val delim = succinctBitVector.select0(r)
+        val childStart = loudsChildPosition(LBS, pos, delim)
+        if (childStart < 0) return
+        var labelIndex = delim - r + 2
+        val maxLabel = labelCount
+        if (labelIndex < 0 || labelIndex >= maxLabel) return
+        val endDelim = succinctBitVector.nextZero(childStart + 1)
+        val childEnd = minOf(if (endDelim >= 0) endDelim else LBS.size(), childStart + (maxLabel - labelIndex))
+        var childPos = childStart
+        while (childPos < childEnd) {
+            action(labelAt(labelIndex), childPos, isLeaf[childPos])
+            childPos++
+            labelIndex++
+        }
+    }
+
+    internal inline fun commonPrefixSearchFromDepth1(
+        depth1NodePos: Int,
+        input: CharSequence,
+        start: Int,
+        succinctBitVector: SuccinctBitVector,
+        onMatch: (endIndex: Int, nodeIndex: Int) -> Unit,
+    ) {
+        var n = depth1NodePos
+        for (indexInString in (start + 1) until input.length) {
+            n = traverse(n, input[indexInString], succinctBitVector)
+            if (n < 0) break
+            if (isLeaf[n]) {
+                onMatch(indexInString + 1, n)
+            }
+        }
+    }
+
+    internal fun getNodeIndexFromDepth1(
+        depth1NodePos: Int,
+        reading: CharSequence,
+        succinctBitVector: SuccinctBitVector,
+    ): Int {
+        if (reading.isEmpty()) return -1
+        if (reading.length == 1) {
+            return if (isLeaf[depth1NodePos]) depth1NodePos else -1
+        }
+        var n = depth1NodePos
+        for (i in 1 until reading.length) {
+            n = traverse(n, reading[i], succinctBitVector)
+            if (n < 0) return -1
+        }
+        return if (isLeaf[n]) n else -1
+    }
+
     fun advanceCommonPrefixSearch(
         previousNodeIndex: Int,
         char: Char,
@@ -592,6 +670,37 @@ class LOUDSWithTermId {
             leafIndex = leafIndex,
         ) { reading, termId ->
             block(reading, termId)
+            true
+        }
+    }
+
+    /**
+     * Same as [forEachPredictiveMatch], starting from a pre-resolved depth-1 node position
+     * matching `prefix[0]`. Produces the exact same DFS traversal order as [forEachPredictiveMatch].
+     */
+    internal fun forEachPredictiveMatchFromDepth1(
+        depth1NodePos: Int,
+        prefix: String,
+        maxReadingLength: Int,
+        lbsIndex: SuccinctBitVector,
+        leafIndex: SuccinctBitVector,
+        block: (reading: String, termId: Int) -> Unit,
+    ) {
+        if (prefix.isEmpty() || maxReadingLength < prefix.length) return
+        val reading = StringBuilder(maxReadingLength.coerceAtLeast(prefix.length))
+        val firstIndex = lbsIndex.rank1(depth1NodePos)
+        if (firstIndex >= labelCount) return
+        reading.append(labelAt(firstIndex))
+        var node = depth1NodePos
+        for (i in 1 until prefix.length) {
+            node = traverse(node, prefix[i], lbsIndex)
+            if (node < 0) return
+            val index = lbsIndex.rank1(node)
+            if (index >= labelCount) return
+            reading.append(labelAt(index))
+        }
+        collectPredictiveMatchesUntil(node, reading, maxReadingLength, lbsIndex, leafIndex) { r, termId ->
+            block(r, termId)
             true
         }
     }
@@ -1275,7 +1384,7 @@ class LOUDSWithTermId {
         allowSingleCharGrammar: Boolean = false,
     ): TypoSearchProgress {
         if (previous.terminalStates.isEmpty()) {
-            return TypoSearchProgress(emptyList(), emptyList(), previous.acceptedPenalties)
+            return TypoSearchProgress.EMPTY
         }
 
         val maxSlipBase = maxOf(maxPenalty, DEFAULT_MAX_SLIP_PENALTY)

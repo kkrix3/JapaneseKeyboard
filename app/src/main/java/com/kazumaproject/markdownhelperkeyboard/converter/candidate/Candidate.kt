@@ -33,4 +33,22 @@ data class Candidate(
     val correctionMask: Int = 0,
     /** True when the path ends with an incomplete/unnatural tail signal (high EOS cost, unknown, or tail typo). */
     val tailIncompleteSignal: Boolean = false,
-)
+    /** True when backed by a learned entry whose score was manually fixed by the user. */
+    val isManualLearnedScore: Boolean = false,
+    /**
+     * Exact reading length when input may exceed [UByte.MAX_VALUE] (255 chars).
+     * Defaults to `-1` for legacy callers so existing `UByte` constructors stay binary-compatible.
+     */
+    val fullLength: Int = -1,
+) {
+    /**
+     * Exact reading length without 8-bit `UByte` wraparound on 256+ char inputs.
+     * Falls back to [yomi] length when `yomi.length > 255` and wraps to [length].
+     */
+    val effectiveLength: Int
+        get() = when {
+            fullLength >= 0 -> fullLength
+            yomi != null && yomi.length > UByte.MAX_VALUE.toInt() && yomi.length.toUByte() == length -> yomi.length
+            else -> length.toInt()
+        }
+}

@@ -1,5 +1,6 @@
 package com.kazumaproject.markdownhelperkeyboard.repository
 
+import com.kazumaproject.markdownhelperkeyboard.learning.LearningStrength
 import com.kazumaproject.markdownhelperkeyboard.learning.database.LearnBigramDao
 import com.kazumaproject.markdownhelperkeyboard.learning.database.LearnBigramEntity
 import kotlinx.coroutines.sync.Mutex
@@ -28,10 +29,11 @@ class LearnBigramRepository @Inject constructor(
     suspend fun recordBigrams(
         transitions: List<Transition>,
         nowMs: Long = System.currentTimeMillis(),
+        allowSpecialTokens: Boolean = false,
     ) {
         val eligible = transitions.mapNotNull { t ->
-            val prev = normalizeToken(t.prevOut, MAX_PREV_LENGTH) ?: return@mapNotNull null
-            val next = normalizeToken(t.nextOut, MAX_NEXT_LENGTH) ?: return@mapNotNull null
+            val prev = normalizeToken(t.prevOut, MAX_PREV_LENGTH, allowSpecialTokens) ?: return@mapNotNull null
+            val next = normalizeToken(t.nextOut, MAX_NEXT_LENGTH, allowSpecialTokens) ?: return@mapNotNull null
             val nextInput = t.nextInput.trim().take(MAX_NEXT_LENGTH)
             LearnBigramEntity(
                 prevOut = prev,
@@ -55,7 +57,9 @@ class LearnBigramRepository @Inject constructor(
         prevOut: String,
         limit: Int = DEFAULT_ZERO_QUERY_LIMIT,
         nowMs: Long = System.currentTimeMillis(),
+        strength: LearningStrength = LearningStrength.HIGH,
     ): List<LearnBigramEntity> {
+        if (!strength.isEnabled) return emptyList()
         val key = normalizeToken(prevOut, MAX_PREV_LENGTH) ?: return emptyList()
         if (limit <= 0) return emptyList()
         val entries = getByPrevOutCached(key)
@@ -63,30 +67,55 @@ class LearnBigramRepository @Inject constructor(
 
         return entries
             .asSequence()
-            .filter { entry ->
-                entry.usageCount >= 2 ||
-                    (entry.lastUsedAt > 0L && (nowMs - entry.lastUsedAt) in 0L..ONE_SHOT_ZERO_QUERY_TTL_MS)
-            }
-            .sortedByDescending { entry -> zeroQueryWeight(entry, nowMs) }
+            .filter { entry -> isEligibleForZeroQuery(entry, nowMs, strength) }
+            .sortedByDescending { entry -> zeroQueryWeight(entry, nowMs, strength) }
             .distinctBy { it.nextOut }
             .take(limit)
             .toList()
+    }
+
+    /**
+     * Zero-thread-hop lookup for context bonuses when [prevOut] is already present in [prevOutCache].
+     * Returns `null` on cache miss so callers can fall back to [lookupContextBonuses] on `Dispatchers.IO`.
+     */
+    fun lookupContextBonusesIfCached(
+        prevOut: String,
+        nextInput: String,
+        nowMs: Long = System.currentTimeMillis(),
+        strength: LearningStrength = LearningStrength.HIGH,
+    ): Map<String, Int>? {
+        if (!strength.isEnabled) return emptyMap()
+        val key = normalizeToken(prevOut, MAX_PREV_LENGTH) ?: return emptyMap()
+        if (nextInput.isEmpty()) return emptyMap()
+        val entries = prevOutCache[key] ?: return null
+        return computeContextBonuses(entries, nextInput, nowMs, strength)
     }
 
     suspend fun lookupContextBonuses(
         prevOut: String,
         nextInput: String,
         nowMs: Long = System.currentTimeMillis(),
+        strength: LearningStrength = LearningStrength.HIGH,
     ): Map<String, Int> {
+        if (!strength.isEnabled) return emptyMap()
         val key = normalizeToken(prevOut, MAX_PREV_LENGTH) ?: return emptyMap()
         if (nextInput.isEmpty()) return emptyMap()
         val entries = getByPrevOutCached(key)
+        return computeContextBonuses(entries, nextInput, nowMs, strength)
+    }
+
+    private fun computeContextBonuses(
+        entries: List<LearnBigramEntity>,
+        nextInput: String,
+        nowMs: Long,
+        strength: LearningStrength,
+    ): Map<String, Int> {
         if (entries.isEmpty()) return emptyMap()
 
         val bonuses = HashMap<String, Int>()
         for (entry in entries) {
             if (entry.nextInput != nextInput) continue
-            val bonus = contextBonus(entry, nowMs)
+            val bonus = contextBonus(entry, nowMs, strength)
             if (bonus <= 0) continue
             val current = bonuses[entry.nextOut] ?: 0
             if (bonus > current) {
@@ -169,39 +198,81 @@ class LearnBigramRepository @Inject constructor(
         const val PRUNE_CHECK_INTERVAL_WRITES = 50
         const val DEFAULT_ZERO_QUERY_LIMIT = 6
         const val MAX_CONTEXT_BONUS = 900
+        const val MEDIUM_MAX_CONTEXT_BONUS = 550
+        const val LOW_MAX_CONTEXT_BONUS = 280
         const val ONE_SHOT_ZERO_QUERY_TTL_MS = 7L * 24L * 60L * 60L * 1000L
         private const val HALF_LIFE_DAYS = 21.0
+        private const val MEDIUM_HALF_LIFE_DAYS = 14.0
+        private const val LOW_HALF_LIFE_DAYS = 7.0
         private const val MILLIS_PER_DAY = 86_400_000.0
         private const val CACHE_FETCH_LIMIT = 32
         private const val MAX_CACHED_KEYS = 256
 
-        fun normalizeToken(raw: String, maxLength: Int): String? {
-            val trimmed = raw.trim().trimEnd('。', '、', '.', ',', '！', '？', '!', '?')
-            if (trimmed.isEmpty() || trimmed.length > maxLength) return null
-            val hasLetterOrDigit = trimmed.any { ch -> Character.isLetterOrDigit(ch.code) }
-            if (!hasLetterOrDigit) return null
-            return trimmed
+        fun normalizeToken(raw: String, maxLength: Int, allowSpecialTokens: Boolean = true): String? {
+            val token = raw.trim()
+            if (token.isEmpty()) return null
+            val normalized = if (token.codePoints().anyMatch(Character::isLetterOrDigit)) {
+                token.trimEnd('。', '、', '.', ',', '！', '？', '!', '?')
+            } else {
+                if (!allowSpecialTokens) return null
+                token
+            }
+            return normalized.takeIf { it.length <= maxLength }
         }
 
-        fun zeroQueryWeight(entry: LearnBigramEntity, nowMs: Long): Double {
+        fun isEligibleForZeroQuery(
+            entry: LearnBigramEntity,
+            nowMs: Long,
+            strength: LearningStrength = LearningStrength.HIGH,
+        ): Boolean = when (strength) {
+            LearningStrength.HIGH -> entry.usageCount >= 2 ||
+                (entry.lastUsedAt > 0L && (nowMs - entry.lastUsedAt) in 0L..ONE_SHOT_ZERO_QUERY_TTL_MS)
+            LearningStrength.MEDIUM -> entry.usageCount >= 2
+            LearningStrength.LOW -> entry.usageCount >= 3
+            LearningStrength.OFF -> false
+        }
+
+        private fun halfLifeDaysFor(strength: LearningStrength): Double = when (strength) {
+            LearningStrength.HIGH -> HALF_LIFE_DAYS
+            LearningStrength.MEDIUM -> MEDIUM_HALF_LIFE_DAYS
+            LearningStrength.LOW, LearningStrength.OFF -> LOW_HALF_LIFE_DAYS
+        }
+
+        fun zeroQueryWeight(
+            entry: LearnBigramEntity,
+            nowMs: Long,
+            strength: LearningStrength = LearningStrength.HIGH,
+        ): Double {
+            if (!strength.isEnabled) return 0.0
             val elapsedDays = if (entry.lastUsedAt > 0L) {
                 (nowMs - entry.lastUsedAt).coerceAtLeast(0L) / MILLIS_PER_DAY
             } else {
                 0.0
             }
-            val decay = 0.5.pow(elapsedDays / HALF_LIFE_DAYS)
+            val decay = 0.5.pow(elapsedDays / halfLifeDaysFor(strength))
             return entry.usageCount.coerceAtLeast(1) * decay
         }
 
-        fun contextBonus(entry: LearnBigramEntity, nowMs: Long): Int {
+        fun contextBonus(
+            entry: LearnBigramEntity,
+            nowMs: Long,
+            strength: LearningStrength = LearningStrength.HIGH,
+        ): Int {
+            if (!strength.isEnabled) return 0
             val elapsedDays = if (entry.lastUsedAt > 0L) {
                 (nowMs - entry.lastUsedAt).coerceAtLeast(0L) / MILLIS_PER_DAY
             } else {
                 0.0
             }
-            val decay = 0.5.pow(elapsedDays / HALF_LIFE_DAYS)
+            val decay = 0.5.pow(elapsedDays / halfLifeDaysFor(strength))
             val raw = 350.0 + 250.0 * ln(1.0 + entry.usageCount.coerceAtLeast(1))
-            return (raw * decay).toInt().coerceIn(0, MAX_CONTEXT_BONUS)
+            val (scale, maxBonus) = when (strength) {
+                LearningStrength.HIGH -> 1.0 to MAX_CONTEXT_BONUS
+                LearningStrength.MEDIUM -> 0.6 to MEDIUM_MAX_CONTEXT_BONUS
+                LearningStrength.LOW -> 0.3 to LOW_MAX_CONTEXT_BONUS
+                LearningStrength.OFF -> 0.0 to 0
+            }
+            return (raw * scale * decay).toInt().coerceIn(0, maxBonus)
         }
     }
 }

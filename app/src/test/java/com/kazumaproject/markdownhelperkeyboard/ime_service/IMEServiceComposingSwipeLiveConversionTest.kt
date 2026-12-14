@@ -21,8 +21,11 @@ import com.kazumaproject.core.domain.state.InputMode
 import com.kazumaproject.markdownhelperkeyboard.setting_activity.AppPreference
 import com.kazumaproject.markdownhelperkeyboard.zenz.runtime.ZenzRuntimeClient
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -285,6 +288,46 @@ class IMEServiceComposingSwipeLiveConversionTest {
         assertEquals("", tailRef.get())
         assertEquals("かくせい", refreshCoordinator.requests.value.input)
         assertEquals(4, editor.composingEnd())
+    }
+
+    @Test
+    fun tappingPrefixCandidatePromotesTailOnceEvenWhenInputIsRenderedImmediately() = runBlocking {
+        ReflectionHelpers.setField(service, "isLiveConversionEnable", false)
+        inputFlow.value = "あした"
+        tailRef.set("はいいてんき")
+        service.setComposingText("あしたはいいてんき", 1)
+
+        // Mirror Main.immediate: render each change before the StateFlow setter returns.
+        val mainView = mock(MainLayoutBinding::class.java)
+        val observer = launch(Dispatchers.Unconfined) {
+            inputFlow.drop(1).collect { input ->
+                ReflectionHelpers.callInstanceMethod<Unit>(
+                    service,
+                    "processInputString",
+                    ClassParameter.from(String::class.java, input),
+                    ClassParameter.from(MainLayoutBinding::class.java, mainView),
+                )
+            }
+        }
+        val candidate = Candidate(string = "明日", type = 1, length = 3u, score = 100)
+        ReflectionHelpers.callInstanceMethod<Unit>(
+            service,
+            "setCandidateClick",
+            ClassParameter.from(Candidate::class.java, candidate),
+            ClassParameter.from(String::class.java, inputFlow.value),
+            ClassParameter.from(InputMode::class.java, InputMode.ModeJapanese),
+            ClassParameter.from(Int::class.javaPrimitiveType, 0),
+            ClassParameter.from(List::class.java, listOf(candidate)),
+        )
+        assertEquals("明日", editor.content.toString())
+        service.onUpdateSelection(9, 9, 2, 2, -1, -1)
+        observer.cancel()
+
+        assertEquals("明日はいいてんき", editor.content.toString())
+        assertEquals(2, editor.composingStart())
+        assertEquals(8, editor.composingEnd())
+        assertEquals("はいいてんき", inputFlow.value)
+        assertEquals("", tailRef.get())
     }
 
     @Test

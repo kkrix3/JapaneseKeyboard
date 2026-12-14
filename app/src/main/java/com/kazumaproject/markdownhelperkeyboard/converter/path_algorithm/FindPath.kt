@@ -78,12 +78,14 @@ class FindPath(
         val beamWidth: Int,
         val nodesBeforePreviousEnd: Map<Int, MutableList<Node>>,
         val lexicalVersionHash: Int = 0,
+        val graphId: Long = 0L,
     )
 
     internal data class PenaltyCache(
         val inputLength: Int,
         val conversionSignature: Int,
         val segmenter: MozcSegmenter,
+        val graphId: Long = 0L,
     )
 
     class SessionState internal constructor() {
@@ -200,7 +202,7 @@ class FindPath(
     }
 
     /** Canonical persistent character paths make equal output text share one integer id. */
-    internal class CharPathArena(initialNodeCapacity: Int = 512) {
+    internal class CharPathArena(private val initialNodeCapacity: Int = 512) {
         private var characters = CharArray(initialNodeCapacity.coerceAtLeast(2))
         private var nextIds = IntArray(characters.size)
         private var lengths = IntArray(characters.size)
@@ -211,6 +213,20 @@ class FindPath(
         fun reset() {
             nodeCount = 1
             tableIds.fill(0)
+        }
+
+        fun shrinkIfOversized() {
+            nodeCount = 1
+            if (characters.size > MAX_RETAINED_ARENA_CAPACITY) {
+                val base = initialNodeCapacity.coerceAtLeast(2)
+                characters = CharArray(base)
+                nextIds = IntArray(base)
+                lengths = IntArray(base)
+                containsDigit = BooleanArray(base)
+                tableIds = IntArray(tableSize(base * 2))
+            } else {
+                tableIds.fill(0)
+            }
         }
 
         fun prepend(segment: String, suffixId: Int): Int {
@@ -279,6 +295,8 @@ class FindPath(
         }
 
         private companion object {
+            const val MAX_RETAINED_ARENA_CAPACITY = 4_096
+
             fun tableSize(requested: Int): Int {
                 var result = 1
                 while (result < requested.coerceAtLeast(16)) result = result shl 1
@@ -294,7 +312,7 @@ class FindPath(
         }
     }
 
-    internal class PathPriorityQueue(initialCapacity: Int = 256) {
+    internal class PathPriorityQueue(private val initialCapacity: Int = 256) {
         private var elements = arrayOfNulls<PathQueueElement>(initialCapacity.coerceAtLeast(1))
         private var nextInsertionOrder = 0L
         var size: Int = 0
@@ -306,6 +324,16 @@ class FindPath(
             for (index in 0 until size) elements[index] = null
             size = 0
             nextInsertionOrder = 0L
+        }
+
+        fun shrinkIfOversized() {
+            if (elements.size > MAX_RETAINED_QUEUE_CAPACITY) {
+                elements = arrayOfNulls(initialCapacity.coerceAtLeast(1))
+                size = 0
+                nextInsertionOrder = 0L
+            } else {
+                clear()
+            }
         }
 
         fun add(element: PathQueueElement) {
@@ -361,6 +389,10 @@ class FindPath(
             // Paths through the same node can have different suffixes. Keep their enqueue order.
             if (comparison == 0) comparison = first.insertionOrder.compareTo(second.insertionOrder)
             return comparison
+        }
+
+        private companion object {
+            const val MAX_RETAINED_QUEUE_CAPACITY = 4_096
         }
     }
 
@@ -434,13 +466,16 @@ class FindPath(
         }
 
         fun reset() {
-            queue.clear()
+            queue.shrinkIfOversized()
             nodeIds.clear()
-            bestBackwardCostByState.clear()
-            bestSplitCostsByState.clear()
-            expansionCache.reset()
+            splitNodeIds.clear()
+            splitNodeIdByKey.clear()
+            bestBackwardCostByState.shrinkIfOversized()
+            bestSplitCostsByState.shrinkIfOversized()
+            expansionCache.reset(shrink = true)
             queueElementPool.clear()
-            charPathArena.reset()
+            queueElementPool.trimToSize()
+            charPathArena.shrinkIfOversized()
             queueElementCount = 0
             stateRejectionCount = 0
             expansionCacheHitCount = 0
@@ -546,7 +581,7 @@ class FindPath(
      * Boundary validation, matrix lookup and n-gram scoring for those states therefore need to be
      * performed only once per session.
      */
-    internal class ExpansionCache(initialCapacity: Int = 256) {
+    internal class ExpansionCache(private val initialCapacity: Int = 256) {
         private var currentNode = IntArray(tableSize(initialCapacity))
         private var nextNode1 = IntArray(currentNode.size)
         private var nextNode2 = IntArray(currentNode.size)
@@ -594,10 +629,24 @@ class FindPath(
             }
         }
 
-        fun reset() {
-            clear()
-            predecessorLists.fill(null)
-            values.fill(null)
+        fun reset(shrink: Boolean = false) {
+            if (shrink && stamps.size > MAX_RETAINED_TABLE_CAPACITY) {
+                val base = tableSize(initialCapacity)
+                currentNode = IntArray(base)
+                nextNode1 = IntArray(base)
+                nextNode2 = IntArray(base)
+                nextNode3 = IntArray(base)
+                adjustedScore = IntArray(base)
+                predecessorLists = arrayOfNulls(base)
+                values = arrayOfNulls(base)
+                stamps = IntArray(base)
+                generation = 1
+                entryCount = 0
+            } else {
+                clear()
+                predecessorLists.fill(null)
+                values.fill(null)
+            }
             configured = false
             configuredConnectionMatrix = null
             configuredNgramRuleScorer = null
@@ -607,9 +656,23 @@ class FindPath(
 
         fun prepareForIncrementalQuery() {
             if (entryCount < MAX_RETAINED_ENTRY_COUNT) return
-            clear()
-            predecessorLists.fill(null)
-            values.fill(null)
+            if (stamps.size > MAX_RETAINED_TABLE_CAPACITY) {
+                val base = tableSize(initialCapacity)
+                currentNode = IntArray(base)
+                nextNode1 = IntArray(base)
+                nextNode2 = IntArray(base)
+                nextNode3 = IntArray(base)
+                adjustedScore = IntArray(base)
+                predecessorLists = arrayOfNulls(base)
+                values = arrayOfNulls(base)
+                stamps = IntArray(base)
+                generation = 1
+                entryCount = 0
+            } else {
+                clear()
+                predecessorLists.fill(null)
+                values.fill(null)
+            }
         }
 
         fun get(
@@ -745,12 +808,13 @@ class FindPath(
                 return result xor (result ushr 16)
             }
 
-            const val MAX_RETAINED_ENTRY_COUNT = 32_768
+            const val MAX_RETAINED_ENTRY_COUNT = 8_192
+            const val MAX_RETAINED_TABLE_CAPACITY = 4_096
         }
     }
 
     /** Open-addressed state table; clearing it retains capacity and allocates no entry objects. */
-    internal class StateCostTable(initialCapacity: Int = 256) {
+    internal class StateCostTable(private val initialCapacity: Int = 256) {
         private var nodeIdentity = IntArray(tableSize(initialCapacity))
         private var nextIdentity1 = IntArray(nodeIdentity.size)
         private var nextIdentity2 = IntArray(nodeIdentity.size)
@@ -768,6 +832,24 @@ class FindPath(
             if (generation == 0) {
                 stamps.fill(0)
                 generation = 1
+            }
+        }
+
+        fun shrinkIfOversized() {
+            if (stamps.size > MAX_RETAINED_STATE_TABLE_CAPACITY) {
+                val base = tableSize(initialCapacity)
+                nodeIdentity = IntArray(base)
+                nextIdentity1 = IntArray(base)
+                nextIdentity2 = IntArray(base)
+                nextIdentity3 = IntArray(base)
+                outputPathId = IntArray(base)
+                sourceMask = IntArray(base)
+                costs = IntArray(base)
+                stamps = IntArray(base)
+                generation = 1
+                entryCount = 0
+            } else {
+                clear()
             }
         }
 
@@ -884,6 +966,8 @@ class FindPath(
         }
 
         private companion object {
+            const val MAX_RETAINED_STATE_TABLE_CAPACITY = 4_096
+
             fun tableSize(requested: Int): Int {
                 var result = 1
                 while (result < requested.coerceAtLeast(16)) result = result shl 1
@@ -912,7 +996,7 @@ class FindPath(
     /** Primitive open-addressed table retaining the exact K best suffixes per lattice context. */
     internal class KBestStateCostTable(
         private val k: Int,
-        initialCapacity: Int = 256,
+        private val initialCapacity: Int = 256,
     ) {
         private var nodeIdentity = IntArray(tableSize(initialCapacity))
         private var nextIdentity1 = IntArray(nodeIdentity.size)
@@ -931,6 +1015,24 @@ class FindPath(
             if (generation == 0) {
                 stamps.fill(0)
                 generation = 1
+            }
+        }
+
+        fun shrinkIfOversized() {
+            if (stamps.size > MAX_RETAINED_STATE_TABLE_CAPACITY) {
+                val base = tableSize(initialCapacity)
+                nodeIdentity = IntArray(base)
+                nextIdentity1 = IntArray(base)
+                nextIdentity2 = IntArray(base)
+                nextIdentity3 = IntArray(base)
+                pathIds = IntArray(base * k)
+                costs = IntArray(base * k)
+                counts = ByteArray(base)
+                stamps = IntArray(base)
+                generation = 1
+                entryCount = 0
+            } else {
+                clear()
             }
         }
 
@@ -1062,6 +1164,8 @@ class FindPath(
         }
 
         private companion object {
+            const val MAX_RETAINED_STATE_TABLE_CAPACITY = 4_096
+
             fun tableSize(requested: Int): Int {
                 var result = 1
                 while (result < requested.coerceAtLeast(16)) result = result shl 1
@@ -1170,12 +1274,18 @@ class FindPath(
         val incrementalMetadata = graph as? IncrementalGraphMetadata
         fun matchesForwardDpCache(cached: ForwardDpCache): Boolean =
             incrementalMetadata != null &&
-                incrementalMetadata.forwardDpReusableThroughEndIndex == cached.inputLength &&
                 incrementalMetadata.conversionSignature == cached.conversionSignature &&
-                length == cached.inputLength + 1 &&
                 cached.connectionMatrixIdentity == System.identityHashCode(connectionMatrix) &&
                 cached.beamWidth == effectiveBeamWidth &&
-                cached.lexicalVersionHash == lexicalVersionHash
+                cached.lexicalVersionHash == lexicalVersionHash &&
+                (
+                    (length == cached.inputLength + 1 &&
+                        incrementalMetadata.forwardDpReusableThroughEndIndex == cached.inputLength) ||
+                        (sessionState != null &&
+                            incrementalMetadata.graphId == cached.graphId &&
+                            length < cached.inputLength &&
+                            incrementalMetadata.forwardDpReusableThroughEndIndex == length - 1)
+                )
 
         val activeCache = if (sessionState != null) sessionState.forwardDpCache else forwardDpCache
         val reusableForwardDp = activeCache?.takeIf(::matchesForwardDpCache)
@@ -1187,7 +1297,7 @@ class FindPath(
             reusableForwardDp.nodesBeforePreviousEnd.forEach { (position, nodes) ->
                 graph[position] = nodes
             }
-            reusableForwardDp.inputLength
+            if (length < reusableForwardDp.inputLength) length else reusableForwardDp.inputLength
         } else {
             1
         }
@@ -1202,41 +1312,51 @@ class FindPath(
             tailPredActive -> maxOf(n + 8, 16)
             else -> n
         }
-        val minRequiredNonPred = if (tailPredActive) minOf(n, 3) else 0
+        val minRequiredNonPred = if (tailPredActive) minOf(n, if (n >= 8) 5 else 3) else 0
         val maxTailPredKept = maxOf(n, MAX_TAIL_PRED_A_STAR_RESULTS)
 
-        val connHandle = connectionMatrix.nativeHandle
         val lexHandle = if (lexicalScorer.isReady) lexicalScorer.nativeHandle else 0L
         if (
-            connHandle != 0L &&
             sessionState?.afterForwardDpForTest == null &&
             forwardDpTraceSink == null &&
             (!lexicalScorer.isReady || lexHandle != 0L)
         ) {
-            val nativeCandidates = trySolveNativeViterbiAStar(
-                connHandle = connHandle,
-                lexHandle = lexHandle,
-                graph = graph,
-                length = length,
-                forwardDpStartPosition = forwardDpStartPosition,
-                connectionMatrix = connectionMatrix,
-                lexicalScorer = lexicalScorer,
-                lexicalVersionHash = lexicalVersionHash,
-                incrementalMetadata = incrementalMetadata,
-                sessionState = sessionState,
-                effectiveBeamWidth = effectiveBeamWidth,
-                n = n,
-                searchCount = searchCount,
-                tailPredActive = tailPredActive,
-                standaloneMayMatch = standaloneMayMatch,
-                minRequiredNonPred = minRequiredNonPred,
-                maxTailPredKept = maxTailPredKept,
-                ngramRuleScorer = ngramRuleScorer,
-                dictionary = dictionary,
-                originalInput = originalInput,
-                candidateSegmentCollector = candidateSegmentCollector,
-                chunkLatticeCollector = chunkLatticeCollector,
-            )
+            val nativeCandidates = ConverterNativeBridge.withNativeReadLock {
+                if (connectionMatrix.isNativeHandleReleased) {
+                    throw java.util.concurrent.CancellationException(
+                        "ConnectionMatrix released during dictionary reload"
+                    )
+                }
+                val connHandle = connectionMatrix.nativeHandle
+                if (connHandle == 0L) {
+                    null
+                } else {
+                    trySolveNativeViterbiAStar(
+                        connHandle = connHandle,
+                        lexHandle = lexHandle,
+                        graph = graph,
+                        length = length,
+                        forwardDpStartPosition = forwardDpStartPosition,
+                        connectionMatrix = connectionMatrix,
+                        lexicalScorer = lexicalScorer,
+                        lexicalVersionHash = lexicalVersionHash,
+                        incrementalMetadata = incrementalMetadata,
+                        sessionState = sessionState,
+                        effectiveBeamWidth = effectiveBeamWidth,
+                        n = n,
+                        searchCount = searchCount,
+                        tailPredActive = tailPredActive,
+                        standaloneMayMatch = standaloneMayMatch,
+                        minRequiredNonPred = minRequiredNonPred,
+                        maxTailPredKept = maxTailPredKept,
+                        ngramRuleScorer = ngramRuleScorer,
+                        dictionary = dictionary,
+                        originalInput = originalInput,
+                        candidateSegmentCollector = candidateSegmentCollector,
+                        chunkLatticeCollector = chunkLatticeCollector,
+                    )
+                }
+            }
             if (nativeCandidates != null) {
                 return nativeCandidates
             }
@@ -1258,6 +1378,7 @@ class FindPath(
         val backwardStartNs = if (sessionState?.performanceProbeEnabled == true) System.nanoTime() else 0L
         sessionState?.afterForwardDpForTest?.invoke()
         val updatedCache = incrementalMetadata?.let {
+            it.markForwardDpCommitted(length)
             ForwardDpCache(
                 inputLength = length,
                 conversionSignature = it.conversionSignature,
@@ -1274,6 +1395,7 @@ class FindPath(
                     }
                 },
                 lexicalVersionHash = lexicalVersionHash,
+                graphId = it.graphId,
             )
         }
         if (sessionState != null) {
@@ -1427,6 +1549,7 @@ class FindPath(
                             score = element.priorityCost,
                             leftId = element.next?.node?.l,
                             rightId = lastRealNodeFromPath(element)?.r ?: element.next?.node?.r,
+                            fullLength = length,
                         )
                         resultFinal.add(candidate)
                         if (isTailPred) tailPredCount++ else nonPredCount++
@@ -1736,6 +1859,7 @@ class FindPath(
 
         // 3. Publish ForwardDpCache identically to Kotlin path
         val updatedCache = incrementalMetadata?.let {
+            it.markForwardDpCommitted(length)
             ForwardDpCache(
                 inputLength = length,
                 conversionSignature = it.conversionSignature,
@@ -1749,6 +1873,7 @@ class FindPath(
                     }
                 },
                 lexicalVersionHash = lexicalVersionHash,
+                graphId = it.graphId,
             )
         }
         if (sessionState != null) {
@@ -1841,6 +1966,7 @@ class FindPath(
                     score = pCost,
                     leftId = firstReal?.l,
                     rightId = realNodes.lastOrNull()?.r ?: firstReal?.r,
+                    fullLength = length,
                 )
             )
             if (seedPaths != null && seedPaths.size < MAX_HOMOPHONE_SEED_PATHS && realNodes.size >= 2) {
@@ -2424,18 +2550,25 @@ class FindPath(
             val reusablePenalty = sessionState?.penaltyCache?.takeIf { cached ->
                 penaltyTrace == null &&
                     incrementalMetadata != null &&
-                    incrementalMetadata.reusedThroughEndIndex == cached.inputLength &&
                     incrementalMetadata.conversionSignature == cached.conversionSignature &&
-                    length == cached.inputLength + 1 &&
-                    cached.segmenter === mozcSegmenter
+                    cached.segmenter === mozcSegmenter &&
+                    (
+                        (length == cached.inputLength + 1 &&
+                            incrementalMetadata.reusedThroughEndIndex == cached.inputLength) ||
+                            (incrementalMetadata.graphId == cached.graphId &&
+                                length < cached.inputLength &&
+                                incrementalMetadata.reusedThroughEndIndex == length - 1)
+                    )
             }
             if (reusablePenalty != null) {
-                applyMozcPrefixSuffixPenaltyToNodes(
-                    nodes = graph[reusablePenalty.inputLength].orEmpty(),
-                    length = length,
-                    segmenter = mozcSegmenter,
-                    trace = null,
-                )
+                if (length == reusablePenalty.inputLength + 1) {
+                    applyMozcPrefixSuffixPenaltyToNodes(
+                        nodes = graph[reusablePenalty.inputLength].orEmpty(),
+                        length = length,
+                        segmenter = mozcSegmenter,
+                        trace = null,
+                    )
+                }
                 applyMozcPrefixSuffixPenaltyToNodes(
                     nodes = graph[length].orEmpty(),
                     length = length,
@@ -2451,7 +2584,7 @@ class FindPath(
                 )
             }
             sessionState?.penaltyCache = incrementalMetadata?.let {
-                PenaltyCache(length, it.conversionSignature, mozcSegmenter)
+                PenaltyCache(length, it.conversionSignature, mozcSegmenter, it.graphId)
             }
         } else {
             sessionState?.penaltyCache = null
@@ -2466,12 +2599,18 @@ class FindPath(
         fun matchesBunsetsuForwardDpCache(cached: ForwardDpCache): Boolean =
             forwardDpTrace == null &&
                 incrementalMetadata != null &&
-                incrementalMetadata.forwardDpReusableThroughEndIndex == cached.inputLength &&
                 incrementalMetadata.conversionSignature == cached.conversionSignature &&
-                length == cached.inputLength + 1 &&
                 cached.connectionMatrixIdentity == System.identityHashCode(connectionMatrix) &&
                 cached.beamWidth == effectiveBeamWidth &&
-                cached.lexicalVersionHash == lexicalVersionHash
+                cached.lexicalVersionHash == lexicalVersionHash &&
+                (
+                    (length == cached.inputLength + 1 &&
+                        incrementalMetadata.forwardDpReusableThroughEndIndex == cached.inputLength) ||
+                        (sessionState != null &&
+                            incrementalMetadata.graphId == cached.graphId &&
+                            length < cached.inputLength &&
+                            incrementalMetadata.forwardDpReusableThroughEndIndex == length - 1)
+                )
 
         val activeCache = if (sessionState != null) sessionState.forwardDpCache else forwardDpCache
         val reusableForwardDp = activeCache?.takeIf(::matchesBunsetsuForwardDpCache)
@@ -2483,13 +2622,13 @@ class FindPath(
             reusableForwardDp.nodesBeforePreviousEnd.forEach { (position, nodes) ->
                 graph[position] = nodes
             }
-            reusableForwardDp.inputLength
+            if (length < reusableForwardDp.inputLength) length else reusableForwardDp.inputLength
         } else {
             1
         }
 
         // Phase 1 C++ native fast path for backwardAStarWithBunsetsu (100% bit-exact parity)
-        val connHandleForBunsetsu = if (
+        if (
             forwardDpTrace == null &&
             boundaryTrace == null &&
             candidateTrace == null &&
@@ -2497,33 +2636,40 @@ class FindPath(
             !ConverterNativeBridge.disableNativeBunsetsuForTest &&
             ConverterNativeBridge.isAvailable
         ) {
-            connectionMatrix.nativeHandle
-        } else {
-            0L
-        }
-        if (connHandleForBunsetsu != 0L) {
-            val nativeBunsetsu = trySolveNativeViterbiAStarWithBunsetsu(
-                connHandle = connHandleForBunsetsu,
-                lexHandle = lexicalScorer.nativeHandle,
-                mozcSegmenter = mozcSegmenter,
-                boundaryMode = mozcBoundaryModeProvider(),
-                graph = graph,
-                length = length,
-                forwardDpStartPosition = forwardDpStartPosition,
-                connectionMatrix = connectionMatrix,
-                lexicalScorer = lexicalScorer,
-                lexicalVersionHash = lexicalVersionHash,
-                incrementalMetadata = incrementalMetadata,
-                sessionState = sessionState,
-                effectiveBeamWidth = effectiveBeamWidth,
-                n = n,
-                ngramRuleScorer = ngramRuleScorerProvider(),
-                systemNgramDictionary = systemNgramDictionaryProvider(),
-                originalInput = originalInput,
-                candidateSegmentCollector = candidateSegmentCollector,
-                chunkLatticeCollector = chunkLatticeCollector,
-                cancellationCheck = cancellationCheck,
-            )
+            val nativeBunsetsu = ConverterNativeBridge.withNativeReadLock {
+                if (connectionMatrix.isNativeHandleReleased) {
+                    throw java.util.concurrent.CancellationException(
+                        "ConnectionMatrix released during dictionary reload"
+                    )
+                }
+                val connHandleForBunsetsu = connectionMatrix.nativeHandle
+                if (connHandleForBunsetsu == 0L) {
+                    null
+                } else {
+                    trySolveNativeViterbiAStarWithBunsetsu(
+                        connHandle = connHandleForBunsetsu,
+                        lexHandle = lexicalScorer.nativeHandle,
+                        mozcSegmenter = mozcSegmenter,
+                        boundaryMode = mozcBoundaryModeProvider(),
+                        graph = graph,
+                        length = length,
+                        forwardDpStartPosition = forwardDpStartPosition,
+                        connectionMatrix = connectionMatrix,
+                        lexicalScorer = lexicalScorer,
+                        lexicalVersionHash = lexicalVersionHash,
+                        incrementalMetadata = incrementalMetadata,
+                        sessionState = sessionState,
+                        effectiveBeamWidth = effectiveBeamWidth,
+                        n = n,
+                        ngramRuleScorer = ngramRuleScorerProvider(),
+                        systemNgramDictionary = systemNgramDictionaryProvider(),
+                        originalInput = originalInput,
+                        candidateSegmentCollector = candidateSegmentCollector,
+                        chunkLatticeCollector = chunkLatticeCollector,
+                        cancellationCheck = cancellationCheck,
+                    )
+                }
+            }
             if (nativeBunsetsu != null) {
                 return nativeBunsetsu
             }
@@ -2550,6 +2696,7 @@ class FindPath(
         sessionState?.afterForwardDpForTest?.invoke()
 
         val updatedCache = if (incrementalMetadata != null) {
+            incrementalMetadata.markForwardDpCommitted(length)
             ForwardDpCache(
                 inputLength = length,
                 conversionSignature = incrementalMetadata.conversionSignature,
@@ -2563,6 +2710,7 @@ class FindPath(
                     }
                 },
                 lexicalVersionHash = lexicalVersionHash,
+                graphId = incrementalMetadata.graphId,
             )
         } else {
             null
@@ -2644,7 +2792,7 @@ class FindPath(
             baseCandidateCount
         }
         val returnLimit = if (tailPredActive) internalCandidateCount else n
-        val minRequiredNonPred = if (tailPredActive) minOf(n, 3) else 0
+        val minRequiredNonPred = if (tailPredActive) minOf(n, if (n >= 8) 5 else 3) else 0
         val maxTailPredKept = maxOf(n, MAX_TAIL_PRED_A_STAR_RESULTS)
 
         val searchScratch = sessionState?.backwardSearchScratch ?: BackwardSearchScratch()
@@ -2744,6 +2892,7 @@ class FindPath(
                             score = totalCost,
                             leftId = element.next?.node?.l,
                             rightId = lastRealNodeFromPath(element)?.r ?: element.next?.node?.r,
+                            fullLength = length,
                         )
                         resultFinal.add(candidate)
                         if (isTailPred) tailPredCount++ else nonPredCount++
@@ -3059,6 +3208,7 @@ class FindPath(
                         },
                         leftId = node.first.next?.l,
                         rightId = lastRealNodeFromNode(node.first)?.r ?: node.first.next?.r,
+                        fullLength = length,
                     )
                     resultFinal.add(candidate)
                 }
@@ -3275,7 +3425,7 @@ class FindPath(
         val systemNgramSafetyCount = if (systemNgramDictionary.ruleCount == 0) n else maxOf(n * 4, 32).coerceAtMost(64)
         val baseCountPre = if (!systemNgramMayAffectPre) n else systemNgramSafetyCount
         val internalCountPre = if (tailPredActive) maxOf(baseCountPre, n + 8, 16) else baseCountPre
-        val minRequiredNonPred = if (tailPredActive) minOf(n, 3) else 0
+        val minRequiredNonPred = if (tailPredActive) minOf(n, if (n >= 8) 5 else 3) else 0
         val maxTailPredKept = maxOf(n, MAX_TAIL_PRED_A_STAR_RESULTS)
 
         val allNodes = arrayOfNulls<Node>(totalNodes)
@@ -3445,6 +3595,7 @@ class FindPath(
         }
 
         val updatedCache = incrementalMetadata?.let {
+            it.markForwardDpCommitted(length)
             ForwardDpCache(
                 inputLength = length,
                 conversionSignature = it.conversionSignature,
@@ -3458,6 +3609,7 @@ class FindPath(
                     }
                 },
                 lexicalVersionHash = lexicalVersionHash,
+                graphId = it.graphId,
             )
         }
         if (sessionState != null) {
@@ -3577,6 +3729,7 @@ class FindPath(
                         score = pCost,
                         leftId = firstReal?.l,
                         rightId = tailNode?.r ?: firstReal?.r,
+                        fullLength = length,
                     )
                 )
                 if (!isTailPred) nonPredCount++
@@ -4195,6 +4348,7 @@ class FindPath(
             score = bestTotal,
             leftId = reversed.first().l,
             rightId = reversed.last().r,
+            fullLength = length,
         )
     }
 
@@ -4431,6 +4585,7 @@ class FindPath(
                 score = totalCost,
                 leftId = replacedNodes.first().l,
                 rightId = replacedNodes.last().r,
+                fullLength = length,
             )
             produced.add(ScoredSwap(cand, deprioritizeKanaEcho))
         }

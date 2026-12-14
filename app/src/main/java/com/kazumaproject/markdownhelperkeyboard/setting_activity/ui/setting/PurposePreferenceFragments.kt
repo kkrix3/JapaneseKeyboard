@@ -13,6 +13,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import timber.log.Timber
 import androidx.core.os.bundleOf
+import androidx.preference.ListPreference
 import androidx.preference.Preference
 import androidx.appcompat.app.AppCompatActivity
 import androidx.preference.PreferenceGroup
@@ -21,6 +22,7 @@ import androidx.preference.PreferenceManager
 import androidx.preference.SeekBarPreference
 import androidx.preference.SwitchPreferenceCompat
 import com.kazumaproject.markdownhelperkeyboard.R
+import com.kazumaproject.markdownhelperkeyboard.joint_ime.CandidateReranker
 import com.kazumaproject.markdownhelperkeyboard.joint_ime.CandidateRerankerProvider
 import dagger.hilt.android.AndroidEntryPoint
 
@@ -45,6 +47,25 @@ private fun disableAutoZenzWhenNazunaEnabled(context: Context) {
         .putBoolean("enable_ai_conversion_zenz_preference", false)
         .putBoolean("enable_zenz_rerank_preference", false)
         .apply()
+}
+
+internal fun syncNazunaThreadsPreference(
+    preference: ListPreference?,
+    preferences: SharedPreferences,
+    availableProcessors: Int = Runtime.getRuntime().availableProcessors(),
+) {
+    preference ?: return
+    val defaultValue = CandidateReranker.defaultNazunaThreads(availableProcessors).toString()
+    preference.setDefaultValue(defaultValue)
+    val stored = runCatching { preferences.getString(preference.key, null) }.getOrNull()
+    val effective = stored ?: defaultValue
+    if (preference.value != effective) {
+        // Mirror the CPU-adaptive default in UI without persisting an unchosen value on screen open.
+        val wasPersistent = preference.isPersistent
+        preference.isPersistent = false
+        preference.value = effective
+        preference.isPersistent = wasPersistent
+    }
 }
 
 private fun resolveNazunaRerankerSummary(context: Context): String {
@@ -219,9 +240,10 @@ class NazunaPreferenceFragment : CommonPreferenceFragment() {
             conditionVisible = supported
             isEnabled = rerankOn
         }
-        findPreference<Preference>("joint_ime_reranker_threads_preference")?.apply {
+        findPreference<ListPreference>("joint_ime_reranker_threads_preference")?.apply {
             conditionVisible = supported
             isEnabled = rerankOn
+            syncNazunaThreadsPreference(this, preferences)
         }
         findPreference<Preference>("joint_ime_reranker_max_candidates_preference")?.apply {
             conditionVisible = supported
@@ -388,7 +410,7 @@ class ConversionEnginePreferenceFragment : CommonPreferenceFragment() {
             }
         }
         listOf(
-            "settings_engine_enable_learning_dictionary_link" to "learn_dictionary_preference",
+            "settings_engine_enable_learning_dictionary_link" to "learn_dictionary_strength_preference",
             "settings_engine_enable_user_dictionary_link" to "user_dictionary_preference",
         ).forEach { (link, parent) ->
             findPreference<Preference>(link)?.setOnPreferenceClickListener {
@@ -437,7 +459,8 @@ class ConversionEnginePreferenceFragment : CommonPreferenceFragment() {
     }
 
     private val dictionaryListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-        if (key == "learn_dictionary_preference" ||
+        if (key == "learn_dictionary_strength_preference" ||
+            key == "learn_dictionary_preference" ||
             key == "user_dictionary_preference" ||
             key == "enable_typo_correction_japanese_flick_keyboard_preference" ||
             key == "omission_search_preference" ||
@@ -462,7 +485,11 @@ class ConversionEnginePreferenceFragment : CommonPreferenceFragment() {
 
     private fun syncDictionaryDependencies() {
         val preferences = PreferenceManager.getDefaultSharedPreferences(requireContext())
-        val learningEnabled = preferences.getBoolean("learn_dictionary_preference", true)
+        val learningEnabled = com.kazumaproject.markdownhelperkeyboard.learning.LearningStrength.resolve(
+            storedStrength = preferences.getString("learn_dictionary_strength_preference", null),
+            hasLegacyEnabledKey = preferences.contains("learn_dictionary_preference"),
+            legacyEnabled = preferences.getBoolean("learn_dictionary_preference", true),
+        ).isEnabled
         val userEnabled = preferences.getBoolean("user_dictionary_preference", true)
         findPreference<Preference>("enable_prediction_search_learn_dictionary_preference")?.isEnabled = learningEnabled
         findPreference<Preference>("user_dictionary_prefix_match_number")?.isEnabled = userEnabled
@@ -487,9 +514,10 @@ class ConversionEnginePreferenceFragment : CommonPreferenceFragment() {
             conditionVisible = CandidateRerankerProvider.isSupported
             isEnabled = preferences.getBoolean("enable_joint_ime_reranker_preference", true)
         }
-        findPreference<Preference>("joint_ime_reranker_threads_preference")?.apply {
+        findPreference<ListPreference>("joint_ime_reranker_threads_preference")?.apply {
             conditionVisible = CandidateRerankerProvider.isSupported
             isEnabled = preferences.getBoolean("enable_joint_ime_reranker_preference", true)
+            syncNazunaThreadsPreference(this, preferences)
         }
         findPreference<Preference>("joint_ime_reranker_max_candidates_preference")?.apply {
             conditionVisible = CandidateRerankerProvider.isSupported
@@ -563,6 +591,11 @@ class LegacyCommonPreferenceFragment : CommonPreferenceFragment() {
         // Reuse the existing titles, summaries and XML-owned keys without changing saved values.
         return preferenceManager.createPreferenceScreen(context).apply {
             sections.forEach { section ->
+                val shortcut = if (section.key?.startsWith("setting_route_") == true) {
+                    SettingDestinations.routeDestinationId(section.key) ?: return@forEach
+                } else {
+                    null
+                }
                 addPreference(Preference(context).apply {
                     key = section.key
                     title = section.title
@@ -570,7 +603,11 @@ class LegacyCommonPreferenceFragment : CommonPreferenceFragment() {
                     isPersistent = false
                     isIconSpaceReserved = false
                     configureClickListener {
-                        navigateSafely(R.id.legacyCommonSectionFragment, bundleOf(ARG_SECTION_KEY to section.key))
+                        if (shortcut != null) {
+                            navigateSafely(shortcut)
+                        } else {
+                            navigateSafely(R.id.legacyCommonSectionFragment, bundleOf(ARG_SECTION_KEY to section.key))
+                        }
                         true
                     }
                 })

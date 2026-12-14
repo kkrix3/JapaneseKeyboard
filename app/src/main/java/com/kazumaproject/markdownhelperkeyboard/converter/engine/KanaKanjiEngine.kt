@@ -48,6 +48,7 @@ import com.kazumaproject.markdownhelperkeyboard.converter.trace.BoundaryTrace
 import com.kazumaproject.markdownhelperkeyboard.converter.trace.CandidateTrace
 import com.kazumaproject.markdownhelperkeyboard.converter.trace.ConversionTrace
 import com.kazumaproject.markdownhelperkeyboard.kana_typo.SpatialCharPrior
+import com.kazumaproject.markdownhelperkeyboard.learning.LearningStrength
 import com.kazumaproject.markdownhelperkeyboard.converter.trace.ForwardDpTrace
 import com.kazumaproject.markdownhelperkeyboard.converter.trace.GraphNodeTrace
 import com.kazumaproject.markdownhelperkeyboard.converter.trace.PenaltyTrace
@@ -129,7 +130,7 @@ internal fun createJapaneseNumberValueBasedCandidates(
 ): List<Candidate> {
     if (!showSymbolCandidates) return emptyList()
     val numberValue = input.toNumber()?.second?.toLongOrNull() ?: return emptyList()
-    return createValueBasedSymbolCandidates(numberValue, input.length.toUByte())
+    return createValueBasedSymbolCandidates(numberValue, input.length.toUByte(), fullLength = input.length)
 }
 
 class KanaKanjiEngine {
@@ -268,17 +269,27 @@ class KanaKanjiEngine {
         pathState = findPath.createSessionState(),
     )
 
-    fun createNativeResidentSession(
-        beamWidth: Int = 20,
-        enableOmission: Boolean = false,
-        omissionOffsetScore: Int = 1900,
-        useMozcSegmenter: Boolean = isMozcParityEnabled(),
-    ): com.kazumaproject.markdownhelperkeyboard.converter.native_engine.ConverterNativeBridge.NativeResidentSession? {
-        val scorer = if (::findPath.isInitialized) findPath.currentLexicalEdgeScorer() else activeLexicalScorer
-        val mozcEnabled = useMozcSegmenter && isMozcParityEnabled()
-        val mozcHandle = if (mozcEnabled) mozcSegmenter?.nativeHandle ?: 0L else 0L
-        val mozcMode = if (mozcEnabled && mozcHandle != 0L) 3 else 0 // ONLY_EDGE = 3
-        return com.kazumaproject.markdownhelperkeyboard.converter.native_engine.ConverterNativeBridge.createResidentSession(
+    private data class NativeDictionarySnapshot(
+        val yomiTrie: LOUDSWithTermId,
+        val tangoTrie: LOUDS,
+        val tokenArray: TokenArray,
+        val yomiLbs: SuccinctBitVector,
+        val yomiLeaf: SuccinctBitVector,
+        val tokenBv: SuccinctBitVector,
+        val tangoLbs: SuccinctBitVector,
+        val connectionMatrix: ConnectionMatrix.CostTable,
+    )
+
+    private fun captureNativeDictionarySnapshotOrNull(): NativeDictionarySnapshot? = synchronized(this) {
+        if (
+            !::connectionMatrix.isInitialized ||
+            !::systemYomiTrie.isInitialized ||
+            !::systemTangoTrie.isInitialized ||
+            !::systemTokenArray.isInitialized
+        ) {
+            return null
+        }
+        NativeDictionarySnapshot(
             yomiTrie = systemYomiTrie,
             tangoTrie = systemTangoTrie,
             tokenArray = systemTokenArray,
@@ -286,7 +297,30 @@ class KanaKanjiEngine {
             yomiLeaf = systemSuccinctBitVectorIsLeafYomi,
             tokenBv = systemSuccinctBitVectorTokenArray,
             tangoLbs = systemSuccinctBitVectorTangoLBS,
-            connHandle = connectionMatrix.nativeHandle,
+            connectionMatrix = connectionMatrix,
+        )
+    }
+
+    fun createNativeResidentSession(
+        beamWidth: Int = 20,
+        enableOmission: Boolean = false,
+        omissionOffsetScore: Int = 1900,
+        useMozcSegmenter: Boolean = isMozcParityEnabled(),
+    ): com.kazumaproject.markdownhelperkeyboard.converter.native_engine.ConverterNativeBridge.NativeResidentSession? {
+        val snapshot = captureNativeDictionarySnapshotOrNull() ?: return null
+        val scorer = if (::findPath.isInitialized) findPath.currentLexicalEdgeScorer() else activeLexicalScorer
+        val mozcEnabled = useMozcSegmenter && isMozcParityEnabled()
+        val mozcHandle = if (mozcEnabled) mozcSegmenter?.nativeHandle ?: 0L else 0L
+        val mozcMode = if (mozcEnabled && mozcHandle != 0L) 3 else 0 // ONLY_EDGE = 3
+        return com.kazumaproject.markdownhelperkeyboard.converter.native_engine.ConverterNativeBridge.createResidentSession(
+            yomiTrie = snapshot.yomiTrie,
+            tangoTrie = snapshot.tangoTrie,
+            tokenArray = snapshot.tokenArray,
+            yomiLbs = snapshot.yomiLbs,
+            yomiLeaf = snapshot.yomiLeaf,
+            tokenBv = snapshot.tokenBv,
+            tangoLbs = snapshot.tangoLbs,
+            connectionMatrix = snapshot.connectionMatrix,
             lexHandle = scorer.nativeHandle,
             vocabHandle = scorer.nativeVocabHandle,
             mozcSegmenterHandle = mozcHandle,
@@ -365,6 +399,7 @@ class KanaKanjiEngine {
         bunsetsuSeparation: Boolean = false,
         predictionConfig: PredictionConfig = PredictionConfig(),
         expectedRevision: Long = 0L,
+        learningStrength: LearningStrength = LearningStrength.HIGH,
     ): Candidate? {
         val bridge = com.kazumaproject.markdownhelperkeyboard.converter.native_engine.ConverterNativeBridge
         if (bridge.disableResidentSessionForTest || !bridge.isAvailable) return null
@@ -392,6 +427,7 @@ class KanaKanjiEngine {
                 userDictionaryRepository = userDictionaryRepository,
                 userEmpty = userEmpty,
                 learnRepository = learnRepository,
+                learningStrength = learningStrength,
             )
         ) return null
         session.clearEphemeralTail()
@@ -412,7 +448,7 @@ class KanaKanjiEngine {
         val leftId = (lr shr 16).toShort()
         val rightId = (lr and 0xFFFF).toShort()
         val corrMask = rich.meta[3]
-        val tailInc = rich.meta[4] != 0
+        val tailInc = (rich.meta[4] and 1) != 0
 
         val segs = ArrayList<CandidateConversionSegment>()
         val bounds = rich.segBounds
@@ -438,6 +474,7 @@ class KanaKanjiEngine {
             leftId = leftId,
             rightId = rightId,
             conversionSegments = segs,
+            fullLength = input.length,
         )
         return NumeralCounterOrthography.normalize(input, listOf(base)).firstOrNull() ?: base
     }
@@ -448,10 +485,15 @@ class KanaKanjiEngine {
         userDictionaryRepository: UserDictionaryRepository,
         userEmpty: Boolean,
         learnRepository: LearnRepository?,
+        learningStrength: LearningStrength = LearningStrength.HIGH,
     ): Boolean {
         val userRev = userDictionaryRepository.conversionRevision
-        val learnRev = learnRepository?.conversionRevision ?: -1L
-        val hasLearn = learnRepository != null
+        val hasLearn = learnRepository != null && learningStrength.isEnabled
+        val learnRev = if (hasLearn) {
+            (learnRepository!!.conversionRevision * 31L) + learningStrength.ordinal
+        } else {
+            -1L
+        }
         if (
             session.lastUserDictRevision != userRev ||
             session.lastLearnDictRevision != learnRev ||
@@ -488,8 +530,8 @@ class KanaKanjiEngine {
             } else {
                 emptyList()
             }
-            val learnMatches = if (learnRepository != null) {
-                runCatching { learnRepository.findSuffixMatchesForConversion(input, endPos) }.getOrNull().orEmpty()
+            val learnMatches = if (hasLearn) {
+                runCatching { learnRepository!!.findSuffixMatchesForConversion(input, endPos) }.getOrNull().orEmpty()
             } else {
                 emptyList()
             }
@@ -515,9 +557,10 @@ class KanaKanjiEngine {
                         )
                     )
                 }
+                val learningEventSeq = learnRepository?.currentEventSeq ?: 0L
                 for ((sPos, learnedWord) in learnMatches) {
-                    val dynamicScore = com.kazumaproject.markdownhelperkeyboard.learning.database.LearningScorePolicy.effectiveCost(learnedWord, learningNowMs)
-                    val source = if (com.kazumaproject.markdownhelperkeyboard.learning.database.LearningScorePolicy.isStrongLearned(learnedWord)) {
+                    val dynamicScore = com.kazumaproject.markdownhelperkeyboard.learning.database.LearningScorePolicy.effectiveCost(learnedWord, learningNowMs, learningStrength, learningEventSeq)
+                    val source = if (com.kazumaproject.markdownhelperkeyboard.learning.database.LearningScorePolicy.isStrongLearned(learnedWord, learningStrength)) {
                         com.kazumaproject.graph.CandidateSource.LEARNED_DICTIONARY
                     } else {
                         com.kazumaproject.graph.CandidateSource.WEAK_LEARNED_DICTIONARY
@@ -626,6 +669,7 @@ class KanaKanjiEngine {
         expectedRevision: Long = 0L,
         normalizeNumeralCounter: Boolean = true,
         allowTailPrediction: Boolean = true,
+        learningStrength: LearningStrength = LearningStrength.HIGH,
     ): BunsetsuCandidateResult? {
         val bridge = com.kazumaproject.markdownhelperkeyboard.converter.native_engine.ConverterNativeBridge
         if (bridge.disableResidentSessionForTest || !bridge.isAvailable) return null
@@ -652,6 +696,7 @@ class KanaKanjiEngine {
                 userDictionaryRepository = userDictionaryRepository,
                 userEmpty = userEmpty,
                 learnRepository = learnRepository,
+                learningStrength = learningStrength,
             )
         ) return null
 
@@ -693,6 +738,8 @@ class KanaKanjiEngine {
 
         val sysNgram = com.kazumaproject.markdownhelperkeyboard.converter.ngram.SystemNgramRuntime.current()
         val hasSysNgram = sysNgram.ruleCount != 0
+        val effectiveReturnLimit = if (tailPredActive) maxOf(n + 8, 16) else n
+        val nativeSysNgramReady = hasSysNgram && bridge.getOrCreateSystemNgramHandle(sysNgram) != 0L
         val baseSearchK = if (!hasSysNgram) n else maxOf(n * 4, 32).coerceAtMost(64)
         val searchK = if (tailPredActive) maxOf(baseSearchK, n + 8, 16) else baseSearchK
 
@@ -703,12 +750,19 @@ class KanaKanjiEngine {
             nBest = searchK,
             confluenceWindow = 0,
             collectSplits = bunsetsuSeparation,
-            collectSegments = wantSegments || hasSysNgram,
+            collectSegments = wantSegments || (hasSysNgram && !nativeSysNgramReady),
             tailPredRequestedN = if (tailPredActive) n else 0,
+            systemNgramDict = if (nativeSysNgramReady) sysNgram else null,
+            sysNgramReturnLimit = if (nativeSysNgramReady) effectiveReturnLimit else 0,
         ) ?: return null
 
         val count = rich.surfaces.size
         if (count == 0) return null
+        val usedNativeSysNgram = rich.usedNativeSystemNgram
+        val runKotlinSysNgram = hasSysNgram && !usedNativeSysNgram
+        if (runKotlinSysNgram && (rich.segBounds == null || rich.segTangos == null)) {
+            return null
+        }
         val candidates = ArrayList<Candidate>(count)
         val splitPatterns = ArrayList<List<Int>>(4)
         val splitPatternByCandidate = LinkedHashMap<String, List<Int>>(count * 2)
@@ -723,12 +777,12 @@ class KanaKanjiEngine {
         val segOffEpos = count + 1 + totalSegs
         val segOffLr = count + 1 + totalSegs * 2
         val hasSegLr = segBounds != null && segBounds.size >= count + 1 + totalSegs * 3
-        val uniqueNodeMap = if (hasSysNgram && hasSegLr) HashMap<Long, Pair<Int, com.kazumaproject.graph.Node>>(64) else null
+        val uniqueNodeMap = if (runKotlinSysNgram && hasSegLr) HashMap<Long, Pair<Int, com.kazumaproject.graph.Node>>(64) else null
         var nextUniqueNodeId = 0
-        val singleCheckState = if (hasSysNgram && hasSegLr) ByteArray(256) else null
-        val pairMayMatchCache = if (hasSysNgram && hasSegLr) HashMap<Long, Boolean>(64) else null
-        val scratchRealNodes = if (hasSysNgram && hasSegLr) ArrayList<com.kazumaproject.graph.Node>(48) else null
-        var scratchNodeIds = if (hasSysNgram && hasSegLr) IntArray(48) else null
+        val singleCheckState = if (runKotlinSysNgram && hasSegLr) ByteArray(256) else null
+        val pairMayMatchCache = if (runKotlinSysNgram && hasSegLr) HashMap<Long, Boolean>(64) else null
+        val scratchRealNodes = if (runKotlinSysNgram && hasSegLr) ArrayList<com.kazumaproject.graph.Node>(48) else null
+        var scratchNodeIds = if (runKotlinSysNgram && hasSegLr) IntArray(48) else null
 
         for (i in 0 until count) {
             val surface = rich.surfaces[i]
@@ -738,10 +792,14 @@ class KanaKanjiEngine {
             val leftId = (lr shr 16).toShort()
             val rightId = (lr and 0xFFFF).toShort()
             val corrMask = rich.meta[i * 5 + 3]
-            val tailInc = rich.meta[i * 5 + 4] != 0
+            val metaFlags = rich.meta[i * 5 + 4]
+            val tailInc = (metaFlags and 1) != 0
 
-            var sysHit = false
-            if ((wantSegments || hasSysNgram) && segBounds != null && segTangos != null) {
+            var sysHit = usedNativeSysNgram && (metaFlags and 2) != 0
+            if (sysHit) {
+                (systemNgramMatched as MutableSet<String>).add(surface)
+            }
+            if ((wantSegments || runKotlinSysNgram) && segBounds != null && segTangos != null) {
                 val s0 = segBounds[i]
                 val s1 = segBounds[i + 1]
                 val segCount = s1 - s0
@@ -841,12 +899,26 @@ class KanaKanjiEngine {
                     leftId = leftId,
                     rightId = rightId,
                     standaloneUnigramMatched = !bunsetsuSeparation && sysHit,
+                    fullLength = input.length,
                 )
             )
         }
 
-        val effectiveReturnLimit = if (tailPredActive) maxOf(n + 8, 16) else n
-        if (rawSplitsPerCandidate != null) {
+        val uniqueSplitsFlat = rich.uniqueSplitsFlat
+        if (bunsetsuSeparation && uniqueSplitsFlat != null && uniqueSplitsFlat.isNotEmpty()) {
+            val uCount = uniqueSplitsFlat[0]
+            val offBase = 1
+            val posBase = 1 + uCount + 1
+            if (uCount > 0 && uniqueSplitsFlat.size >= posBase) {
+                for (ui in 0 until uCount) {
+                    val u0 = uniqueSplitsFlat[offBase + ui]
+                    val u1 = uniqueSplitsFlat[offBase + ui + 1]
+                    val posList = ArrayList<Int>(u1 - u0)
+                    for (si in u0 until u1) posList.add(uniqueSplitsFlat[posBase + si])
+                    splitPatterns.add(posList)
+                }
+            }
+        } else if (rawSplitsPerCandidate != null) {
             for (i in 0 until rawSplitsPerCandidate.size) {
                 val posList = rawSplitsPerCandidate[i]
                 if (splitPatterns.none { it == posList } && splitPatterns.size < 4) {
@@ -856,7 +928,7 @@ class KanaKanjiEngine {
         }
 
         val returnLimit = effectiveReturnLimit
-        val rankedBySystemNgram = if (hasSysNgram && systemNgramMatched.isNotEmpty()) {
+        val rankedBySystemNgram = if (runKotlinSysNgram && systemNgramMatched.isNotEmpty()) {
             candidates.sortedWith(
                 compareByDescending<Candidate> { it.string in systemNgramMatched }.thenBy { it.score }
             ).take(returnLimit)
@@ -969,23 +1041,111 @@ class KanaKanjiEngine {
     fun loadedClassifiedCategories(): Set<DictionaryCategory> = classifiedDictionaries.keys
 
     @Volatile private var appliedOverrideRevision: Long? = null
+    private var classifiedStateGeneration: Long = 0L
 
     fun ensureCurrentDictionaryState(context: Context) {
         if (appliedOverrideRevision != dictionaryReader(context).currentRevision) applyDictionaryOverrideState(context)
     }
 
+    private data class LoadedClassifiedState(
+        val dictionaries: Map<DictionaryCategory, TripleDictionaryData>,
+        val fullIndex: ClassifiedDictionarySearchIndex?,
+    )
+
+    internal data class ActiveClassifiedSnapshot(
+        val source: Map<DictionaryCategory, TripleDictionaryData>,
+        val requested: Set<DictionaryCategory>,
+        val active: Map<DictionaryCategory, TripleDictionaryData>,
+        val index: ClassifiedDictionarySearchIndex?,
+    )
+
+    private val emptyActiveClassified =
+        ActiveClassifiedSnapshot(emptyMap(), emptySet(), emptyMap(), null)
+
+    @Volatile
+    private var loadedClassifiedState: LoadedClassifiedState =
+        LoadedClassifiedState(emptyMap(), null)
+
     fun releaseClassifiedDictionaries() {
-        appliedOverrideRevision = null
-        classifiedDictionaries = emptyMap()
+        synchronized(this) {
+            classifiedStateGeneration += 1L
+            appliedOverrideRevision = null
+            classifiedDictionaries = emptyMap()
+            loadedClassifiedState = LoadedClassifiedState(emptyMap(), null)
+            cachedActiveClassified = null
+        }
     }
 
     private fun loadClassifiedDictionaries(reader: DictionaryBinaryReader): Map<DictionaryCategory, TripleDictionaryData> =
         ClassifiedDictionaries.all.mapNotNull { spec ->
-            loadOptionalTripleDictionary(reader, spec.category)?.let { spec.category to it }
+            runCatching {
+                loadOptionalTripleDictionary(reader, spec.category)
+            }.onFailure { error ->
+                Timber.w(error, "Skipping unreadable classified dictionary: %s", spec.id)
+            }.getOrNull()?.let { spec.category to it }
         }.toMap()
 
-    private fun activeClassifiedDictionaries(categories: Set<DictionaryCategory>) =
-        classifiedDictionaries.filterKeys { it in categories }
+    @Volatile
+    private var cachedActiveClassified: ActiveClassifiedSnapshot? = null
+
+    internal fun cachedActiveClassifiedForTesting(): ActiveClassifiedSnapshot? =
+        cachedActiveClassified
+
+    internal fun loadedClassifiedIndexForTesting(): ClassifiedDictionarySearchIndex? =
+        loadedClassifiedState.fullIndex
+
+    internal fun installClassifiedDictionariesForTesting(
+        newClassified: Map<DictionaryCategory, TripleDictionaryData>,
+    ) {
+        val newIndex = if (newClassified.isEmpty()) {
+            null
+        } else {
+            ClassifiedDictionarySearchIndex.build(newClassified)
+        }
+        synchronized(this) {
+            classifiedStateGeneration += 1L
+            classifiedDictionaries = newClassified
+            loadedClassifiedState = LoadedClassifiedState(newClassified, newIndex)
+            cachedActiveClassified = null
+        }
+    }
+
+    internal fun activeClassifiedSnapshot(
+        categories: Set<DictionaryCategory>,
+        beforeCacheCommitForTesting: (() -> Unit)? = null,
+    ): ActiveClassifiedSnapshot {
+        val state = loadedClassifiedState
+        val source = classifiedDictionaries
+        if (source.isEmpty() || categories.isEmpty()) return emptyActiveClassified
+        cachedActiveClassified?.let { cached ->
+            if (cached.source === source && cached.requested == categories) return cached
+        }
+        val snapshot = categories.toSet()
+        val isFullMatch = source.size == snapshot.size && source.keys.all { it in snapshot }
+        val active = if (isFullMatch) {
+            source
+        } else {
+            source.filterKeys { it in snapshot }
+        }
+        val index = when {
+            active.isEmpty() -> null
+            isFullMatch && state.dictionaries === source && state.fullIndex != null -> state.fullIndex
+            else -> ClassifiedDictionarySearchIndex.build(active)
+        }
+        beforeCacheCommitForTesting?.invoke()
+        val result = ActiveClassifiedSnapshot(source, snapshot, active, index)
+        synchronized(this) {
+            if (classifiedDictionaries === source) {
+                cachedActiveClassified = result
+            }
+        }
+        return result
+    }
+
+    private fun activeClassifiedDictionaries(
+        categories: Set<DictionaryCategory>,
+    ): Map<DictionaryCategory, TripleDictionaryData> =
+        activeClassifiedSnapshot(categories).active
 
     @Volatile private var systemUserPredictionDictionary: TripleDictionaryData? = null
 
@@ -1056,6 +1216,7 @@ class KanaKanjiEngine {
         val boundaryTrace = mutableListOf<BoundaryTrace>()
         val candidateTrace = mutableListOf<CandidateTrace>()
 
+        val traceClassified = activeClassifiedSnapshot(classifiedDictionaries.keys)
         val graph = graphBuilder.constructGraph(
             input,
             systemYomiTrie,
@@ -1067,7 +1228,8 @@ class KanaKanjiEngine {
             succinctBitVectorTangoLBS = systemSuccinctBitVectorTangoLBS,
             userDictionaryRepository = null,
             learnRepository = null,
-            classifiedDictionaries = classifiedDictionaries,
+            classifiedDictionaries = traceClassified.active,
+            classifiedIndex = traceClassified.index,
             isOmissionSearchEnable = false,
             enableTypoCorrectionJapaneseFlick = false,
             typoCorrectionOffsetScore = 0,
@@ -1104,6 +1266,7 @@ class KanaKanjiEngine {
 
     fun applyDictionaryOverrideState(context: Context) {
         val reader = dictionaryReader(context)
+        val startGeneration = synchronized(this) { classifiedStateGeneration }
         val revisionToApply = reader.currentRevision
         val appContext = context.applicationContext
         val store = DictionaryOverrideStore(appContext, DictionaryOverrideValidator())
@@ -1138,10 +1301,26 @@ class KanaKanjiEngine {
         }
 
         val newClassified = loadClassifiedDictionaries(reader)
+        val newClassifiedIndex = if (newClassified.isEmpty()) {
+            null
+        } else {
+            ClassifiedDictionarySearchIndex.build(newClassified)
+        }
         val newMozcDictionaryActive =
             reader.resolveCategoryLoadState(DictionaryCategory.SYSTEM) == DictionaryCategoryLoadState.Bundled
 
+        var oldConnectionMatrix: ConnectionMatrix.CostTable? = null
+        var oldSystemYomiTrie: LOUDSWithTermId? = null
         synchronized(this) {
+            if (reader.currentRevision != revisionToApply || classifiedStateGeneration != startGeneration) {
+                return
+            }
+            if (::connectionMatrix.isInitialized) {
+                oldConnectionMatrix = connectionMatrix
+            }
+            if (::systemYomiTrie.isInitialized) {
+                oldSystemYomiTrie = systemYomiTrie
+            }
             connectionMatrix = newConnectionMatrix
             assignSystemDictionary(newSystem)
             assignSingleKanjiDictionary(newSingleKanji)
@@ -1164,11 +1343,19 @@ class KanaKanjiEngine {
                 kotowazaDictionaryEnabled = false
             }
 
+            classifiedStateGeneration += 1L
             classifiedDictionaries = newClassified
+            loadedClassifiedState = LoadedClassifiedState(newClassified, newClassifiedIndex)
+            cachedActiveClassified = null
             appliedOverrideRevision = revisionToApply
             mozcDictionaryActive = newMozcDictionaryActive
             initialOptionalDictionaryStateLoaded = true
         }
+        com.kazumaproject.markdownhelperkeyboard.converter.native_engine.ConverterNativeBridge
+            .releaseDictionaryResources(
+                yomiTrie = oldSystemYomiTrie?.takeIf { it !== newSystem.yomiTrie },
+                connectionMatrix = oldConnectionMatrix?.takeIf { it !== newConnectionMatrix },
+            )
     }
 
     /**
@@ -1180,19 +1367,53 @@ class KanaKanjiEngine {
         val reader = checkNotNull(dictionaryBinaryReader) {
             "DictionaryBinaryReader must be configured before optional dictionaries"
         }
+        val startGeneration = synchronized(this) { classifiedStateGeneration }
         val revisionToApply = reader.currentRevision
         val newClassified = loadClassifiedDictionaries(reader)
+        val newClassifiedIndex = if (newClassified.isEmpty()) {
+            null
+        } else {
+            ClassifiedDictionarySearchIndex.build(newClassified)
+        }
         val newEnglishReading = loadEnglishReadingDictionary(reader)
         synchronized(this) {
+            if (reader.currentRevision != revisionToApply || classifiedStateGeneration != startGeneration) {
+                return
+            }
+            classifiedStateGeneration += 1L
             assignEnglishReadingDictionary(newEnglishReading)
             classifiedDictionaries = newClassified
+            loadedClassifiedState = LoadedClassifiedState(newClassified, newClassifiedIndex)
+            cachedActiveClassified = null
             appliedOverrideRevision = revisionToApply
             initialOptionalDictionaryStateLoaded = true
         }
     }
 
+    /**
+     * Loads only `english_reading` (which lives inside the already-mapped `system.compact.kdict`)
+     * without touching `classified.compact.kdict`. Used on cold start when the compressed
+     * classified pack is not yet extracted on disk so first Japanese candidates are never blocked
+     * on 16 MiB archive decompression.
+     */
+    fun initializeEnglishReadingStateFromCurrentSources() {
+        val reader = checkNotNull(dictionaryBinaryReader) {
+            "DictionaryBinaryReader must be configured before optional dictionaries"
+        }
+        val newEnglishReading = loadEnglishReadingDictionary(reader)
+        synchronized(this) {
+            assignEnglishReadingDictionary(newEnglishReading)
+        }
+    }
+
     fun isInitialOptionalDictionaryStateLoaded(): Boolean =
         initialOptionalDictionaryStateLoaded
+
+    fun currentAppliedOverrideRevision(): Long? =
+        appliedOverrideRevision
+
+    fun isEnglishReadingDictionaryLoaded(): Boolean =
+        englishReadingDictionary != null
 
     private fun loadOptionalTripleDictionary(
         reader: DictionaryBinaryReader,
@@ -1212,7 +1433,11 @@ class KanaKanjiEngine {
         ) {
             null
         } else {
-            loadTripleDictionary(reader, DictionaryCategory.ENGLISH_READING)
+            runCatching {
+                loadTripleDictionary(reader, DictionaryCategory.ENGLISH_READING)
+            }.onFailure { error ->
+                Timber.w(error, "Skipping unreadable english_reading dictionary")
+            }.getOrNull()
         }
 
     private fun loadTripleDictionary(
@@ -1365,6 +1590,7 @@ class KanaKanjiEngine {
         this@KanaKanjiEngine.emoticonSuccinctBitVectorTokenArray =
             emoticonSuccinctBitVectorTokenArray
         this@KanaKanjiEngine.emoticonSuccinctBitVectorTangoLBS = emoticonSuccinctBitVectorTangoLBS
+        emoticonSurfaces = readEmoticonSurfaces()
 
         /** Symbol **/
         this@KanaKanjiEngine.symbolTangoTrie = symbolTangoTrie
@@ -1374,6 +1600,7 @@ class KanaKanjiEngine {
         this@KanaKanjiEngine.symbolSuccinctBitVectorIsLeafYomi = symbolSuccinctBitVectorIsLeafYomi
         this@KanaKanjiEngine.symbolSuccinctBitVectorTokenArray = symbolSuccinctBitVectorTokenArray
         this@KanaKanjiEngine.symbolSuccinctBitVectorTangoLBS = symbolSuccinctBitVectorTangoLBS
+        symbolReadings = readSymbolReadings()
 
         /** Reading Correction **/
         this@KanaKanjiEngine.readingCorrectionTangoTrie = readingCorrectionTangoTrie
@@ -1450,6 +1677,7 @@ class KanaKanjiEngine {
         emoticonSuccinctBitVectorIsLeafYomi = data.succinctBitVectorIsLeafYomi
         emoticonSuccinctBitVectorTokenArray = data.succinctBitVectorTokenArray
         emoticonSuccinctBitVectorTangoLBS = data.succinctBitVectorTangoLBS
+        emoticonSurfaces = readEmoticonSurfaces()
     }
 
     private fun assignSymbolDictionary(data: TripleDictionaryData) {
@@ -1460,6 +1688,7 @@ class KanaKanjiEngine {
         symbolSuccinctBitVectorIsLeafYomi = data.succinctBitVectorIsLeafYomi
         symbolSuccinctBitVectorTokenArray = data.succinctBitVectorTokenArray
         symbolSuccinctBitVectorTangoLBS = data.succinctBitVectorTangoLBS
+        symbolReadings = readSymbolReadings()
     }
 
     private fun assignReadingCorrectionDictionary(data: TripleDictionaryData) {
@@ -1566,20 +1795,23 @@ class KanaKanjiEngine {
      * Safe no-op on Lite edition where `libconverter_native.so` is absent.
      */
     fun prewarmNativeEngine() {
-        val snapshot = runCatching { connectionMatrixSnapshot() }.getOrNull()
-        snapshot?.costTable?.nativeHandle
-        if (::systemYomiTrie.isInitialized && ::systemTangoTrie.isInitialized && ::systemTokenArray.isInitialized) {
-            com.kazumaproject.markdownhelperkeyboard.converter.native_engine.ConverterNativeBridge
-                .getOrCreateSystemDictionaryHandle(
-                    yomiTrie = systemYomiTrie,
-                    tangoTrie = systemTangoTrie,
-                    tokenArray = systemTokenArray,
-                    yomiLbs = systemSuccinctBitVectorLBSYomi,
-                    yomiLeaf = systemSuccinctBitVectorIsLeafYomi,
-                    tokenBv = systemSuccinctBitVectorTokenArray,
-                    tangoLbs = systemSuccinctBitVectorTangoLBS,
-                )
-        }
+        val snapshot = captureNativeDictionarySnapshotOrNull() ?: return
+        com.kazumaproject.markdownhelperkeyboard.converter.native_engine.ConverterNativeBridge
+            .withNativeReadLock {
+                if (!snapshot.connectionMatrix.isNativeHandleReleased) {
+                    snapshot.connectionMatrix.nativeHandle
+                }
+            }
+        com.kazumaproject.markdownhelperkeyboard.converter.native_engine.ConverterNativeBridge
+            .getOrCreateSystemDictionaryHandle(
+                yomiTrie = snapshot.yomiTrie,
+                tangoTrie = snapshot.tangoTrie,
+                tokenArray = snapshot.tokenArray,
+                yomiLbs = snapshot.yomiLbs,
+                yomiLeaf = snapshot.yomiLeaf,
+                tokenBv = snapshot.tokenBv,
+                tangoLbs = snapshot.tangoLbs,
+            )
     }
 
 
@@ -1602,6 +1834,7 @@ class KanaKanjiEngine {
         spatialPriors: List<SpatialCharPrior?>? = null,
         chunkLatticeCollector: ((ChunkLattice) -> Unit)? = null,
         expectedRevision: Long = 0L,
+        learningStrength: LearningStrength = LearningStrength.HIGH,
     ): List<Candidate> {
         val conversionContext = currentCoroutineContext()
         lastResidentExactHit = false
@@ -1614,6 +1847,7 @@ class KanaKanjiEngine {
             enabledDictionaryCategories = enabledDictionaryCategories,
             userDictionaryRepository = userDictionaryRepository,
             learnRepository = learnRepository,
+            learningStrength = learningStrength,
             isOmissionSearchEnable = isOmissionSearchEnable,
             enableTypoCorrectionJapaneseFlick = enableTypoCorrectionJapaneseFlick,
             omissionSearchOffsetScore = omissionSearchOffsetScore,
@@ -1631,6 +1865,7 @@ class KanaKanjiEngine {
         } else {
             null
         }
+        val classified = activeClassifiedSnapshot(enabledDictionaryCategories)
         val graph = graphBuilder.constructGraph(
             input,
             systemYomiTrie,
@@ -1642,7 +1877,9 @@ class KanaKanjiEngine {
             succinctBitVectorTangoLBS = systemSuccinctBitVectorTangoLBS,
             userDictionaryRepository = userDictionaryRepository,
             learnRepository = learnRepository,
-            classifiedDictionaries = activeClassifiedDictionaries(enabledDictionaryCategories),
+            learningStrength = learningStrength,
+            classifiedDictionaries = classified.active,
+            classifiedIndex = classified.index,
             isOmissionSearchEnable = isOmissionSearchEnable,
             enableTypoCorrectionJapaneseFlick = enableTypoCorrectionJapaneseFlick,
             typoCorrectionOffsetScore = typoCorrectionOffsetScore,
@@ -1662,7 +1899,8 @@ class KanaKanjiEngine {
                     string = input,
                     type = (1).toByte(),
                     length = input.length.toUByte(),
-                    score = 4000
+                    score = 4000,
+                    fullLength = input.length,
                 )
             )
         } else {
@@ -1698,7 +1936,8 @@ class KanaKanjiEngine {
                 length = input.length.toUByte(),
                 score = 8000,
                 leftId = 2040,
-                rightId = 2040
+                rightId = 2040,
+                fullLength = input.length,
             )
             val halfWidth = Candidate(
                 string = input.convertFullWidthToHalfWidth(),
@@ -1706,7 +1945,8 @@ class KanaKanjiEngine {
                 length = input.length.toUByte(),
                 score = 8000,
                 leftId = 2040,
-                rightId = 2040
+                rightId = 2040,
+                fullLength = input.length,
             )
             val timeConversion = createCandidatesForTime(input)
             val dateConversion = createCandidatesForDateInDigit(input)
@@ -1723,7 +1963,8 @@ class KanaKanjiEngine {
                             score = 2000,
                             length = input.length.toUByte(),
                             leftId = 2040,
-                            rightId = 2040
+                            rightId = 2040,
+                            fullLength = input.length,
                         )
                     )
                     // Comma-separated style (e.g., 1,234)
@@ -1734,7 +1975,8 @@ class KanaKanjiEngine {
                             score = 8001,
                             length = input.length.toUByte(),
                             leftId = 2040,
-                            rightId = 2040
+                            rightId = 2040,
+                            fullLength = input.length,
                         )
                     )
                     // Original number string itself (e.g., 123)
@@ -1745,7 +1987,8 @@ class KanaKanjiEngine {
                             score = 8002,
                             length = input.length.toUByte(),
                             leftId = 2040,
-                            rightId = 2040
+                            rightId = 2040,
+                            fullLength = input.length,
                         )
                     )
                     // Mixed Kanji style (e.g., 12万3456)
@@ -1756,7 +1999,8 @@ class KanaKanjiEngine {
                             score = 7900, // Lower score for the mixed style
                             length = input.length.toUByte(),
                             leftId = 2040,
-                            rightId = 2040
+                            rightId = 2040,
+                            fullLength = input.length,
                         )
                     )
                 }
@@ -1770,7 +2014,8 @@ class KanaKanjiEngine {
                 score = 8000,
                 length = input.length.toUByte(),
                 leftId = 2040,
-                rightId = 2040
+                rightId = 2040,
+                fullLength = input.length,
             ).withSymbolWidthType()
 
             val subscriptCandidate = Candidate(
@@ -1779,11 +2024,12 @@ class KanaKanjiEngine {
                 score = 8001,
                 length = input.length.toUByte(),
                 leftId = 2040,
-                rightId = 2040
+                rightId = 2040,
+                fullLength = input.length,
             )
 
             val valueBasedCandidates = if (predictionConfig.showSymbolCandidates && numberValue != null) {
-                createValueBasedSymbolCandidates(numberValue, input.length.toUByte())
+                createValueBasedSymbolCandidates(numberValue, input.length.toUByte(), fullLength = input.length)
             } else {
                 emptyList()
             }
@@ -1808,7 +2054,7 @@ class KanaKanjiEngine {
         }
 
         val hirakanaAndKana = listOf(
-            Candidate(input, 3, input.length.toUByte(), 6000),
+            Candidate(input, 3, input.length.toUByte(), 6000, fullLength = input.length),
             kanaFormCandidate(input, halfWidth = false, fallbackType = 3, score = 6000),
             kanaFormCandidate(input, halfWidth = true, fallbackType = 3, score = 6000)
         )
@@ -1917,6 +2163,7 @@ class KanaKanjiEngine {
             enableTypoCorrection = enableTypoCorrectionQwertyEnglish,
             enablePrediction = predictionConfig.englishPredictionEnabled,
             prefixMode = true,
+            blockForGrammar = predictionConfig.blockForEnglishGrammar,
         )
 
         val englishZenkaku = if (input.isAllHalfWidthAscii()) {
@@ -1926,12 +2173,14 @@ class KanaKanjiEngine {
                     string = fullWidthInput.lowercase(),
                     type = (30).toByte(),
                     length = input.length.toUByte(),
-                    score = 30000
+                    score = 30000,
+                    fullLength = input.length,
                 ), Candidate(
                     string = fullWidthInput.uppercase(),
                     type = (30).toByte(),
                     length = input.length.toUByte(),
-                    score = 30000
+                    score = 30000,
+                    fullLength = input.length,
                 )
             )
         } else {
@@ -1975,35 +2224,14 @@ class KanaKanjiEngine {
             emptyList()
         }
 
+        conversionContext.ensureActive()
         val predictiveSearchResult: List<Candidate> =
             buildPredictiveCandidatesIncludingSystemUser(input, predictionConfig)
 
-        val yomiPartListDeferred: List<Candidate> = yomiPartOfDeferred.flatMap { yomi ->
-            val termId = systemYomiTrie.getTermId(
-                systemYomiTrie.getNodeIndex(
-                    yomi,
-                    systemSuccinctBitVectorLBSYomi,
-                ), systemSuccinctBitVectorIsLeafYomi
-            )
-            systemTokenArray.getListDictionaryByYomiTermId(
-                termId, succinctBitVector = systemSuccinctBitVectorTokenArray
-            ).map {
-                Candidate(
-                    string = when (it.nodeId) {
-                        -2 -> yomi
-                        -1 -> yomi.hiraToKata()
-                        else -> systemTangoTrie.getLetter(
-                            it.nodeId, systemSuccinctBitVectorTangoLBS
-                        )
-                    },
-                    type = if (yomi.length == input.length) 2 else 5,
-                    length = yomi.length.toUByte(),
-                    score = it.wordCost.toInt(),
-                    leftId = systemTokenArray.leftIds[it.posTableIndex.toInt()],
-                    rightId = systemTokenArray.rightIds[it.posTableIndex.toInt()]
-                )
-            }
-        }
+        val yomiPartListDeferred: List<Candidate> = buildSystemYomiPartCandidates(
+            input = input,
+            yomiPartOfDeferred = yomiPartOfDeferred,
+        )
 
         val readingCorrectionListDeferred: List<Candidate> =
             readingCorrectionCommonPrefixDeferred.flatMap { yomi ->
@@ -2092,6 +2320,7 @@ class KanaKanjiEngine {
             showSymbolCandidates = predictionConfig.showSymbolCandidates,
         )
 
+        conversionContext.ensureActive()
         val classifiedCandidates = getClassifiedCandidates(input, enabledDictionaryCategories, predictionConfig)
 
         val resultList =
@@ -2130,6 +2359,7 @@ class KanaKanjiEngine {
         spatialPriors: List<SpatialCharPrior?>? = null,
         chunkLatticeCollector: ((ChunkLattice) -> Unit)? = null,
         expectedRevision: Long = 0L,
+        learningStrength: LearningStrength = LearningStrength.HIGH,
     ): BunsetsuCandidateResult {
         val conversionContext = currentCoroutineContext()
         lastResidentExactHit = false
@@ -2142,6 +2372,7 @@ class KanaKanjiEngine {
             enabledDictionaryCategories = enabledDictionaryCategories,
             userDictionaryRepository = userDictionaryRepository,
             learnRepository = learnRepository,
+            learningStrength = learningStrength,
             isOmissionSearchEnable = isOmissionSearchEnable,
             enableTypoCorrectionJapaneseFlick = enableTypoCorrectionJapaneseFlick,
             omissionSearchOffsetScore = omissionSearchOffsetScore,
@@ -2158,6 +2389,7 @@ class KanaKanjiEngine {
         } else {
             null
         }
+        val classified = activeClassifiedSnapshot(enabledDictionaryCategories)
         val graph = graphBuilder.constructGraph(
             input,
             systemYomiTrie,
@@ -2169,7 +2401,9 @@ class KanaKanjiEngine {
             succinctBitVectorTangoLBS = systemSuccinctBitVectorTangoLBS,
             userDictionaryRepository = userDictionaryRepository,
             learnRepository = learnRepository,
-            classifiedDictionaries = activeClassifiedDictionaries(enabledDictionaryCategories),
+            learningStrength = learningStrength,
+            classifiedDictionaries = classified.active,
+            classifiedIndex = classified.index,
             isOmissionSearchEnable = isOmissionSearchEnable,
             enableTypoCorrectionJapaneseFlick = enableTypoCorrectionJapaneseFlick,
             typoCorrectionOffsetScore = typoCorrectionOffsetScore,
@@ -2190,7 +2424,8 @@ class KanaKanjiEngine {
                         string = input,
                         type = (1).toByte(),
                         length = input.length.toUByte(),
-                        score = 4000
+                        score = 4000,
+                        fullLength = input.length,
                     )
                 ), splitPatterns = emptyList()
             )
@@ -2234,7 +2469,8 @@ class KanaKanjiEngine {
                 length = input.length.toUByte(),
                 score = 8000,
                 leftId = 2040,
-                rightId = 2040
+                rightId = 2040,
+                fullLength = input.length,
             )
             val halfWidth = Candidate(
                 string = input.convertFullWidthToHalfWidth(),
@@ -2242,7 +2478,8 @@ class KanaKanjiEngine {
                 length = input.length.toUByte(),
                 score = 8000,
                 leftId = 2040,
-                rightId = 2040
+                rightId = 2040,
+                fullLength = input.length,
             )
             val timeConversion = createCandidatesForTime(input)
             val dateConversion = createCandidatesForDateInDigit(input)
@@ -2259,7 +2496,8 @@ class KanaKanjiEngine {
                             score = 2000,
                             length = input.length.toUByte(),
                             leftId = 2040,
-                            rightId = 2040
+                            rightId = 2040,
+                            fullLength = input.length,
                         )
                     )
                     // Comma-separated style (e.g., 1,234)
@@ -2270,7 +2508,8 @@ class KanaKanjiEngine {
                             score = 8001,
                             length = input.length.toUByte(),
                             leftId = 2040,
-                            rightId = 2040
+                            rightId = 2040,
+                            fullLength = input.length,
                         )
                     )
                     // Original number string itself (e.g., 123)
@@ -2281,7 +2520,8 @@ class KanaKanjiEngine {
                             score = 8002,
                             length = input.length.toUByte(),
                             leftId = 2040,
-                            rightId = 2040
+                            rightId = 2040,
+                            fullLength = input.length,
                         )
                     )
                     // Mixed Kanji style (e.g., 12万3456)
@@ -2292,7 +2532,8 @@ class KanaKanjiEngine {
                             score = 7900, // Lower score for the mixed style
                             length = input.length.toUByte(),
                             leftId = 2040,
-                            rightId = 2040
+                            rightId = 2040,
+                            fullLength = input.length,
                         )
                     )
                 }
@@ -2306,7 +2547,8 @@ class KanaKanjiEngine {
                 score = 8000,
                 length = input.length.toUByte(),
                 leftId = 2040,
-                rightId = 2040
+                rightId = 2040,
+                fullLength = input.length,
             ).withSymbolWidthType()
 
             val subscriptCandidate = Candidate(
@@ -2315,11 +2557,12 @@ class KanaKanjiEngine {
                 score = 8001,
                 length = input.length.toUByte(),
                 leftId = 2040,
-                rightId = 2040
+                rightId = 2040,
+                fullLength = input.length,
             )
 
             val valueBasedCandidates = if (predictionConfig.showSymbolCandidates && numberValue != null) {
-                createValueBasedSymbolCandidates(numberValue, input.length.toUByte())
+                createValueBasedSymbolCandidates(numberValue, input.length.toUByte(), fullLength = input.length)
             } else {
                 emptyList()
             }
@@ -2355,7 +2598,7 @@ class KanaKanjiEngine {
         }
 
         val hirakanaAndKana = listOf(
-            Candidate(input, 3, input.length.toUByte(), 6000),
+            Candidate(input, 3, input.length.toUByte(), 6000, fullLength = input.length),
             kanaFormCandidate(input, halfWidth = false, fallbackType = 3, score = 6000),
             kanaFormCandidate(input, halfWidth = true, fallbackType = 3, score = 6000)
         )
@@ -2464,6 +2707,7 @@ class KanaKanjiEngine {
             enableTypoCorrection = enableTypoCorrectionQwertyEnglish,
             enablePrediction = predictionConfig.englishPredictionEnabled,
             prefixMode = true,
+            blockForGrammar = predictionConfig.blockForEnglishGrammar,
         )
 
         val englishZenkaku = if (input.isAllHalfWidthAscii()) {
@@ -2473,12 +2717,14 @@ class KanaKanjiEngine {
                     string = fullWidthInput.lowercase(),
                     type = (30).toByte(),
                     length = input.length.toUByte(),
-                    score = 30000
+                    score = 30000,
+                    fullLength = input.length,
                 ), Candidate(
                     string = fullWidthInput.uppercase(),
                     type = (30).toByte(),
                     length = input.length.toUByte(),
-                    score = 30000
+                    score = 30000,
+                    fullLength = input.length,
                 )
             )
         } else {
@@ -2530,35 +2776,14 @@ class KanaKanjiEngine {
             emptyList()
         }
 
+        conversionContext.ensureActive()
         val predictiveSearchResult: List<Candidate> =
             buildPredictiveCandidatesIncludingSystemUser(input, predictionConfig)
 
-        val yomiPartListDeferred: List<Candidate> = yomiPartOfDeferred.flatMap { yomi ->
-            val termId = systemYomiTrie.getTermId(
-                systemYomiTrie.getNodeIndex(
-                    yomi,
-                    systemSuccinctBitVectorLBSYomi,
-                ), systemSuccinctBitVectorIsLeafYomi
-            )
-            systemTokenArray.getListDictionaryByYomiTermId(
-                termId, succinctBitVector = systemSuccinctBitVectorTokenArray
-            ).map {
-                Candidate(
-                    string = when (it.nodeId) {
-                        -2 -> yomi
-                        -1 -> yomi.hiraToKata()
-                        else -> systemTangoTrie.getLetter(
-                            it.nodeId, systemSuccinctBitVectorTangoLBS
-                        )
-                    },
-                    type = if (yomi.length == input.length) 2 else 5,
-                    length = yomi.length.toUByte(),
-                    score = it.wordCost.toInt(),
-                    leftId = systemTokenArray.leftIds[it.posTableIndex.toInt()],
-                    rightId = systemTokenArray.rightIds[it.posTableIndex.toInt()]
-                )
-            }
-        }
+        val yomiPartListDeferred: List<Candidate> = buildSystemYomiPartCandidates(
+            input = input,
+            yomiPartOfDeferred = yomiPartOfDeferred,
+        )
 
         val readingCorrectionListDeferred: List<Candidate> =
             readingCorrectionCommonPrefixDeferred.flatMap { yomi ->
@@ -2647,6 +2872,7 @@ class KanaKanjiEngine {
             showSymbolCandidates = predictionConfig.showSymbolCandidates,
         )
 
+        conversionContext.ensureActive()
         val classifiedCandidates = getClassifiedCandidates(input, enabledDictionaryCategories, predictionConfig)
 
         val resultList =
@@ -2693,6 +2919,7 @@ class KanaKanjiEngine {
         spatialPriors: List<SpatialCharPrior?>? = null,
         chunkLatticeCollector: ((ChunkLattice) -> Unit)? = null,
         expectedRevision: Long = 0L,
+        learningStrength: LearningStrength = LearningStrength.HIGH,
     ): BunsetsuCandidateResult {
         val conversionContext = currentCoroutineContext()
         lastResidentExactHit = false
@@ -2705,6 +2932,7 @@ class KanaKanjiEngine {
             enabledDictionaryCategories = enabledDictionaryCategories,
             userDictionaryRepository = userDictionaryRepository,
             learnRepository = learnRepository,
+            learningStrength = learningStrength,
             isOmissionSearchEnable = isOmissionSearchEnable,
             enableTypoCorrectionJapaneseFlick = enableTypoCorrectionJapaneseFlick,
             omissionSearchOffsetScore = omissionSearchOffsetScore,
@@ -2721,6 +2949,7 @@ class KanaKanjiEngine {
         } else {
             null
         }
+        val classified = activeClassifiedSnapshot(enabledDictionaryCategories)
         val graph = graphBuilder.constructGraph(
             input,
             systemYomiTrie,
@@ -2732,7 +2961,9 @@ class KanaKanjiEngine {
             succinctBitVectorTangoLBS = systemSuccinctBitVectorTangoLBS,
             userDictionaryRepository = userDictionaryRepository,
             learnRepository = learnRepository,
-            classifiedDictionaries = activeClassifiedDictionaries(enabledDictionaryCategories),
+            learningStrength = learningStrength,
+            classifiedDictionaries = classified.active,
+            classifiedIndex = classified.index,
             isOmissionSearchEnable = isOmissionSearchEnable,
             enableTypoCorrectionJapaneseFlick = enableTypoCorrectionJapaneseFlick,
             typoCorrectionOffsetScore = typoCorrectionOffsetScore,
@@ -2753,7 +2984,8 @@ class KanaKanjiEngine {
                         string = input,
                         type = (1).toByte(),
                         length = input.length.toUByte(),
-                        score = 4000
+                        score = 4000,
+                        fullLength = input.length,
                     )
                 ), splitPatterns = emptyList()
             )
@@ -2797,7 +3029,8 @@ class KanaKanjiEngine {
                 length = input.length.toUByte(),
                 score = 8000,
                 leftId = 2040,
-                rightId = 2040
+                rightId = 2040,
+                fullLength = input.length,
             )
             val halfWidth = Candidate(
                 string = input.convertFullWidthToHalfWidth(),
@@ -2805,7 +3038,8 @@ class KanaKanjiEngine {
                 length = input.length.toUByte(),
                 score = 8000,
                 leftId = 2040,
-                rightId = 2040
+                rightId = 2040,
+                fullLength = input.length,
             )
             val timeConversion = createCandidatesForTime(input)
             val dateConversion = createCandidatesForDateInDigit(input)
@@ -2822,7 +3056,8 @@ class KanaKanjiEngine {
                             score = 2000,
                             length = input.length.toUByte(),
                             leftId = 2040,
-                            rightId = 2040
+                            rightId = 2040,
+                            fullLength = input.length,
                         )
                     )
                     // Comma-separated style (e.g., 1,234)
@@ -2833,7 +3068,8 @@ class KanaKanjiEngine {
                             score = 8001,
                             length = input.length.toUByte(),
                             leftId = 2040,
-                            rightId = 2040
+                            rightId = 2040,
+                            fullLength = input.length,
                         )
                     )
                     // Original number string itself (e.g., 123)
@@ -2844,7 +3080,8 @@ class KanaKanjiEngine {
                             score = 8002,
                             length = input.length.toUByte(),
                             leftId = 2040,
-                            rightId = 2040
+                            rightId = 2040,
+                            fullLength = input.length,
                         )
                     )
                     // Mixed Kanji style (e.g., 12万3456)
@@ -2855,7 +3092,8 @@ class KanaKanjiEngine {
                             score = 7900, // Lower score for the mixed style
                             length = input.length.toUByte(),
                             leftId = 2040,
-                            rightId = 2040
+                            rightId = 2040,
+                            fullLength = input.length,
                         )
                     )
                 }
@@ -2869,7 +3107,8 @@ class KanaKanjiEngine {
                 score = 8000,
                 length = input.length.toUByte(),
                 leftId = 2040,
-                rightId = 2040
+                rightId = 2040,
+                fullLength = input.length,
             ).withSymbolWidthType()
 
             val subscriptCandidate = Candidate(
@@ -2878,11 +3117,12 @@ class KanaKanjiEngine {
                 score = 8001,
                 length = input.length.toUByte(),
                 leftId = 2040,
-                rightId = 2040
+                rightId = 2040,
+                fullLength = input.length,
             )
 
             val valueBasedCandidates = if (predictionConfig.showSymbolCandidates && numberValue != null) {
-                createValueBasedSymbolCandidates(numberValue, input.length.toUByte())
+                createValueBasedSymbolCandidates(numberValue, input.length.toUByte(), fullLength = input.length)
             } else {
                 emptyList()
             }
@@ -2918,7 +3158,7 @@ class KanaKanjiEngine {
         }
 
         val hirakanaAndKana = listOf(
-            Candidate(input, 3, input.length.toUByte(), 6000),
+            Candidate(input, 3, input.length.toUByte(), 6000, fullLength = input.length),
             kanaFormCandidate(input, halfWidth = false, fallbackType = 3, score = 6000),
             kanaFormCandidate(input, halfWidth = true, fallbackType = 3, score = 6000)
         )
@@ -2940,6 +3180,7 @@ class KanaKanjiEngine {
             enableTypoCorrection = enableTypoCorrectionQwertyEnglish,
             enablePrediction = predictionConfig.englishPredictionEnabled,
             prefixMode = true,
+            blockForGrammar = predictionConfig.blockForEnglishGrammar,
         )
 
         val englishZenkaku = if (input.isAllHalfWidthAscii()) {
@@ -2949,12 +3190,14 @@ class KanaKanjiEngine {
                     string = fullWidthInput.lowercase(),
                     type = (30).toByte(),
                     length = input.length.toUByte(),
-                    score = 30000
+                    score = 30000,
+                    fullLength = input.length,
                 ), Candidate(
                     string = fullWidthInput.uppercase(),
                     type = (30).toByte(),
                     length = input.length.toUByte(),
-                    score = 30000
+                    score = 30000,
+                    fullLength = input.length,
                 )
             )
         } else {
@@ -3072,35 +3315,14 @@ class KanaKanjiEngine {
             emptyList()
         }
 
+        conversionContext.ensureActive()
         val predictiveSearchResult: List<Candidate> =
             buildPredictiveCandidatesIncludingSystemUser(input, predictionConfig)
 
-        val yomiPartListDeferred: List<Candidate> = yomiPartOfDeferred.flatMap { yomi ->
-            val termId = systemYomiTrie.getTermId(
-                systemYomiTrie.getNodeIndex(
-                    yomi,
-                    systemSuccinctBitVectorLBSYomi,
-                ), systemSuccinctBitVectorIsLeafYomi
-            )
-            systemTokenArray.getListDictionaryByYomiTermId(
-                termId, succinctBitVector = systemSuccinctBitVectorTokenArray
-            ).map {
-                Candidate(
-                    string = when (it.nodeId) {
-                        -2 -> yomi
-                        -1 -> yomi.hiraToKata()
-                        else -> systemTangoTrie.getLetter(
-                            it.nodeId, systemSuccinctBitVectorTangoLBS
-                        )
-                    },
-                    type = if (yomi.length == input.length) 2 else 5,
-                    length = yomi.length.toUByte(),
-                    score = it.wordCost.toInt(),
-                    leftId = systemTokenArray.leftIds[it.posTableIndex.toInt()],
-                    rightId = systemTokenArray.rightIds[it.posTableIndex.toInt()]
-                )
-            }
-        }
+        val yomiPartListDeferred: List<Candidate> = buildSystemYomiPartCandidates(
+            input = input,
+            yomiPartOfDeferred = yomiPartOfDeferred,
+        )
 
         val readingCorrectionListDeferred: List<Candidate> =
             readingCorrectionCommonPrefixDeferred.flatMap { yomi ->
@@ -3189,6 +3411,7 @@ class KanaKanjiEngine {
             showSymbolCandidates = predictionConfig.showSymbolCandidates,
         )
 
+        conversionContext.ensureActive()
         val classifiedCandidates = getClassifiedCandidates(input, enabledDictionaryCategories, predictionConfig)
 
         val resultList =
@@ -3237,6 +3460,7 @@ class KanaKanjiEngine {
         spatialPriors: List<SpatialCharPrior?>? = null,
         chunkLatticeCollector: ((ChunkLattice) -> Unit)? = null,
         expectedRevision: Long = 0L,
+        learningStrength: LearningStrength = LearningStrength.HIGH,
     ): List<Candidate> {
         val conversionContext = currentCoroutineContext()
         lastResidentExactHit = false
@@ -3249,6 +3473,7 @@ class KanaKanjiEngine {
             enabledDictionaryCategories = enabledDictionaryCategories,
             userDictionaryRepository = userDictionaryRepository,
             learnRepository = learnRepository,
+            learningStrength = learningStrength,
             isOmissionSearchEnable = isOmissionSearchEnable,
             enableTypoCorrectionJapaneseFlick = enableTypoCorrectionJapaneseFlick,
             omissionSearchOffsetScore = omissionSearchOffsetScore,
@@ -3266,6 +3491,7 @@ class KanaKanjiEngine {
         } else {
             null
         }
+        val classified = activeClassifiedSnapshot(enabledDictionaryCategories)
         val graph = graphBuilder.constructGraph(
             input,
             systemYomiTrie,
@@ -3277,7 +3503,9 @@ class KanaKanjiEngine {
             succinctBitVectorTangoLBS = systemSuccinctBitVectorTangoLBS,
             userDictionaryRepository = userDictionaryRepository,
             learnRepository = learnRepository,
-            classifiedDictionaries = activeClassifiedDictionaries(enabledDictionaryCategories),
+            learningStrength = learningStrength,
+            classifiedDictionaries = classified.active,
+            classifiedIndex = classified.index,
             isOmissionSearchEnable = isOmissionSearchEnable,
             enableTypoCorrectionJapaneseFlick = enableTypoCorrectionJapaneseFlick,
             typoCorrectionOffsetScore = typoCorrectionOffsetScore,
@@ -3297,7 +3525,8 @@ class KanaKanjiEngine {
                     string = input,
                     type = (1).toByte(),
                     length = input.length.toUByte(),
-                    score = 4000
+                    score = 4000,
+                    fullLength = input.length,
                 )
             )
         } else {
@@ -3333,7 +3562,8 @@ class KanaKanjiEngine {
                 length = input.length.toUByte(),
                 score = 8000,
                 leftId = 2040,
-                rightId = 2040
+                rightId = 2040,
+                fullLength = input.length,
             )
             val halfWidth = Candidate(
                 string = input.convertFullWidthToHalfWidth(),
@@ -3341,7 +3571,8 @@ class KanaKanjiEngine {
                 length = input.length.toUByte(),
                 score = 8000,
                 leftId = 2040,
-                rightId = 2040
+                rightId = 2040,
+                fullLength = input.length,
             )
             val timeConversion = createCandidatesForTime(input)
             val dateConversion = createCandidatesForDateInDigit(input)
@@ -3358,7 +3589,8 @@ class KanaKanjiEngine {
                             score = 2000,
                             length = input.length.toUByte(),
                             leftId = 2040,
-                            rightId = 2040
+                            rightId = 2040,
+                            fullLength = input.length,
                         )
                     )
                     // Comma-separated style (e.g., 1,234)
@@ -3369,7 +3601,8 @@ class KanaKanjiEngine {
                             score = 8001,
                             length = input.length.toUByte(),
                             leftId = 2040,
-                            rightId = 2040
+                            rightId = 2040,
+                            fullLength = input.length,
                         )
                     )
                     // Original number string itself (e.g., 123)
@@ -3380,7 +3613,8 @@ class KanaKanjiEngine {
                             score = 8002,
                             length = input.length.toUByte(),
                             leftId = 2040,
-                            rightId = 2040
+                            rightId = 2040,
+                            fullLength = input.length,
                         )
                     )
                     // Mixed Kanji style (e.g., 12万3456)
@@ -3391,7 +3625,8 @@ class KanaKanjiEngine {
                             score = 7900, // Lower score for the mixed style
                             length = input.length.toUByte(),
                             leftId = 2040,
-                            rightId = 2040
+                            rightId = 2040,
+                            fullLength = input.length,
                         )
                     )
                 }
@@ -3405,7 +3640,8 @@ class KanaKanjiEngine {
                 score = 8000,
                 length = input.length.toUByte(),
                 leftId = 2040,
-                rightId = 2040
+                rightId = 2040,
+                fullLength = input.length,
             ).withSymbolWidthType()
 
             val subscriptCandidate = Candidate(
@@ -3414,11 +3650,12 @@ class KanaKanjiEngine {
                 score = 8001,
                 length = input.length.toUByte(),
                 leftId = 2040,
-                rightId = 2040
+                rightId = 2040,
+                fullLength = input.length,
             )
 
             val valueBasedCandidates = if (predictionConfig.showSymbolCandidates && numberValue != null) {
-                createValueBasedSymbolCandidates(numberValue, input.length.toUByte())
+                createValueBasedSymbolCandidates(numberValue, input.length.toUByte(), fullLength = input.length)
             } else {
                 emptyList()
             }
@@ -3445,7 +3682,7 @@ class KanaKanjiEngine {
         }
 
         val hirakanaAndKana = listOf(
-            Candidate(input, 3, input.length.toUByte(), 6000),
+            Candidate(input, 3, input.length.toUByte(), 6000, fullLength = input.length),
             kanaFormCandidate(input, halfWidth = false, fallbackType = 3, score = 6000),
             kanaFormCandidate(input, halfWidth = true, fallbackType = 3, score = 6000)
         )
@@ -3467,6 +3704,7 @@ class KanaKanjiEngine {
             enableTypoCorrection = enableTypoCorrectionQwertyEnglish,
             enablePrediction = predictionConfig.englishPredictionEnabled,
             prefixMode = true,
+            blockForGrammar = predictionConfig.blockForEnglishGrammar,
         )
 
         val englishZenkaku = if (input.isAllHalfWidthAscii()) {
@@ -3476,27 +3714,32 @@ class KanaKanjiEngine {
                     string = input,
                     type = (1).toByte(),
                     length = input.length.toUByte(),
-                    score = 4000
+                    score = 4000,
+                    fullLength = input.length,
                 ), Candidate(
                     string = input.replaceFirstChar { it.uppercaseChar() },
                     type = (1).toByte(),
                     length = input.length.toUByte(),
-                    score = 4001
+                    score = 4001,
+                    fullLength = input.length,
                 ), Candidate(
                     string = input.uppercase(),
                     type = (1).toByte(),
                     length = input.length.toUByte(),
-                    score = 4002
+                    score = 4002,
+                    fullLength = input.length,
                 ), Candidate(
                     string = fullWidthInput.lowercase(),
                     type = (30).toByte(),
                     length = input.length.toUByte(),
-                    score = 30000
+                    score = 30000,
+                    fullLength = input.length,
                 ), Candidate(
                     string = fullWidthInput.uppercase(),
                     type = (30).toByte(),
                     length = input.length.toUByte(),
-                    score = 30000
+                    score = 30000,
+                    fullLength = input.length,
                 )
             )
         } else {
@@ -3606,35 +3849,14 @@ class KanaKanjiEngine {
             emptyList()
         }
 
+        conversionContext.ensureActive()
         val predictiveSearchResult: List<Candidate> =
             buildPredictiveCandidatesIncludingSystemUser(input, predictionConfig)
 
-        val yomiPartListDeferred: List<Candidate> = yomiPartOfDeferred.flatMap { yomi ->
-            val termId = systemYomiTrie.getTermId(
-                systemYomiTrie.getNodeIndex(
-                    yomi,
-                    systemSuccinctBitVectorLBSYomi,
-                ), systemSuccinctBitVectorIsLeafYomi
-            )
-            systemTokenArray.getListDictionaryByYomiTermId(
-                termId, succinctBitVector = systemSuccinctBitVectorTokenArray
-            ).map {
-                Candidate(
-                    string = when (it.nodeId) {
-                        -2 -> yomi
-                        -1 -> yomi.hiraToKata()
-                        else -> systemTangoTrie.getLetter(
-                            it.nodeId, systemSuccinctBitVectorTangoLBS
-                        )
-                    },
-                    type = if (yomi.length == input.length) 2 else 5,
-                    length = yomi.length.toUByte(),
-                    score = it.wordCost.toInt(),
-                    leftId = systemTokenArray.leftIds[it.posTableIndex.toInt()],
-                    rightId = systemTokenArray.rightIds[it.posTableIndex.toInt()]
-                )
-            }
-        }
+        val yomiPartListDeferred: List<Candidate> = buildSystemYomiPartCandidates(
+            input = input,
+            yomiPartOfDeferred = yomiPartOfDeferred,
+        )
 
         val readingCorrectionListDeferred: List<Candidate> =
             readingCorrectionCommonPrefixDeferred.flatMap { yomi ->
@@ -3723,6 +3945,7 @@ class KanaKanjiEngine {
             showSymbolCandidates = predictionConfig.showSymbolCandidates,
         )
 
+        conversionContext.ensureActive()
         val classifiedCandidates = getClassifiedCandidates(input, enabledDictionaryCategories, predictionConfig)
 
         val resultList =
@@ -3753,6 +3976,7 @@ class KanaKanjiEngine {
         beamWidth: Int,
         enabledDictionaryCategories: Set<DictionaryCategory> = emptySet(),
         learnRepository: LearnRepository? = null,
+        learningStrength: LearningStrength = LearningStrength.HIGH,
     ): ZenzaiDrafts {
         val context = currentCoroutineContext()
         val graph = buildWholeInputGraph(
@@ -3760,6 +3984,7 @@ class KanaKanjiEngine {
             enabledDictionaryCategories = enabledDictionaryCategories,
             userDictionaryRepository = userDictionaryRepository,
             learnRepository = learnRepository,
+            learningStrength = learningStrength,
             isOmissionSearchEnable = false,
             enableTypoCorrectionJapaneseFlick = false,
             typoCorrectionOffsetScore = 0,
@@ -3795,28 +4020,33 @@ class KanaKanjiEngine {
         beamWidth: Int,
         graphState: GraphBuilder.SessionState?,
         spatialPriors: List<SpatialCharPrior?>? = null,
-    ) = graphBuilder.constructGraph(
-        input,
-        systemYomiTrie,
-        systemTangoTrie,
-        systemTokenArray,
-        succinctBitVectorLBSYomi = systemSuccinctBitVectorLBSYomi,
-        succinctBitVectorIsLeafYomi = systemSuccinctBitVectorIsLeafYomi,
-        succinctBitVectorTokenArray = systemSuccinctBitVectorTokenArray,
-        succinctBitVectorTangoLBS = systemSuccinctBitVectorTangoLBS,
-        userDictionaryRepository = userDictionaryRepository,
-        learnRepository = learnRepository,
-        classifiedDictionaries = activeClassifiedDictionaries(enabledDictionaryCategories),
-        isOmissionSearchEnable = isOmissionSearchEnable,
-        enableTypoCorrectionJapaneseFlick = enableTypoCorrectionJapaneseFlick,
-        typoCorrectionOffsetScore = typoCorrectionOffsetScore,
-        omissionSearchOffSetScore = omissionSearchOffsetScore,
-        graphNodeDedupMode = graphNodeDedupModeForCurrentDictionary(),
-        mozcNodeAttributeTable = mozcNodeAttributeTableForCurrentDictionary(),
-        beamWidth = beamWidth,
-        sessionState = graphState,
-        spatialPriors = spatialPriors,
-    )
+        learningStrength: LearningStrength = LearningStrength.HIGH,
+    ) = activeClassifiedSnapshot(enabledDictionaryCategories).let { classified ->
+        graphBuilder.constructGraph(
+            input,
+            systemYomiTrie,
+            systemTangoTrie,
+            systemTokenArray,
+            succinctBitVectorLBSYomi = systemSuccinctBitVectorLBSYomi,
+            succinctBitVectorIsLeafYomi = systemSuccinctBitVectorIsLeafYomi,
+            succinctBitVectorTokenArray = systemSuccinctBitVectorTokenArray,
+            succinctBitVectorTangoLBS = systemSuccinctBitVectorTangoLBS,
+            userDictionaryRepository = userDictionaryRepository,
+            learnRepository = learnRepository,
+            learningStrength = learningStrength,
+            classifiedDictionaries = classified.active,
+            classifiedIndex = classified.index,
+            isOmissionSearchEnable = isOmissionSearchEnable,
+            enableTypoCorrectionJapaneseFlick = enableTypoCorrectionJapaneseFlick,
+            typoCorrectionOffsetScore = typoCorrectionOffsetScore,
+            omissionSearchOffSetScore = omissionSearchOffsetScore,
+            graphNodeDedupMode = graphNodeDedupModeForCurrentDictionary(),
+            mozcNodeAttributeTable = mozcNodeAttributeTableForCurrentDictionary(),
+            beamWidth = beamWidth,
+            sessionState = graphState,
+            spatialPriors = spatialPriors,
+        )
+    }
 
     /**
      * Lightweight Viterbi-only N-best path search for Layer B reading verification.
@@ -3835,6 +4065,7 @@ class KanaKanjiEngine {
         isOmissionSearchEnable: Boolean = false,
         enableTypoCorrectionJapaneseFlick: Boolean = false,
         spatialPriors: List<SpatialCharPrior?>? = null,
+        learningStrength: LearningStrength = LearningStrength.HIGH,
     ): List<Candidate> {
         val conversionContext = currentCoroutineContext()
         val graph = buildWholeInputGraph(
@@ -3842,6 +4073,7 @@ class KanaKanjiEngine {
             enabledDictionaryCategories = enabledDictionaryCategories,
             userDictionaryRepository = userDictionaryRepository,
             learnRepository = learnRepository,
+            learningStrength = learningStrength,
             isOmissionSearchEnable = isOmissionSearchEnable,
             enableTypoCorrectionJapaneseFlick = enableTypoCorrectionJapaneseFlick,
             typoCorrectionOffsetScore = typoCorrectionOffsetScore,
@@ -3857,6 +4089,7 @@ class KanaKanjiEngine {
                     type = (1).toByte(),
                     length = input.length.toUByte(),
                     score = 4000,
+                    fullLength = input.length,
                 )
             )
         }
@@ -3891,6 +4124,7 @@ class KanaKanjiEngine {
         spatialPriors: List<SpatialCharPrior?>? = null,
         chunkLatticeCollector: ((ChunkLattice) -> Unit)? = null,
         expectedRevision: Long = 0L,
+        learningStrength: LearningStrength = LearningStrength.HIGH,
     ): List<Candidate> {
         val conversionContext = currentCoroutineContext()
         lastResidentExactHit = false
@@ -3903,6 +4137,7 @@ class KanaKanjiEngine {
             enabledDictionaryCategories = enabledDictionaryCategories,
             userDictionaryRepository = userDictionaryRepository,
             learnRepository = learnRepository,
+            learningStrength = learningStrength,
             isOmissionSearchEnable = isOmissionSearchEnable,
             enableTypoCorrectionJapaneseFlick = enableTypoCorrectionJapaneseFlick,
             omissionSearchOffsetScore = omissionSearchOffsetScore,
@@ -3921,6 +4156,7 @@ class KanaKanjiEngine {
             enabledDictionaryCategories = enabledDictionaryCategories,
             userDictionaryRepository = userDictionaryRepository,
             learnRepository = learnRepository,
+            learningStrength = learningStrength,
             isOmissionSearchEnable = isOmissionSearchEnable,
             enableTypoCorrectionJapaneseFlick = enableTypoCorrectionJapaneseFlick,
             typoCorrectionOffsetScore = typoCorrectionOffsetScore,
@@ -3936,7 +4172,8 @@ class KanaKanjiEngine {
                     string = input,
                     type = (1).toByte(),
                     length = input.length.toUByte(),
-                    score = 4000
+                    score = 4000,
+                    fullLength = input.length,
                 )
             )
         } else {
@@ -3967,7 +4204,8 @@ class KanaKanjiEngine {
                 length = input.length.toUByte(),
                 score = 8000,
                 leftId = 2040,
-                rightId = 2040
+                rightId = 2040,
+                fullLength = input.length,
             )
             val halfWidth = Candidate(
                 string = input.convertFullWidthToHalfWidth(),
@@ -3975,7 +4213,8 @@ class KanaKanjiEngine {
                 length = input.length.toUByte(),
                 score = 8000,
                 leftId = 2040,
-                rightId = 2040
+                rightId = 2040,
+                fullLength = input.length,
             )
             val timeConversion = createCandidatesForTime(input)
             val dateConversion = createCandidatesForDateInDigit(input)
@@ -3992,7 +4231,8 @@ class KanaKanjiEngine {
                             score = 2000,
                             length = input.length.toUByte(),
                             leftId = 2040,
-                            rightId = 2040
+                            rightId = 2040,
+                            fullLength = input.length,
                         )
                     )
                     // Comma-separated style (e.g., 1,234)
@@ -4003,7 +4243,8 @@ class KanaKanjiEngine {
                             score = 8001,
                             length = input.length.toUByte(),
                             leftId = 2040,
-                            rightId = 2040
+                            rightId = 2040,
+                            fullLength = input.length,
                         )
                     )
                     // Original number string itself (e.g., 123)
@@ -4014,7 +4255,8 @@ class KanaKanjiEngine {
                             score = 8002,
                             length = input.length.toUByte(),
                             leftId = 2040,
-                            rightId = 2040
+                            rightId = 2040,
+                            fullLength = input.length,
                         )
                     )
                     // Mixed Kanji style (e.g., 12万3456)
@@ -4025,7 +4267,8 @@ class KanaKanjiEngine {
                             score = 7900, // Lower score for the mixed style
                             length = input.length.toUByte(),
                             leftId = 2040,
-                            rightId = 2040
+                            rightId = 2040,
+                            fullLength = input.length,
                         )
                     )
                 }
@@ -4039,7 +4282,8 @@ class KanaKanjiEngine {
                 score = 8000,
                 length = input.length.toUByte(),
                 leftId = 2040,
-                rightId = 2040
+                rightId = 2040,
+                fullLength = input.length,
             ).withSymbolWidthType()
 
             val subscriptCandidate = Candidate(
@@ -4048,11 +4292,12 @@ class KanaKanjiEngine {
                 score = 8001,
                 length = input.length.toUByte(),
                 leftId = 2040,
-                rightId = 2040
+                rightId = 2040,
+                fullLength = input.length,
             )
 
             val valueBasedCandidates = if (predictionConfig.showSymbolCandidates && numberValue != null) {
-                createValueBasedSymbolCandidates(numberValue, input.length.toUByte())
+                createValueBasedSymbolCandidates(numberValue, input.length.toUByte(), fullLength = input.length)
             } else {
                 emptyList()
             }
@@ -4076,7 +4321,7 @@ class KanaKanjiEngine {
         }
 
         val hirakanaAndKana = listOf(
-            Candidate(input, 3, input.length.toUByte(), 6000),
+            Candidate(input, 3, input.length.toUByte(), 6000, fullLength = input.length),
             kanaFormCandidate(input, halfWidth = false, fallbackType = 3, score = 6000),
             kanaFormCandidate(input, halfWidth = true, fallbackType = 3, score = 6000)
         )
@@ -4180,6 +4425,7 @@ class KanaKanjiEngine {
             input = input,
             enablePrediction = predictionConfig.englishPredictionEnabled,
             prefixMode = false,
+            blockForGrammar = predictionConfig.blockForEnglishGrammar,
         )
 
         val englishZenkaku = if (input.isAllHalfWidthAscii()) {
@@ -4189,12 +4435,14 @@ class KanaKanjiEngine {
                     string = fullWidthInput.lowercase(),
                     type = (30).toByte(),
                     length = input.length.toUByte(),
-                    score = 30000
+                    score = 30000,
+                    fullLength = input.length,
                 ), Candidate(
                     string = fullWidthInput.uppercase(),
                     type = (30).toByte(),
                     length = input.length.toUByte(),
-                    score = 30000
+                    score = 30000,
+                    fullLength = input.length,
                 )
             )
         } else {
@@ -4238,32 +4486,10 @@ class KanaKanjiEngine {
             emptyList()
         }
 
-        val yomiPartListDeferred: List<Candidate> = yomiPartOfDeferred.flatMap { yomi ->
-            val termId = systemYomiTrie.getTermId(
-                systemYomiTrie.getNodeIndex(
-                    yomi,
-                    systemSuccinctBitVectorLBSYomi,
-                ), systemSuccinctBitVectorIsLeafYomi
-            )
-            systemTokenArray.getListDictionaryByYomiTermId(
-                termId, succinctBitVector = systemSuccinctBitVectorTokenArray
-            ).map {
-                Candidate(
-                    string = when (it.nodeId) {
-                        -2 -> yomi
-                        -1 -> yomi.hiraToKata()
-                        else -> systemTangoTrie.getLetter(
-                            it.nodeId, systemSuccinctBitVectorTangoLBS
-                        )
-                    },
-                    type = if (yomi.length == input.length) 2 else 5,
-                    length = yomi.length.toUByte(),
-                    score = it.wordCost.toInt(),
-                    leftId = systemTokenArray.leftIds[it.posTableIndex.toInt()],
-                    rightId = systemTokenArray.rightIds[it.posTableIndex.toInt()]
-                )
-            }
-        }
+        val yomiPartListDeferred: List<Candidate> = buildSystemYomiPartCandidates(
+            input = input,
+            yomiPartOfDeferred = yomiPartOfDeferred,
+        )
 
         val readingCorrectionListDeferred: List<Candidate> =
             readingCorrectionCommonPrefixDeferred.flatMap { yomi ->
@@ -4352,6 +4578,7 @@ class KanaKanjiEngine {
             showSymbolCandidates = predictionConfig.showSymbolCandidates,
         )
 
+        conversionContext.ensureActive()
         val classifiedCandidates = getClassifiedCandidates(input, enabledDictionaryCategories, predictionConfig)
 
         val resultList =
@@ -4388,6 +4615,7 @@ class KanaKanjiEngine {
         spatialPriors: List<SpatialCharPrior?>? = null,
         chunkLatticeCollector: ((ChunkLattice) -> Unit)? = null,
         expectedRevision: Long = 0L,
+        learningStrength: LearningStrength = LearningStrength.HIGH,
     ): BunsetsuCandidateResult {
         val conversionContext = currentCoroutineContext()
         lastResidentExactHit = false
@@ -4400,6 +4628,7 @@ class KanaKanjiEngine {
             enabledDictionaryCategories = enabledDictionaryCategories,
             userDictionaryRepository = userDictionaryRepository,
             learnRepository = learnRepository,
+            learningStrength = learningStrength,
             isOmissionSearchEnable = isOmissionSearchEnable,
             enableTypoCorrectionJapaneseFlick = enableTypoCorrectionJapaneseFlick,
             omissionSearchOffsetScore = omissionSearchOffsetScore,
@@ -4412,6 +4641,7 @@ class KanaKanjiEngine {
             allowTailPrediction = false,
         )
         val resultNBestFinalDeferred: BunsetsuCandidateResult = residentFastResult ?: run {
+        val classified = activeClassifiedSnapshot(enabledDictionaryCategories)
         val graph = graphBuilder.constructGraph(
             input,
             systemYomiTrie,
@@ -4423,7 +4653,9 @@ class KanaKanjiEngine {
             succinctBitVectorTangoLBS = systemSuccinctBitVectorTangoLBS,
             userDictionaryRepository = userDictionaryRepository,
             learnRepository = learnRepository,
-            classifiedDictionaries = activeClassifiedDictionaries(enabledDictionaryCategories),
+            learningStrength = learningStrength,
+            classifiedDictionaries = classified.active,
+            classifiedIndex = classified.index,
             isOmissionSearchEnable = isOmissionSearchEnable,
             enableTypoCorrectionJapaneseFlick = enableTypoCorrectionJapaneseFlick,
             typoCorrectionOffsetScore = typoCorrectionOffsetScore,
@@ -4442,7 +4674,8 @@ class KanaKanjiEngine {
                         string = input,
                         type = (1).toByte(),
                         length = input.length.toUByte(),
-                        score = 4000
+                        score = 4000,
+                        fullLength = input.length,
                     )
                 ), splitPatterns = emptyList()
             )
@@ -4476,7 +4709,8 @@ class KanaKanjiEngine {
                 length = input.length.toUByte(),
                 score = 8000,
                 leftId = 2040,
-                rightId = 2040
+                rightId = 2040,
+                fullLength = input.length,
             )
             val halfWidth = Candidate(
                 string = input.convertFullWidthToHalfWidth(),
@@ -4484,7 +4718,8 @@ class KanaKanjiEngine {
                 length = input.length.toUByte(),
                 score = 8000,
                 leftId = 2040,
-                rightId = 2040
+                rightId = 2040,
+                fullLength = input.length,
             )
             val timeConversion = createCandidatesForTime(input)
             val dateConversion = createCandidatesForDateInDigit(input)
@@ -4501,7 +4736,8 @@ class KanaKanjiEngine {
                             score = 2000,
                             length = input.length.toUByte(),
                             leftId = 2040,
-                            rightId = 2040
+                            rightId = 2040,
+                            fullLength = input.length,
                         )
                     )
                     // Comma-separated style (e.g., 1,234)
@@ -4512,7 +4748,8 @@ class KanaKanjiEngine {
                             score = 8001,
                             length = input.length.toUByte(),
                             leftId = 2040,
-                            rightId = 2040
+                            rightId = 2040,
+                            fullLength = input.length,
                         )
                     )
                     // Original number string itself (e.g., 123)
@@ -4523,7 +4760,8 @@ class KanaKanjiEngine {
                             score = 8002,
                             length = input.length.toUByte(),
                             leftId = 2040,
-                            rightId = 2040
+                            rightId = 2040,
+                            fullLength = input.length,
                         )
                     )
                     // Mixed Kanji style (e.g., 12万3456)
@@ -4534,7 +4772,8 @@ class KanaKanjiEngine {
                             score = 7900, // Lower score for the mixed style
                             length = input.length.toUByte(),
                             leftId = 2040,
-                            rightId = 2040
+                            rightId = 2040,
+                            fullLength = input.length,
                         )
                     )
                 }
@@ -4548,7 +4787,8 @@ class KanaKanjiEngine {
                 score = 8000,
                 length = input.length.toUByte(),
                 leftId = 2040,
-                rightId = 2040
+                rightId = 2040,
+                fullLength = input.length,
             ).withSymbolWidthType()
 
             val subscriptCandidate = Candidate(
@@ -4557,11 +4797,12 @@ class KanaKanjiEngine {
                 score = 8001,
                 length = input.length.toUByte(),
                 leftId = 2040,
-                rightId = 2040
+                rightId = 2040,
+                fullLength = input.length,
             )
 
             val valueBasedCandidates = if (predictionConfig.showSymbolCandidates && numberValue != null) {
-                createValueBasedSymbolCandidates(numberValue, input.length.toUByte())
+                createValueBasedSymbolCandidates(numberValue, input.length.toUByte(), fullLength = input.length)
             } else {
                 emptyList()
             }
@@ -4597,7 +4838,7 @@ class KanaKanjiEngine {
         }
 
         val hirakanaAndKana = listOf(
-            Candidate(input, 3, input.length.toUByte(), 6000),
+            Candidate(input, 3, input.length.toUByte(), 6000, fullLength = input.length),
             kanaFormCandidate(input, halfWidth = false, fallbackType = 3, score = 6000),
             kanaFormCandidate(input, halfWidth = true, fallbackType = 3, score = 6000)
         )
@@ -4701,6 +4942,7 @@ class KanaKanjiEngine {
             input = input,
             enablePrediction = predictionConfig.englishPredictionEnabled,
             prefixMode = false,
+            blockForGrammar = predictionConfig.blockForEnglishGrammar,
         )
 
         val englishZenkaku = if (input.isAllHalfWidthAscii()) {
@@ -4710,12 +4952,14 @@ class KanaKanjiEngine {
                     string = fullWidthInput.lowercase(),
                     type = (30).toByte(),
                     length = input.length.toUByte(),
-                    score = 30000
+                    score = 30000,
+                    fullLength = input.length,
                 ), Candidate(
                     string = fullWidthInput.uppercase(),
                     type = (30).toByte(),
                     length = input.length.toUByte(),
-                    score = 30000
+                    score = 30000,
+                    fullLength = input.length,
                 )
             )
         } else {
@@ -4767,32 +5011,10 @@ class KanaKanjiEngine {
             emptyList()
         }
 
-        val yomiPartListDeferred: List<Candidate> = yomiPartOfDeferred.flatMap { yomi ->
-            val termId = systemYomiTrie.getTermId(
-                systemYomiTrie.getNodeIndex(
-                    yomi,
-                    systemSuccinctBitVectorLBSYomi,
-                ), systemSuccinctBitVectorIsLeafYomi
-            )
-            systemTokenArray.getListDictionaryByYomiTermId(
-                termId, succinctBitVector = systemSuccinctBitVectorTokenArray
-            ).map {
-                Candidate(
-                    string = when (it.nodeId) {
-                        -2 -> yomi
-                        -1 -> yomi.hiraToKata()
-                        else -> systemTangoTrie.getLetter(
-                            it.nodeId, systemSuccinctBitVectorTangoLBS
-                        )
-                    },
-                    type = if (yomi.length == input.length) 2 else 5,
-                    length = yomi.length.toUByte(),
-                    score = it.wordCost.toInt(),
-                    leftId = systemTokenArray.leftIds[it.posTableIndex.toInt()],
-                    rightId = systemTokenArray.rightIds[it.posTableIndex.toInt()]
-                )
-            }
-        }
+        val yomiPartListDeferred: List<Candidate> = buildSystemYomiPartCandidates(
+            input = input,
+            yomiPartOfDeferred = yomiPartOfDeferred,
+        )
 
         val readingCorrectionListDeferred: List<Candidate> =
             readingCorrectionCommonPrefixDeferred.flatMap { yomi ->
@@ -4881,6 +5103,7 @@ class KanaKanjiEngine {
             showSymbolCandidates = predictionConfig.showSymbolCandidates,
         )
 
+        conversionContext.ensureActive()
         val classifiedCandidates = getClassifiedCandidates(input, enabledDictionaryCategories, predictionConfig)
 
         val resultList =
@@ -4915,11 +5138,14 @@ class KanaKanjiEngine {
         enabledCategories: Set<DictionaryCategory>,
         collector: MutableMap<String, List<CandidateConversionSegment>>?,
         primaryCandidateCount: Int = candidates.size,
-    ): List<Candidate> = ClassifiedExactCandidates.merge(
-        input, candidates, classifiedDictionaries, enabledCategories,
-        { findPath.scoreWholeInputCandidate(input, it, connectionMatrix, bunsetsu = false) },
-        collector, primaryCandidateCount,
-    )
+    ): List<Candidate> {
+        val classified = activeClassifiedSnapshot(enabledCategories)
+        return ClassifiedExactCandidates.merge(
+            input, candidates, classified.active, enabledCategories,
+            { findPath.scoreWholeInputCandidate(input, it, connectionMatrix, bunsetsu = false) },
+            collector, primaryCandidateCount, classified.index,
+        )
+    }
 
     private fun mergeClassifiedExactCandidates(
         input: String,
@@ -4927,11 +5153,14 @@ class KanaKanjiEngine {
         enabledCategories: Set<DictionaryCategory>,
         collector: MutableMap<String, List<CandidateConversionSegment>>?,
         primaryCandidateCount: Int = result.candidates.size,
-    ): BunsetsuCandidateResult = ClassifiedExactCandidates.merge(
-        input, result, classifiedDictionaries, enabledCategories,
-        { findPath.scoreWholeInputCandidate(input, it, connectionMatrix, bunsetsu = true) },
-        collector, primaryCandidateCount,
-    )
+    ): BunsetsuCandidateResult {
+        val classified = activeClassifiedSnapshot(enabledCategories)
+        return ClassifiedExactCandidates.merge(
+            input, result, classified.active, enabledCategories,
+            { findPath.scoreWholeInputCandidate(input, it, connectionMatrix, bunsetsu = true) },
+            collector, primaryCandidateCount, classified.index,
+        )
+    }
 
     private fun createAsciiCaseCandidates(input: String): List<Candidate> {
         // ASCII text containing letters needs literal variants even with symbols or spaces.
@@ -4946,6 +5175,7 @@ class KanaKanjiEngine {
                     type = 29,
                     length = input.length.toUByte(),
                     score = 10000 + index,
+                    fullLength = input.length,
                 )
             }.distinctBy { it.string }
     }
@@ -4955,6 +5185,7 @@ class KanaKanjiEngine {
         enableTypoCorrection: Boolean = false,
         enablePrediction: Boolean,
         prefixMode: Boolean,
+        blockForGrammar: Boolean = true,
     ): List<Candidate> {
         if (input.isEmpty() || isPureKanaWithoutAsciiOrFullWidthAscii(input)) {
             return emptyList()
@@ -4965,27 +5196,46 @@ class KanaKanjiEngine {
             else -> null
         }
         val fallback = if (legacyInput == null) createAsciiCaseCandidates(input) else emptyList()
-        return englishEngine.getConversionCandidates(
-            input = legacyInput ?: input.toHankakuAlphabet(),
-            legacyInput = legacyInput,
-            enableTypoCorrection = enableTypoCorrection,
-            enablePrediction = enablePrediction,
-            prefixMode = prefixMode,
-            fallback = fallback,
-        ).ifEmpty { fallback }
+        val converted = if (blockForGrammar) {
+            englishEngine.getConversionCandidates(
+                input = legacyInput ?: input.toHankakuAlphabet(),
+                legacyInput = legacyInput,
+                enableTypoCorrection = enableTypoCorrection,
+                enablePrediction = enablePrediction,
+                prefixMode = prefixMode,
+                fallback = fallback,
+            )
+        } else {
+            englishEngine.getConversionCandidates(
+                input = legacyInput ?: input.toHankakuAlphabet(),
+                legacyInput = legacyInput,
+                enableTypoCorrection = enableTypoCorrection,
+                enablePrediction = enablePrediction,
+                prefixMode = prefixMode,
+                fallback = fallback,
+                blockForGrammar = false,
+            )
+        }
+        return converted.ifEmpty { fallback }
     }
 
     private fun getEnglishCandidates(
         input: String,
         enableTypoCorrection: Boolean = false,
         enablePrediction: Boolean,
-    ): List<Candidate> = if (enablePrediction) {
-        englishEngine.getCandidates(
+        blockForGrammar: Boolean = true,
+    ): List<Candidate> = when {
+        !blockForGrammar -> englishEngine.getCandidates(
+            input = input,
+            enableTypoCorrection = enableTypoCorrection,
+            enablePrediction = enablePrediction,
+            blockForGrammar = false,
+        )
+        enablePrediction -> englishEngine.getCandidates(
             input = input,
             enableTypoCorrection = enableTypoCorrection,
         )
-    } else {
-        englishEngine.getCandidates(
+        else -> englishEngine.getCandidates(
             input = input,
             enableTypoCorrection = enableTypoCorrection,
             enablePrediction = false,
@@ -5009,7 +5259,7 @@ class KanaKanjiEngine {
         } else {
             CANDIDATE_TYPE_KATAKANA
         }
-        return Candidate(text, type, input.length.toUByte(), score)
+        return Candidate(text, type, input.length.toUByte(), score, fullLength = input.length)
     }
 
     fun getCandidatesEnglishKana(
@@ -5030,7 +5280,8 @@ class KanaKanjiEngine {
         }
         val listJapaneseCandidates = buildList {
             add(Candidate(
-                string = input, type = (1).toByte(), length = input.length.toUByte(), score = 3000
+                string = input, type = (1).toByte(), length = input.length.toUByte(), score = 3000,
+                fullLength = input.length,
             ))
             add(kanaFormCandidate(input, halfWidth = false, fallbackType = 1, score = 3000))
             add(kanaFormCandidate(input, halfWidth = true, fallbackType = 1, score = 3000))
@@ -5038,39 +5289,46 @@ class KanaKanjiEngine {
                 string = inputToEnglish,
                 type = (1).toByte(),
                 length = input.length.toUByte(),
-                score = 3000
+                score = 3000,
+                fullLength = input.length,
             ))
             add(Candidate(
                 string = inputToEnglish.replaceFirstChar { it.uppercaseChar() },
                 type = (1).toByte(),
                 length = input.length.toUByte(),
-                score = 3000
+                score = 3000,
+                fullLength = input.length,
             ))
             add(Candidate(
                 string = inputToEnglish.uppercase(),
                 type = (1).toByte(),
                 length = input.length.toUByte(),
-                score = 3000
+                score = 3000,
+                fullLength = input.length,
             ))
             if (preferredNumberCandidate != null && preferredNumberCandidate != input) {
                 add(Candidate(
                     string = preferredNumberCandidate,
                     type = (1).toByte(),
                     length = input.length.toUByte(),
-                    score = 3000
+                    score = 3000,
+                    fullLength = input.length,
                 ))
             }
         }
 
         val digitCandidates = when {
             directJapaneseNumber != null -> createDigitCandidates(
-                directJapaneseNumber.second, input.length.toUByte()
+                directJapaneseNumber.second,
+                input.length.toUByte(),
+                fullLength = input.length,
             )
 
             numberUnitCandidates.isNotEmpty() -> emptyList()
             explicitDigitInput != null -> createDigitCandidates(
                 explicitDigitInput,
                 input.length.toUByte(),
+                fullLength = input.length,
             )
             else -> emptyList()
         }
@@ -5079,11 +5337,13 @@ class KanaKanjiEngine {
             getEnglishCandidates(
                 input = input,
                 enablePrediction = predictionConfig.englishPredictionEnabled,
+                blockForGrammar = predictionConfig.blockForEnglishGrammar,
             )
         } else if (input.isAllFullWidthAscii()) {
             getEnglishCandidates(
                 input = input.toHankakuAlphabet(),
                 enablePrediction = predictionConfig.englishPredictionEnabled,
+                blockForGrammar = predictionConfig.blockForEnglishGrammar,
             )
         } else {
             createAsciiCaseCandidates(input)
@@ -5096,12 +5356,14 @@ class KanaKanjiEngine {
                     string = fullWidthInput.lowercase(),
                     type = (30).toByte(),
                     length = input.length.toUByte(),
-                    score = 30000
+                    score = 30000,
+                    fullLength = input.length,
                 ), Candidate(
                     string = fullWidthInput.uppercase(),
                     type = (30).toByte(),
                     length = input.length.toUByte(),
-                    score = 30000
+                    score = 30000,
+                    fullLength = input.length,
                 )
             )
         } else {
@@ -5194,7 +5456,11 @@ class KanaKanjiEngine {
         return baseCandidates
     }
 
-    private fun createDigitCandidates(inputDigits: String, inputLength: UByte): List<Candidate> {
+    private fun createDigitCandidates(
+        inputDigits: String,
+        inputLength: UByte,
+        fullLength: Int = inputLength.toInt(),
+    ): List<Candidate> {
         val halfWidthDigits = inputDigits.convertFullWidthNumbersToHalfWidth()
         val fullWidthDigits = halfWidthDigits.toFullWidthDigitsEfficient()
 
@@ -5204,7 +5470,8 @@ class KanaKanjiEngine {
             length = inputLength,
             score = 8000,
             leftId = POS_ID_NUMBER_ARABIC,
-            rightId = POS_ID_NUMBER_ARABIC
+            rightId = POS_ID_NUMBER_ARABIC,
+            fullLength = fullLength,
         )
         val halfWidth = Candidate(
             string = halfWidthDigits.convertFullWidthToHalfWidth(),
@@ -5212,7 +5479,8 @@ class KanaKanjiEngine {
             length = inputLength,
             score = 8000,
             leftId = POS_ID_NUMBER_ARABIC,
-            rightId = POS_ID_NUMBER_ARABIC
+            rightId = POS_ID_NUMBER_ARABIC,
+            fullLength = fullLength,
         )
         val timeConversion = createCandidatesForTime(halfWidthDigits)
         val dateConversion = createCandidatesForDateInDigit(halfWidthDigits)
@@ -5227,7 +5495,8 @@ class KanaKanjiEngine {
                         score = 2000,
                         length = inputLength,
                         leftId = POS_ID_NUMBER_KANJI,
-                        rightId = POS_ID_NUMBER_KANJI
+                        rightId = POS_ID_NUMBER_KANJI,
+                        fullLength = fullLength,
                     )
                 )
                 add(
@@ -5237,7 +5506,8 @@ class KanaKanjiEngine {
                         score = 8001,
                         length = inputLength,
                         leftId = POS_ID_NUMBER_SEPARATED,
-                        rightId = POS_ID_NUMBER_SEPARATED
+                        rightId = POS_ID_NUMBER_SEPARATED,
+                        fullLength = fullLength,
                     )
                 )
                 add(
@@ -5247,7 +5517,8 @@ class KanaKanjiEngine {
                         score = 8002,
                         length = inputLength,
                         leftId = POS_ID_NUMBER_ARABIC,
-                        rightId = POS_ID_NUMBER_ARABIC
+                        rightId = POS_ID_NUMBER_ARABIC,
+                        fullLength = fullLength,
                     )
                 )
                 add(
@@ -5257,7 +5528,8 @@ class KanaKanjiEngine {
                         score = 7900,
                         length = inputLength,
                         leftId = POS_ID_NUMBER_KANJI,
-                        rightId = POS_ID_NUMBER_KANJI
+                        rightId = POS_ID_NUMBER_KANJI,
+                        fullLength = fullLength,
                     )
                 )
             }
@@ -5340,14 +5612,46 @@ class KanaKanjiEngine {
         )
     }.sortByEmojiCategory()
 
-    fun getSymbolEmoticonCandidates(): List<Emoticon> = emoticonTokenArray.getNodeIds().map {
-        emoticonTangoTrie.getLetterShortArray(
-            it, emoticonSuccinctBitVectorTangoLBS
-        )
-    }.distinct().map { symbol ->
+    // The category map covers only some dictionary entries. Keep the active surfaces, including
+    // uncategorized faces, so learned candidates can be recognized after losing their source ID.
+    @Volatile
+    internal var emoticonSurfaces: Set<String> = emptySet()
+        private set
+
+    private fun readEmoticonSurfaces(): Set<String> =
+        emoticonTokenArray.getNodeIds().mapTo(linkedSetOf()) {
+            emoticonTangoTrie.getLetterShortArray(it, emoticonSuccinctBitVectorTangoLBS)
+        }
+
+    fun getSymbolEmoticonCandidates(): List<Emoticon> = emoticonSurfaces.map { symbol ->
         Emoticon(
             symbol = symbol, category = symbol.toEmoticonCategory()
         )
+    }
+
+    // Some symbol surfaces are also ordinary words or emoji. Index the actual reading
+    // pairs on dictionary load, including replacements, outside the IME commit path.
+    @Volatile
+    internal var symbolReadings: Map<String, Set<String>> = emptyMap()
+        private set
+
+    private fun readSymbolReadings(): Map<String, Set<String>> {
+        val readings = mutableMapOf<String, MutableSet<String>>()
+        symbolYomiTrie.forEachPredictiveMatch(
+            "", Int.MAX_VALUE, symbolSuccinctBitVectorLBSYomi, symbolSuccinctBitVectorIsLeafYomi,
+        ) { reading, termId ->
+            symbolTokenArray.forEachDictionaryByYomiTermId(
+                termId, symbolSuccinctBitVectorTokenArray,
+            ) { _, _, nodeId ->
+                val surface = when (nodeId) {
+                    -2 -> reading
+                    -1 -> reading.hiraToKata()
+                    else -> symbolTangoTrie.getLetterShortArray(nodeId, symbolSuccinctBitVectorTangoLBS)
+                }
+                readings.getOrPut(surface) { mutableSetOf() }.add(reading)
+            }
+        }
+        return readings
     }
 
     fun getSymbolCandidates(): List<Symbol> {
@@ -5618,6 +5922,7 @@ class KanaKanjiEngine {
                     },
                     type = type,
                     length = yomi.length.toUByte(),
+                    yomi = yomi.takeIf { it.length > input.length },
                     score = entry.wordCost.toInt() + predictionConfig.completionPenalty(
                         inputLength = input.length,
                         readingLength = yomi.length,
@@ -5628,6 +5933,68 @@ class KanaKanjiEngine {
                     rightId = tokenArray.rightIds[entry.posTableIndex.toInt()]
                 ).withSymbolWidthType()
             }
+        }
+    }
+
+    private fun predictedClassifiedCandidatesFromDepth1(
+        input: String,
+        depth1NodePos: Int,
+        data: TripleDictionaryData,
+        predictionConfig: PredictionConfig,
+        categoryLabels: Set<DictionaryCategory>,
+    ): List<Candidate> {
+        val selected = ArrayList<Candidate>(4)
+        data.yomiTrie.forEachPredictiveMatchFromDepth1(
+            depth1NodePos = depth1NodePos,
+            prefix = input,
+            maxReadingLength = input.length + predictionConfig.normalizedLookaheadCharacterCount,
+            lbsIndex = data.succinctBitVectorLBSYomi,
+            leafIndex = data.succinctBitVectorIsLeafYomi,
+        ) { reading, termId ->
+            if (predictionConfig.acceptsJapaneseReading(input.length, reading.length)) {
+                val penalty = predictionConfig.completionPenalty(
+                    inputLength = input.length,
+                    readingLength = reading.length,
+                    penaltyPerCharacter = 1_500,
+                    longInputFlatPenalty = null,
+                )
+                data.tokenArray.forEachDictionaryByYomiTermId(termId, data.succinctBitVectorTokenArray) { pos, cost, node ->
+                    val score = cost.toInt() + penalty
+                    // Strict comparison retains the original stable sort's first-seen order on ties.
+                    var insertion = selected.size
+                    while (insertion > 0 && score < selected[insertion - 1].score) insertion--
+                    if (insertion < 4) {
+                        selected.add(insertion, Candidate(
+                            string = data.surfaceFor(node, reading),
+                            type = 9,
+                            yomi = reading,
+                            length = reading.length.toUByte(),
+                            score = score,
+                            leftId = data.tokenArray.leftIds[pos.toInt()],
+                            rightId = data.tokenArray.rightIds[pos.toInt()],
+                            dictionaryCategories = categoryLabels,
+                        ))
+                        if (selected.size > 4) selected.removeAt(4)
+                    }
+                }
+            }
+        }
+        return selected
+    }
+
+    internal fun getClassifiedCandidatesBruteForceForTesting(
+        input: String,
+        categories: Set<DictionaryCategory>,
+        predictionConfig: PredictionConfig,
+    ): List<Candidate> {
+        if (input.isEmpty() || !predictionConfig.japanesePredictionEnabled || !predictionConfig.externalMozcEnabled ||
+            input.length < predictionConfig.normalizedMinimumInputLength) return emptyList()
+        if (input.length > PredictionConfig.MAX_PREDICTION_INPUT_LENGTH) return emptyList()
+        return activeClassifiedDictionaries(categories).flatMap { (category, data) ->
+            predictedClassifiedCandidates(input, data, predictionConfig)
+                .map { it.copy(dictionaryCategories = setOf(category)) }
+        }.groupBy { it.copy(dictionaryCategories = emptySet()) }.map { (_, candidates) ->
+            candidates.first().copy(dictionaryCategories = candidates.flatMap { it.dictionaryCategories }.toSet())
         }
     }
 
@@ -5829,6 +6196,46 @@ class KanaKanjiEngine {
             .filter { it.length > input.length }
     }
 
+    private fun buildSystemYomiPartCandidates(
+        input: String,
+        yomiPartOfDeferred: List<String>,
+    ): List<Candidate> = yomiPartOfDeferred.flatMap { yomi ->
+        val termId = systemYomiTrie.getTermId(
+            systemYomiTrie.getNodeIndex(
+                yomi,
+                systemSuccinctBitVectorLBSYomi,
+            ),
+            systemSuccinctBitVectorIsLeafYomi,
+        )
+        systemTokenArray.getListDictionaryByYomiTermId(
+            termId,
+            succinctBitVector = systemSuccinctBitVectorTokenArray,
+        ).mapNotNull { token ->
+            val pos = token.posTableIndex.toInt()
+            val leftId = systemTokenArray.leftIds[pos]
+            val rightId = systemTokenArray.rightIds[pos]
+            val surface = when (token.nodeId) {
+                -2 -> yomi
+                -1 -> yomi.hiraToKata()
+                else -> systemTangoTrie.getLetter(
+                    token.nodeId,
+                    systemSuccinctBitVectorTangoLBS,
+                )
+            }
+            if (GraphBuilder.isTruncatedPos1924NoFragment(leftId, rightId, surface, yomi)) {
+                return@mapNotNull null
+            }
+            Candidate(
+                string = surface,
+                type = if (yomi.length == input.length) 2 else 5,
+                length = yomi.length.toUByte(),
+                score = token.wordCost.toInt(),
+                leftId = leftId,
+                rightId = rightId,
+            )
+        }
+    }
+
     private fun buildPredictiveCandidatesIncludingSystemUser(
         input: String,
         predictionConfig: PredictionConfig,
@@ -5852,19 +6259,55 @@ class KanaKanjiEngine {
         return yomiTrie.predictiveSearch(input, succinctBitVector, maxReadingLength)
     }
 
-    private fun getClassifiedCandidates(
+    @JvmName("getClassifiedCandidates")
+    internal fun getClassifiedCandidates(
         input: String,
         categories: Set<DictionaryCategory>,
         predictionConfig: PredictionConfig,
     ): List<Candidate> {
-        if (!predictionConfig.japanesePredictionEnabled || !predictionConfig.externalMozcEnabled ||
-            input.length < predictionConfig.normalizedMinimumInputLength) return emptyList()
-        if (input.length > PredictionConfig.MAX_PREDICTION_INPUT_LENGTH) return emptyList()
-        return activeClassifiedDictionaries(categories).flatMap { (category, data) ->
-            predictedClassifiedCandidates(input, data, predictionConfig)
-                .map { it.copy(dictionaryCategories = setOf(category)) }
-        }.groupBy { it.copy(dictionaryCategories = emptySet()) }.map { (_, candidates) ->
-            candidates.first().copy(dictionaryCategories = candidates.flatMap { it.dictionaryCategories }.toSet())
+        if (input.isEmpty() ||
+            !predictionConfig.japanesePredictionEnabled ||
+            !predictionConfig.externalMozcEnabled ||
+            input.length < predictionConfig.normalizedMinimumInputLength ||
+            input.length > PredictionConfig.MAX_PREDICTION_INPUT_LENGTH
+        ) return emptyList()
+        val snapshot = activeClassifiedSnapshot(categories)
+        val index = snapshot.index
+            ?: return getClassifiedCandidatesBruteForceForTesting(input, categories, predictionConfig)
+        val bucket = index.bucketFor(input[0]) ?: return emptyList()
+        val hasTwoChars = input.length >= 2
+        val h1 = if (hasTwoChars) ClassifiedDictionarySearchIndex.bloomHash1(input[0], input[1]) else 0
+        val h2 = if (hasTwoChars) ClassifiedDictionarySearchIndex.bloomHash2(input[0], input[1]) else 0
+        val w1 = h1 ushr 6
+        val m1 = 1L shl (h1 and 63)
+        val w2 = h2 ushr 6
+        val m2 = 1L shl (h2 and 63)
+        val raw = ArrayList<Candidate>()
+        var k = 0
+        while (k < bucket.size) {
+            val entry = index.entries[bucket[k]]
+            val depth1NodePos = bucket[k + 1]
+            k += ClassifiedDictionarySearchIndex.BUCKET_STRIDE
+            if (hasTwoChars && !entry.mayHavePrefix2(w1, m1, w2, m2)) continue
+            val predicted = predictedClassifiedCandidatesFromDepth1(
+                input = input,
+                depth1NodePos = depth1NodePos,
+                data = entry.data,
+                predictionConfig = predictionConfig,
+                categoryLabels = entry.categoryLabels,
+            )
+            if (predicted.isNotEmpty()) {
+                raw.addAll(predicted)
+            }
+        }
+        if (raw.isEmpty()) return emptyList()
+        if (raw.size == 1) return raw
+        return raw.groupBy { it.copy(dictionaryCategories = emptySet()) }.map { (_, candidates) ->
+            if (candidates.size == 1) {
+                candidates[0]
+            } else {
+                candidates[0].copy(dictionaryCategories = candidates.flatMap { it.dictionaryCategories }.toSet())
+            }
         }
     }
 

@@ -246,8 +246,6 @@ import com.kazumaproject.markdownhelperkeyboard.clipboard_history.database.Clipb
 import com.kazumaproject.markdownhelperkeyboard.clipboard_history.database.ItemType
 import com.kazumaproject.markdownhelperkeyboard.converter.candidate.BunsetsuCandidateResult
 import com.kazumaproject.markdownhelperkeyboard.converter.candidate.CANDIDATE_TYPE_ERA
-import com.kazumaproject.markdownhelperkeyboard.converter.candidate.CANDIDATE_TYPE_FULL_WIDTH_SYMBOL
-import com.kazumaproject.markdownhelperkeyboard.converter.candidate.CANDIDATE_TYPE_HALF_WIDTH_SYMBOL
 import com.kazumaproject.markdownhelperkeyboard.converter.candidate.CANDIDATE_TYPE_CALCULATION
 import com.kazumaproject.markdownhelperkeyboard.converter.candidate.CANDIDATE_TYPE_FORMULA_TEX
 import com.kazumaproject.markdownhelperkeyboard.converter.candidate.CANDIDATE_TYPE_FORMULA_UNICODE
@@ -367,6 +365,8 @@ import com.kazumaproject.markdownhelperkeyboard.ime_service.extensions.getLastCh
 import com.kazumaproject.markdownhelperkeyboard.ime_service.extensions.getQWERTYReturnTextInEn
 import com.kazumaproject.markdownhelperkeyboard.ime_service.extensions.getQWERTYReturnTextInJp
 import com.kazumaproject.markdownhelperkeyboard.ime_service.extensions.isAllEnglishLetters
+import com.kazumaproject.markdownhelperkeyboard.ime_service.extensions.isAllHalfWidthAscii
+import com.kazumaproject.markdownhelperkeyboard.ime_service.extensions.toFullWidth
 import com.kazumaproject.markdownhelperkeyboard.ime_service.extensions.isAllHiraganaWithSymbols
 import com.kazumaproject.markdownhelperkeyboard.ime_service.extensions.isPassword
 import com.kazumaproject.markdownhelperkeyboard.ime_service.feedback.VibrationFeedbackMoment
@@ -427,8 +427,14 @@ import com.kazumaproject.markdownhelperkeyboard.ime_service.state.InputTypeForIM
 import com.kazumaproject.markdownhelperkeyboard.ime_service.state.KeyboardType
 import com.kazumaproject.markdownhelperkeyboard.converter.candidate.BigramContextReranker
 import com.kazumaproject.markdownhelperkeyboard.ime_service.candidate.PersonalCandidateMerger
+import com.kazumaproject.markdownhelperkeyboard.learning.LearningEligibilityPolicy
+import com.kazumaproject.markdownhelperkeyboard.learning.LearningStrength
+import com.kazumaproject.markdownhelperkeyboard.learning.SpecialCandidateKind
+import com.kazumaproject.markdownhelperkeyboard.learning.database.LearningScorePolicy
+import com.kazumaproject.markdownhelperkeyboard.learning.learningReading
 import com.kazumaproject.markdownhelperkeyboard.learning.session.ConversionLearningSession
 import com.kazumaproject.markdownhelperkeyboard.learning.session.LastLearnedCommitGuard
+import com.kazumaproject.markdownhelperkeyboard.learning.session.LearnedCandidateRejectionDetector
 import com.kazumaproject.markdownhelperkeyboard.learning.session.LearningFragment
 import com.kazumaproject.markdownhelperkeyboard.ng_word.NgWordMatcher
 import com.kazumaproject.markdownhelperkeyboard.ng_word.database.NgWord
@@ -510,6 +516,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -1110,10 +1117,65 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
     )
     private lateinit var runtimeInputSharedPreferences: SharedPreferences
     private var runtimeInputPreferenceListenerRegistered = false
+    private val imePreferenceChangeVersion = AtomicLong(1L)
+
+    private data class AppliedStartInputPrefsKey(
+        val prefVersion: Long,
+        val dictRevision: Long,
+        val nightMode: Int,
+        val mainRootHash: Int,
+        val floatingRootHash: Int,
+        val floatingCandidateSurfaceActive: Boolean,
+        val inMemoryFloatingMode: Boolean?,
+        val keyboardTrialTarget: Any?,
+    )
+
+    private data class AppliedMainListenersKey(
+        val rootHash: Int,
+        val prefVersion: Long,
+        val nightMode: Int,
+    )
+
+    private data class AppliedInputViewSetupKey(
+        val prefVersion: Long,
+        val dictRevision: Long,
+        val nightMode: Int,
+        val orientation: Int,
+        val isFloating: Boolean,
+        val hasPhysicalKeyboard: Boolean,
+        val mainRootHash: Int,
+        val inputModeName: String,
+        val keyboardType: KeyboardType?,
+        val qwertyMode: TenKeyQWERTYMode,
+        val showQwertySwitchNumberKey: Boolean,
+        val qwertyGlideEnabled: Boolean,
+    )
+
+    private var cachedStartInputPreferences: ImePreferencesSnapshot? = null
+    private var lastAppliedStartInputPrefsKey: AppliedStartInputPrefsKey? = null
+    private var lastAppliedInputViewSetupKey: AppliedInputViewSetupKey? = null
+    private var lastBoundMainListenersKey: AppliedMainListenersKey? = null
+
+    private class PrelaunchedCoreQuery(
+        val cancelRevision: Long,
+        val input: String,
+        val mode: CandidateQueryMode,
+        val learnRepository: LearnRepository?,
+        val deferred: Deferred<KanaKanjiQueryResult>,
+    )
+
+    private val prelaunchedCoreQuery = AtomicReference<PrelaunchedCoreQuery?>(null)
+
+    private fun cancelPrelaunchedCoreQuery() {
+        prelaunchedCoreQuery.getAndSet(null)?.deferred?.cancel()
+    }
     private val runtimeInputPreferenceKeys = setOf(
         AppPreference.LIVE_CONVERSION_CANDIDATE_YOMI_SIZE_KEY,
         AppPreference.INLINE_SUGGESTION_ENABLED_KEY,
         AppPreference.STABILIZE_CANDIDATE_STRIP_HEIGHT_KEY,
+        AppPreference.CANDIDATE_FULLSCREEN_BUTTON_VISIBILITY_KEY,
+        AppPreference.ZERO_QUERY_DISPLAY_AS_NORMAL_CANDIDATE_KEY,
+        AppPreference.ZERO_QUERY_TOGGLE_VISIBILITY_KEY,
         AppPreference.FLICK_SENSITIVITY_KEY,
         AppPreference.FLICK_THRESHOLD_SHAPE_KEY,
         AppPreference.TFBI_DIAGONAL_RECOGNITION_MODE_KEY,
@@ -1159,11 +1221,12 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
     )
     private val runtimeInputPreferenceListener =
         SharedPreferences.OnSharedPreferenceChangeListener { preferences, key ->
+            imePreferenceChangeVersion.incrementAndGet()
             runOnMainThread { invalidateSmallTsu() }
             if (key == null || key.startsWith("input_character_pop_")) {
                 runOnMainThread {
                     val enabled = appPreference.input_character_pop_animation_preference
-                    (listOfNotNull(mainLayoutBinding?.customLayoutDefault,
+                    (listOfNotNull(mainLayoutBinding?.customLayoutDefaultOrNull,
                         floatingKeyboardBinding?.customLayoutFloating) +
                         splitInputs.values.map { it.binding.customLayoutFloating }).distinct().forEach {
                         it.setInputCharacterPopSettings(appPreference.inputCharacterPopSettings)
@@ -1178,7 +1241,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                 runOnMainThread {
                     val styles = currentCustomQwertyPopupViewStyleSet()
                     val showPreview = appPreference.custom_keyboard_show_key_preview
-                    listOfNotNull(mainLayoutBinding?.customLayoutDefault,
+                    listOfNotNull(mainLayoutBinding?.customLayoutDefaultOrNull,
                         floatingKeyboardBinding?.customLayoutFloating).forEach {
                         it.setQwertyPopupSettings(showPreview, styles)
                     }
@@ -1187,12 +1250,21 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                     }
                 }
             }
-            if (key == null || key == AppPreference.TENKEY_SPECIAL_KEY_LABEL_SCALE_KEY) {
+            if (key == null || appPreference.isTenkeySpecialKeyLabelScaleKey(key)) {
                 runOnMainThread {
-                    val scale = appPreference.tenkey_special_key_label_scale_percent
-                    mainLayoutBinding?.keyboardView?.setSpecialKeyLabelScalePercent(scale)
-                    floatingKeyboardBinding?.keyboardViewFloating?.setSpecialKeyLabelScalePercent(scale)
-                    splitInputs.values.forEach { it.binding.keyboardViewFloating.setSpecialKeyLabelScalePercent(scale) }
+                    val scales = appPreference.tenkeySpecialKeyLabelScales
+                    mainLayoutBinding?.keyboardViewOrNull?.setSpecialKeyLabelScales(scales)
+                    floatingKeyboardBinding?.keyboardViewFloating?.setSpecialKeyLabelScales(scales)
+                    savedSingleFloatingBinding?.keyboardViewFloating?.setSpecialKeyLabelScales(scales)
+                    splitInputs.values.forEach { it.binding.keyboardViewFloating.setSpecialKeyLabelScales(scales) }
+                }
+            }
+            if (key == null || appPreference.isTenkeyLetterSizeKey(key)) {
+                runOnMainThread {
+                    mainLayoutBinding?.keyboardViewOrNull?.let(ModeKeySizing::applyTenkeyLetterSizes)
+                    floatingKeyboardBinding?.keyboardViewFloating?.let(ModeKeySizing::applyTenkeyLetterSizes)
+                    savedSingleFloatingBinding?.keyboardViewFloating?.let(ModeKeySizing::applyTenkeyLetterSizes)
+                    splitInputs.values.forEach { ModeKeySizing.applyTenkeyLetterSizes(it.binding.keyboardViewFloating) }
                 }
             }
             if (key == null || KeyboardSurfaceSizePreferences.isLegacySizeKey(key)) {
@@ -1250,7 +1322,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             if (key == null || key.startsWith(com.kazumaproject.markdownhelperkeyboard.sumire_popup.FreeFlickPreferences.PREFIX) ||
                 key == com.kazumaproject.markdownhelperkeyboard.sumire_popup.FreeFlickPreferences.CUSTOM_TAP_SIZE) {
                 runOnMainThread {
-                    (listOfNotNull(mainLayoutBinding?.customLayoutDefault, floatingKeyboardBinding?.customLayoutFloating) +
+                    (listOfNotNull(mainLayoutBinding?.customLayoutDefaultOrNull, floatingKeyboardBinding?.customLayoutFloating) +
                         splitInputs.values.map { it.binding.customLayoutFloating }).forEach(::applyFreeFlickOptions)
                 }
             }
@@ -1491,16 +1563,22 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             suggestionsSuppressed = suppressSuggestions
         )
 
+        val previousContent = currentCandidateStripContent
         val content = resolveCandidateStripContent(
             candidates = currentCandidateStripCandidates,
             candidatesShown = effectiveCandidatesShown,
-            includeZeroQuery = true
+            includeZeroQuery = true,
+            includeZeroQueryToggle = suggestionViewStatus.value,
         )
+        if (content is CandidateStripContent.ZeroQuerySuggestions) {
+            zeroQueryVisible = true
+        }
         val fullContent = resolveCandidateStripContent(
             candidates = currentCandidateStripFullCandidates,
             candidatesShown = effectiveCandidatesShown,
-            includeZeroQuery = false,
+            includeZeroQuery = zeroQueryDisplayAsNormalCandidate,
             includeInlineSuggestionToggle = false,
+            includeZeroQueryToggle = false,
         )
         keyboardTrialTarget?.let { target ->
             if (content is CandidateStripContent.Candidates)
@@ -1536,7 +1614,95 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             content = content
         )
         applyCandidateStripPresentation(presentation)
+        syncNormalZeroQueryCandidateChrome(
+            previousContent = previousContent,
+            currentContent = content,
+            effectiveCandidatesShown = effectiveCandidatesShown,
+        )
         fever.candidatesShown(content is CandidateStripContent.Candidates && content.candidates.isNotEmpty())
+    }
+
+    private fun isNormalZeroQueryCandidatesShown(
+        content: CandidateStripContent = currentCandidateStripContent,
+    ): Boolean =
+        content is CandidateStripContent.ZeroQuerySuggestions &&
+            content.useNormalCandidateStyle &&
+            content.candidates.isNotEmpty()
+
+    private fun syncNormalZeroQueryCandidateChrome(
+        previousContent: CandidateStripContent,
+        currentContent: CandidateStripContent,
+        effectiveCandidatesShown: Boolean,
+    ) {
+        val wasNormalZeroQuery = isNormalZeroQueryCandidatesShown(previousContent)
+        val isNormalZeroQuery = isNormalZeroQueryCandidatesShown(currentContent)
+        if (wasNormalZeroQuery == isNormalZeroQuery) {
+            // Leaving the temporary toolbar also ends the active-height reservation.
+            if (CandidateStripLayoutPolicy.usesNormalZeroQueryHeight(previousContent) !=
+                CandidateStripLayoutPolicy.usesNormalZeroQueryHeight(currentContent)
+            ) {
+                refreshZeroQueryLayout()
+            }
+            return
+        }
+
+        if (!isNormalZeroQuery && !_suggestionViewStatus.value &&
+            currentContent !is CandidateStripContent.Candidates
+        ) {
+            _suggestionViewStatus.value = true
+        }
+
+        val softwareKeyboardVisible = physicalKeyboardEnable.replayCache.firstOrNull() != true
+        if (isNormalZeroQuery) {
+            if (!suppressSuggestions && softwareKeyboardVisible && !floatingCandidateSurfaceActive) {
+                if (isKeyboardFloatingMode == true) {
+                    floatingKeyboardBinding?.let { binding ->
+                        animateSuggestionImageViewVisibility(binding.suggestionVisibility, true)
+                    }
+                } else {
+                    mainLayoutBinding?.let { binding ->
+                        val normalKeyboardSurfaceVisible =
+                            binding.keyboardViewOrNull?.isVisible == true ||
+                                binding.morseViewOrNull?.isVisible == true ||
+                                binding.gojuonViewOrNull?.isVisible == true ||
+                                binding.qwertyViewOrNull?.isVisible == true ||
+                                binding.customLayoutDefaultOrNull?.isVisible == true
+                        if (normalKeyboardSurfaceVisible) {
+                            animateSuggestionImageViewVisibility(binding.suggestionVisibility, true)
+                        }
+                    }
+                }
+            }
+        } else if (!effectiveCandidatesShown && currentContent !is CandidateStripContent.Candidates) {
+            if (isKeyboardFloatingMode == true) {
+                floatingKeyboardBinding?.let { binding ->
+                    animateSuggestionImageViewVisibility(binding.suggestionVisibility, false)
+                }
+            } else {
+                mainLayoutBinding?.let { binding ->
+                    animateSuggestionImageViewVisibility(binding.suggestionVisibility, false)
+                }
+            }
+        }
+
+        refreshZeroQueryLayout()
+    }
+
+    private fun refreshZeroQueryLayout() {
+        if (isKeyboardFloatingMode != true && !floatingCandidateSurfaceActive &&
+            !keyboardSymbolViewState.value.isShown
+        ) {
+            mainLayoutBinding?.let { binding ->
+                if ((binding.keyboardViewOrNull?.visibility ?: View.GONE) != View.GONE ||
+                    (binding.morseViewOrNull?.visibility ?: View.GONE) != View.GONE ||
+                    (binding.gojuonViewOrNull?.visibility ?: View.GONE) != View.GONE ||
+                    (binding.qwertyViewOrNull?.visibility ?: View.GONE) != View.GONE ||
+                    (binding.customLayoutDefaultOrNull?.visibility ?: View.GONE) != View.GONE
+                ) {
+                    updateKeyboardLayout(binding)
+                }
+            }
+        }
     }
 
     private fun isFullCandidateViewVisible(): Boolean {
@@ -1552,11 +1718,13 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         candidatesShown: Boolean,
         includeZeroQuery: Boolean,
         includeInlineSuggestionToggle: Boolean = true,
+        includeZeroQueryToggle: Boolean = true,
     ): CandidateStripContent {
         val state = buildCandidateStripInputState(
             candidates = candidates,
             candidatesShown = candidatesShown,
             includeZeroQuery = includeZeroQuery,
+            includeZeroQueryToggle = includeZeroQueryToggle,
         )
         return CandidateStripContentResolver.resolve(
             if (includeInlineSuggestionToggle) {
@@ -1596,7 +1764,8 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
     private fun buildCandidateStripInputState(
         candidates: List<Candidate>,
         candidatesShown: Boolean,
-        includeZeroQuery: Boolean
+        includeZeroQuery: Boolean,
+        includeZeroQueryToggle: Boolean = true,
     ): CandidateStripInputState {
         val clipboardPreview = resolveClipboardPreviewSnapshot()
         val shouldSuppressClipboardPreviewForSelectedText =
@@ -1610,6 +1779,9 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             zeroQueryVisible = zeroQueryVisible,
             zeroQueryCandidates = zeroQueryCandidates,
             includeZeroQuery = includeZeroQuery,
+            zeroQueryDisplayAsNormalCandidate = zeroQueryDisplayAsNormalCandidate,
+            zeroQueryToggleEnabled = zeroQueryToggleEnabled,
+            includeZeroQueryToggle = includeZeroQueryToggle,
             inputStringEmpty = inputString.value.isEmpty(),
             tailEmpty = stringInTail.get().isEmpty(),
             candidatesShown = candidatesShown,
@@ -1735,13 +1907,26 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         clearZeroQueryAllState(refresh = true)
     }
 
+    private fun updateZeroQueryDisplayPreferences(normalStyle: Boolean, toggleEnabled: Boolean): Boolean {
+        val changed = zeroQueryDisplayAsNormalCandidate != normalStyle || zeroQueryToggleEnabled != toggleEnabled
+        zeroQueryDisplayAsNormalCandidate = normalStyle
+        zeroQueryToggleEnabled = toggleEnabled
+        return changed
+    }
+
     private fun toggleZeroQueryVisibility() {
         if (zeroQueryCandidates.isEmpty()) {
             clearZeroQueryAllState(refresh = true)
             return
         }
 
-        zeroQueryVisible = !zeroQueryVisible
+        // Ignore taps from a recycled button after the strip changes or expands.
+        if (!suggestionViewStatus.value) return
+        zeroQueryVisible = when (val content = currentCandidateStripContent) {
+            is CandidateStripContent.ZeroQuerySuggestions -> if (content.showToggle) false else return
+            is CandidateStripContent.EmptyState -> if (content.showZeroQueryToggle) true else return
+            else -> return
+        }
         zeroQuerySelectionUpdateSuppressCount = 0
         refreshCandidateStripContent(candidatesShown = false)
     }
@@ -1821,6 +2006,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         val connection = currentInputConnection ?: return
         val ngWords = if (isNgWordEnable == true) ngWordsList.value else emptyList()
         val allowLearnedBigram = learnedRepositoryForSuggestion() != null
+        val activeLearningStrength = learningStrength
         // The editor can report the commit before the lookup returns.
         zeroQuerySelectionUpdateSuppressCount = 1
         zeroQueryLookupJob = scope.launch {
@@ -1829,6 +2015,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                     zeroQueryLookupUseCase.lookup(
                         key = key,
                         allowLearnedBigram = allowLearnedBigram,
+                        learningStrength = activeLearningStrength,
                     ).filterNot { candidate ->
                         NgWordMatcher.matchesAny(key, candidate.string, ngWords)
                     }
@@ -1951,14 +2138,8 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             val composingCandidate = zenzState?.candidate?.takeIf {
                 canUseZenzFloatingPanel() && shouldApplyZenzLiveResultToComposingText(zenzState, it)
             } ?: candidate
-            if (
-                composingCandidate != null &&
-                composingCandidate.type != CANDIDATE_TYPE_TEXT_MACRO &&
-                composingCandidate.type != CANDIDATE_TYPE_FORMULA_UNICODE &&
-                composingCandidate.type != CANDIDATE_TYPE_FORMULA_TEX &&
-                composingCandidate.presentation == null
-            ) {
-                applyFirstSuggestion(composingCandidate)
+            if (canApplyLiveConversionCandidate(composingCandidate)) {
+                applyFirstSuggestion(composingCandidate!!)
             } else {
                 applyRawComposingFallback(insertString)
             }
@@ -2073,7 +2254,10 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
     private var selectionActionSession: SelectionActionSession? = null
     @Volatile
     private var flickTypoCorrectorInstance: KanaTypoCorrector? = null
+    @Volatile
+    private var candidateRerankerInitialized: Boolean = false
     private val candidateReranker: CandidateReranker by lazy {
+        candidateRerankerInitialized = true
         CandidateRerankerProvider.create(applicationContext)
     }
     @Volatile
@@ -2081,7 +2265,12 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
     @Volatile
     private var latestChunkLattice: ChunkLattice? = null
     private val kanaTypoCorrectorLock = Any()
+    @Volatile
     private var idleMemoryReleaseJob: Job? = null
+    @Volatile
+    private var idlePrewarmJob: Job? = null
+    @Volatile
+    private var flickTypoPrewarmJob: Job? = null
     private var kanaTypoJob: Job? = null
     private val kanaTypoRequestId = AtomicLong(0L)
     private val kanaTypoCacheLock = Any()
@@ -2400,11 +2589,14 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
     private var isOmissionSearchEnable: Boolean? = false
     private var delayTime: Int? = 1000
     private var isLearnDictionaryMode: Boolean? = false
+    private var learningStrength: LearningStrength = LearningStrength.DEFAULT_FRESH_INSTALL
     private var isUserDictionaryEnable: Boolean? = false
     private var isUserTemplateEnable: Boolean? = false
     private var isTextMacroCandidateEnable: Boolean = true
     private var suppressHentaiganaCandidates: Boolean = false
     private var zeroQuerySuggestionPreference: Boolean = false
+    private var zeroQueryDisplayAsNormalCandidate: Boolean = true
+    private var zeroQueryToggleEnabled: Boolean = true
     private var hankakuPreference: Boolean? = false
     private var customDirectModeSpaceHankakuPreference: Boolean = true
     private var isLiveConversionEnable: Boolean? = false
@@ -2438,7 +2630,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
     private var qwertyRomajiHankakuSymbolPreference: Boolean? = false
     private var qwertyShowPopupWindowPreference: Boolean? = true
     private var qwertyGlideInputPreference: Boolean = true
-    private var qwertyRomajiGlideInputPreference: Boolean = true
+    private var qwertyRomajiGlideInputPreference: Boolean = false
     private var qwertyRomajiGlideDeleteByWordPreference: Boolean = true
     private var qwertyGlideTrailFadeMsPreference: Int = 280
     private var qwertyGlideTrailWidthDpPreference: Float = 7.5f
@@ -2644,9 +2836,9 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
     private var enableZenzRightContextPreference: Boolean? = false
 
     private var learnFirstCandidateDictionaryPreference: Boolean? = false
-    private var learnDictionaryAllowMixedSymbolsNumbersPreference: Boolean = true
+    private var learningEligibilityPolicy = LearningEligibilityPolicy()
     private var enablePredictionSearchLearnDictionaryPreference: Boolean? = false
-    private var learnPredictionPreference: Int? = 4
+    private var learnPredictionPreference = AppPreference.DEFAULT_LEARN_PREDICTION_START
     private var userDictionaryPredictionCandidateLimit: Int = 4
     private var learnDictionaryPredictionCandidateLimit: Int = 4
     private val conversionLearningSession = ConversionLearningSession()
@@ -2681,6 +2873,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
     private var dockedCandidateContainerActive = false
     private var dockedCandidateHeightStabilized = false
     private var stabilizeCandidateStripHeightPreference = false
+    private var candidateFullscreenButtonVisibility = true
 
     private var isSpaceKeyLongPressed = false
     private var suppressSpaceConvertTapUntilUptimeMillis = 0L
@@ -2728,13 +2921,6 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         get() = KeyboardFontGlyphDrawable.create(
             applicationContext,
             com.kazumaproject.core.R.drawable.henkan,
-            KeyboardFontApplicator.processSnapshot,
-        )
-
-    private val cachedNumberDrawable: Drawable?
-        get() = KeyboardFontGlyphDrawable.create(
-            applicationContext,
-            com.kazumaproject.core.R.drawable.number_small,
             KeyboardFontApplicator.processSnapshot,
         )
 
@@ -3716,23 +3902,142 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         kanaKanjiEngineLoadJob = ioScope.launch {
             val startedAt = System.nanoTime()
             try {
+                if (::dictionaryBinaryReader.isInitialized) {
+                    val systemNgramEnabled = PreferenceManager.getDefaultSharedPreferences(applicationContext)
+                        .getBoolean("system_ngram_dictionary_enable_preference", true)
+                    dictionaryBinaryReader.prewarmJapaneseCoreInputs(
+                        context = applicationContext,
+                        systemNgramEnabled = systemNgramEnabled,
+                    )
+                }
+                val revisionBeforeCore = if (::dictionaryOverrideStore.isInitialized) {
+                    dictionaryOverrideStore.currentRevision
+                } else {
+                    Long.MIN_VALUE
+                }
                 val engine = kanaKanjiEngineProvider.get()
+                var syncedRevision = Long.MIN_VALUE
+                var syncedEnglishReadingEnabled: Boolean? = null
+                var shouldMarkRevisionSynced = false
+                if (::dictionaryBinaryReader.isInitialized &&
+                    ::dictionaryOverrideStore.isInitialized &&
+                    ::dictionarySourceResolver.isInitialized
+                ) {
+                    val currentRevision = dictionaryOverrideStore.currentRevision
+                    val englishReadingEnabled =
+                        dictionarySourceResolver.resolveCategoryLoadState(
+                            DictionaryCategory.ENGLISH_READING
+                        ) != DictionaryCategoryLoadState.Disabled
+                    val engineAlreadyInitialized = engine.isInitialOptionalDictionaryStateLoaded()
+                    val engineRevision = engine.currentAppliedOverrideRevision()
+                    if (!engineAlreadyInitialized && currentRevision == revisionBeforeCore) {
+                        if (dictionaryBinaryReader.isBundledClassifiedCacheReadyForFastMmap()) {
+                            val ok = runCatching {
+                                engine.initializeOptionalDictionaryStateFromCurrentSources()
+                            }.onFailure {
+                                Timber.w(it, "Failed to load optional dictionaries during core startup")
+                            }.isSuccess
+                            if (ok) {
+                                syncedRevision = currentRevision
+                                syncedEnglishReadingEnabled = englishReadingEnabled
+                                shouldMarkRevisionSynced = true
+                            }
+                        } else {
+                            // Release build opened before post-update prewarm extracted the 16 MiB
+                            // classified pack: load only `english_reading` (already mapped inside
+                            // `system.compact.kdict`) now so first candidates are never blocked,
+                            // and let Stage 2 / `applyDictionaryOverrideRevisionIfNeeded()` finish
+                            // extracting and attaching classified categories off the critical path.
+                            runCatching {
+                                engine.initializeEnglishReadingStateFromCurrentSources()
+                            }.onFailure {
+                                Timber.w(it, "Failed to load english_reading during core startup")
+                            }
+                        }
+                    } else if (
+                        engineAlreadyInitialized &&
+                        engineRevision == currentRevision &&
+                        engine.isEnglishReadingDictionaryLoaded() == englishReadingEnabled
+                    ) {
+                        syncedRevision = currentRevision
+                        syncedEnglishReadingEnabled = englishReadingEnabled
+                        shouldMarkRevisionSynced = true
+                    } else {
+                        // Existing singleton engine has a stale revision (e.g. IME service recreated
+                        // after dictionary settings changed) or revision advanced mid-load: reapply
+                        // the full Japanese dictionary state before completing startup, and leave
+                        // `lastAppliedDictionaryOverrideRevision` unsynced so English overrides also
+                        // refresh if needed.
+                        runCatching {
+                            engine.applyDictionaryOverrideState(applicationContext)
+                        }.onFailure {
+                            Timber.w(it, "Failed to reapply dictionary overrides during core startup")
+                        }
+                    }
+                }
                 withContext(Dispatchers.Main.immediate) {
                     kanaKanjiEngine = engine
+                    if (shouldMarkRevisionSynced &&
+                        dictionaryOverrideStore.currentRevision == syncedRevision &&
+                        (dictionarySourceResolver.resolveCategoryLoadState(
+                            DictionaryCategory.ENGLISH_READING
+                        ) != DictionaryCategoryLoadState.Disabled) == syncedEnglishReadingEnabled
+                    ) {
+                        lastAppliedDictionaryOverrideRevision = syncedRevision
+                        lastAppliedEnglishReadingEnabled = syncedEnglishReadingEnabled
+                    }
                 }
                 kanaKanjiEngineReady.complete(engine)
-                runCatching { engine.prewarmNativeEngine() }
                 Timber.d(
                     "KanaKanjiEngine core dictionary load complete: " +
                         "elapsed_ms=${(System.nanoTime() - startedAt) / 1_000_000.0} " +
                         "thread=${Thread.currentThread().name}"
                 )
+                runPostCoreStartupWarmup(engine)
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (throwable: Throwable) {
                 Timber.e(throwable, "Failed to load core dictionaries asynchronously")
                 kanaKanjiEngineReady.completeExceptionally(throwable)
             }
+        }
+    }
+
+    /**
+     * Stage 2 startup warmup: runs strictly after [kanaKanjiEngineReady] completes so heavy
+     * auxiliary models (KanaTypo, Nazuna GGUF copy/load) never contend with first-candidate I/O.
+     */
+    private suspend fun runPostCoreStartupWarmup(engine: KanaKanjiEngine) {
+        runCatching { engine.prewarmNativeEngine() }
+        runCatching { LexicalEdgeScorerProvider.get(applicationContext).nativeHandle }
+        runCatching { userDictionaryRepository.warmConversionSnapshot() }
+        runCatching { userTemplateRepository.warmSnapshot() }
+        runCatching { textMacroRepository.warmEnabledByReadingSnapshot() }
+        runCatching { learnRepository.warmAllBucketsSnapshot() }
+        if (::dictionaryBinaryReader.isInitialized &&
+            ::dictionaryOverrideStore.isInitialized &&
+            ::dictionarySourceResolver.isInitialized &&
+            !engine.isInitialOptionalDictionaryStateLoaded() &&
+            dictionaryBinaryReader.hasEnabledOptionalBundledCategories()
+        ) {
+            withContext(Dispatchers.Main.immediate) {
+                applyDictionaryOverrideRevisionIfNeeded()
+            }
+        }
+        prepareEnglishDictionaryCacheInBackground()
+        if (CandidateRerankerProvider.isSupported && enableTypoCorrectionJapaneseFlickKeyboardPreference == true) {
+            try {
+                getOrCreateKanaTypoCorrector(KanaTypoMode.FLICK).prewarm()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+            }
+        }
+        if (CandidateRerankerProvider.isSupported && appPreference.enable_joint_ime_reranker_preference) {
+            runCatching { candidateReranker.syncEnabled(true) }
+        }
+        if (!isInputViewActive && !isInputViewShown) {
+            scheduleIdleMemoryRelease()
         }
     }
 
@@ -3745,29 +4050,41 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         null
     }
 
-    private fun prepareEnglishDictionaryCache(editorInfo: EditorInfo?) {
+    private fun prepareEnglishDictionaryCacheInBackground() {
         if (englishDictionaryCachePrepared ||
-            englishDictionaryCacheJob?.isActive == true || !predictionConfig.englishPredictionEnabled
+            englishDictionaryCacheJob?.isActive == true ||
+            !::dictionaryBinaryReader.isInitialized ||
+            appPreference.english_prediction_enable_preference == false
         ) return
-        if (BuildConfig.APP_EDITION == "full") {
-            if (qwertyMode.value != TenKeyQWERTYMode.TenKeyQWERTY || qwertyEnglishDirectInputPreference) return
-        } else if (BuildConfig.DIST_CHANNEL != "standard" ||
-            currentInputModeForSession != InputMode.ModeEnglish ||
-            isQwertyEnglishDirectInputForced()
-        ) return
-        val editor = editorInfo ?: return
-        if ((editor.inputType and InputType.TYPE_MASK_CLASS) != InputType.TYPE_CLASS_TEXT ||
-            getCurrentInputTypeForIME2(editor).isPassword()
-        ) return
-
-        englishDictionaryCacheJob = scope.launch {
+        englishDictionaryCacheJob = ioScope.launch {
             try {
-                englishDictionaryCachePrepared = withContext(Dispatchers.IO) {
-                    dictionaryBinaryReader.prepareBundledEnglishCache()
-                }
+                englishDictionaryCachePrepared = dictionaryBinaryReader.prepareBundledEnglishCache()
+            } catch (cancellation: CancellationException) {
+                throw cancellation
             } catch (error: IOException) {
                 Timber.d(error, "Bundled English cache preparation failed")
             }
+        }
+    }
+
+    private fun shouldWarmUpEnglishEngineForCurrentMode(editorInfo: EditorInfo?): Boolean {
+        val englishModeActive = currentInputModeForSession == InputMode.ModeEnglish ||
+            (qwertyMode.value == TenKeyQWERTYMode.TenKeyQWERTY &&
+                !currentQwertyRomajiModeForSession &&
+                currentInputModeForSession != InputMode.ModeNumber)
+        if (!englishModeActive || isQwertyEnglishDirectInputForced()) return false
+        val editor = editorInfo ?: return true
+        return (editor.inputType and InputType.TYPE_MASK_CLASS) == InputType.TYPE_CLASS_TEXT &&
+            !getCurrentInputTypeForIME2(editor).isPassword()
+    }
+
+    private fun warmUpEnglishEngineForCurrentMode(editorInfo: EditorInfo?) {
+        if (!shouldWarmUpEnglishEngineForCurrentMode(editorInfo)) return
+        prepareEnglishDictionaryCacheInBackground()
+        if (::englishEngine.isInitialized) {
+            englishEngine.warmUpDictionariesAsync(
+                includeGrammar = predictionConfig.englishPredictionEnabled,
+            )
         }
     }
 
@@ -3776,14 +4093,43 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         inputSessionId: Long,
     ) {
         kanaKanjiEngineActivationJob?.cancel()
-        kanaKanjiEngineActivationJob = scope.launch {
-            if (awaitKanaKanjiEngineOrNull() == null) return@launch
-            if (inputSessionId != flickPreviewEditorSessionId) return@launch
+        if (kanaKanjiEngineReady.isCompleted && ::kanaKanjiEngine.isInitialized) {
+            kanaKanjiEngineActivationJob = null
+            if (inputSessionId != flickPreviewEditorSessionId) return
             if (kanaKanjiConversionSession == null) {
-                startKanaKanjiConversionSession(preferences.conversionBackend)
+                startKanaKanjiConversionSession(
+                    backend = preferences.conversionBackend,
+                    preserveActiveInput = true,
+                )
             }
             initializeMozcDictionaries(preferences)
-            refreshCandidateStripContent()
+            if (inputString.value.isEmpty()) {
+                refreshCandidateStripContent()
+            }
+            return
+        }
+        kanaKanjiEngineActivationJob = ioScope.launch {
+            if (awaitKanaKanjiEngineOrNull() == null) return@launch
+            withContext(Dispatchers.Main.immediate) {
+                if (inputSessionId != flickPreviewEditorSessionId) return@withContext
+                if (kanaKanjiConversionSession == null) {
+                    startKanaKanjiConversionSession(
+                        backend = preferences.conversionBackend,
+                        preserveActiveInput = true,
+                    )
+                }
+                initializeMozcDictionaries(preferences)
+                val currentInput = inputString.value
+                if (currentInput.isEmpty()) {
+                    refreshCandidateStripContent()
+                } else if (
+                    isInputViewActive &&
+                    !suppressSuggestions &&
+                    candidateRefreshCoordinator.requests.value.flag == CandidateShowFlag.Idle
+                ) {
+                    requestCandidateRefresh(CandidateShowFlag.Updating, currentInput)
+                }
+            }
         }
     }
 
@@ -3827,19 +4173,25 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         )
         runtimeInputPreferenceListenerRegistered = true
         syncRuntimeInputPreferences()
-        startKanaKanjiEngineLoad()
-        ioScope.launch {
-            runCatching { LexicalEdgeScorerProvider.get(applicationContext).nativeHandle }
-            if (enableTypoCorrectionJapaneseFlickKeyboardPreference == true) {
-                runCatching { getOrCreateKanaTypoCorrector(KanaTypoMode.FLICK) }
-            }
-            if (CandidateRerankerProvider.isSupported && appPreference.enable_joint_ime_reranker_preference) {
-                runCatching { candidateReranker.syncEnabled(true) }
-            }
-            if (!isInputViewActive && !isInputViewShown) {
-                scheduleIdleMemoryRelease()
+        SystemNgramRuntime.setEnabledAsync(
+            this,
+            appPreference.system_ngram_dictionary_enable_preference,
+            ioScope,
+        )
+        if (::englishEngine.isInitialized) {
+            englishEngine.setInteractiveGrammarWarmupListener {
+                mainHandler.post {
+                    if (shouldRefreshCandidatesAfterEnglishGrammarWarmup(
+                            isInputViewActive = isInputViewActive,
+                            currentInput = inputString.value,
+                        )
+                    ) {
+                        requestCandidateRefresh(CandidateShowFlag.Updating)
+                    }
+                }
             }
         }
+        startKanaKanjiEngineLoad()
 
         if (AppVariantConfig.hasGemma) {
             scope.launch {
@@ -3928,7 +4280,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
 
             val tail = FloatingCandidateTailResolver.resolveTail(
                 originalInput = inputString.value,
-                selectedCandidateLength = suggestion.length.toInt()
+                selectedCandidateLength = suggestion.effectiveLength
             )
             val commitWord = suggestion.formulaFallbackText ?: suggestion.word
             stringInTail.set(tail)
@@ -4039,7 +4391,11 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             candidateSurfaceHost?.detach()
             candidateSurfaceHost = null
             suggestionAdapter?.setFloatingPanelWidth(0)
-            binding.suggestionVisibility.isVisible = (currentCandidateStripContent as? CandidateStripContent.Candidates)?.candidates?.isNotEmpty() == true
+            binding.suggestionVisibility.isVisible = CandidateFullscreenButtonPolicy.shouldShow(
+                buttonEnabled = candidateFullscreenButtonVisibility,
+                floatingCandidateSurfaceActive = false,
+                hasExpandableCandidates = hasExpandableCandidateStripContent(),
+            )
             binding.candidatesRowView.layoutManager = dockedFullCandidateLayoutManager ?: binding.candidatesRowView.layoutManager
             binding.candidatesRowView.recycledViewPool.clear()
             dockedFullCandidateLayoutManager = null
@@ -4066,7 +4422,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         refreshCandidateStripContent()
         if (target == null) {
             applyKeyboardContainerBackgrounds(binding)
-            applyKeyboardContainerTransparencyForVideo(binding, binding.keyboardBackgroundVideo.isVisible)
+            applyKeyboardContainerTransparencyForVideo(binding, binding.keyboardBackgroundVideoOrNull?.isVisible == true)
             applyCandidateAppearance()
         }
     }
@@ -4116,7 +4472,10 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         if (binding.suggestionRecyclerView.layoutParams.height != ViewGroup.LayoutParams.MATCH_PARENT) {
             binding.suggestionRecyclerView.layoutParams = binding.suggestionRecyclerView.layoutParams.apply { height = ViewGroup.LayoutParams.MATCH_PARENT }
         }
-        if (currentCandidateStripContent !is CandidateStripContent.Candidates && candidateSurfaceHost?.expanded == true) {
+        if (currentCandidateStripContent !is CandidateStripContent.Candidates &&
+            !isNormalZeroQueryCandidatesShown() &&
+            candidateSurfaceHost?.expanded == true
+        ) {
             _suggestionViewStatus.value = true
             candidateSurfaceHost?.setExpanded(false)
             binding.suggestionVisibility.setImageDrawable(cachedArrowDropDownDrawable)
@@ -4132,6 +4491,10 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
     private var cursorPreviewGesture: Pair<FlickPreviewSource, Long>? = null
     private var cursorNativeComposingRange: IntRange? = null
     private var cursorWrittenComposing: CursorComposingExpectation? = null
+    @Volatile
+    private var rerankerAnchorContext: Pair<String, String>? = null
+    private val rerankerRecentComposingLock = Any()
+    private val rerankerRecentComposing = ArrayDeque<String>(6)
     private data class LiveConversionDisplay(
         val reading: String,
         val text: String,
@@ -4349,6 +4712,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             backspaceHistoryCoordinator.cancel()
             resetSoftwareModifiers()
             resetCursorInputSession()
+        invalidateRerankerAnchorContext()
             keyboardPopupRequests.invalidate()
             // Undo entries contain editor text and must never cross input targets.
             deletedBuffer.clear()
@@ -4358,8 +4722,9 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         // Finish the old composition before changing targets; never transfer it to another field.
         flickInputPreviewCoordinator.cancel(restore = true)
         finishComposingText()
+        cancelPrelaunchedCoreQuery()
         candidateRequestTracker.invalidate()
-        candidateRefreshCoordinator.invalidate()
+        candidateRefreshCoordinator.invalidate { propagateCancelRevision(it.cancelRevision) }
         defaultInputFinalizeJob?.cancel()
         defaultInputFinalizeJob = null
         clearDirectCommitCompositionState("dictionary input target")
@@ -4630,6 +4995,9 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         stopSplitKeyboard()
         zenzFloatingWindow?.clear()
         composingGuide?.stop()
+        lastBoundMainListenersKey = null
+        lastAppliedInputViewSetupKey = null
+        lastAppliedStartInputPrefsKey = null
         Timber.d("onCreateInputView")
         // もしコンテナがすでに存在している場合、システムが再追加できるように
         // 古い親から切り離す。
@@ -4700,6 +5068,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         restoreFeverWindow()
         floatingCursor?.stop()
         resetCursorInputSession()
+        invalidateRerankerAnchorContext()
         cursorInputTracking = cursorSettings.enabled
         cursorNativeSelectionStart = attribute?.initialSelStart ?: -1
         cursorNativeSelectionEnd = attribute?.initialSelEnd ?: -1
@@ -4709,6 +5078,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         composingGuide?.stop()
         super.onStartInput(attribute, restarting)
         resetCustomToggleState()
+        deferredLiveComposingInput = null
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             inlineAutofillController?.startInputSession()
         }
@@ -4731,15 +5101,46 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         physicalKeyboardPopupPositions.reset()
         modeSwitchAwaitingCursorPosition = false
         _suggestionViewStatus.update { true }
-        val preferences = ImePreferencesSnapshot.from(
-            appPreference = appPreference,
-            dictionarySourceResolver = dictionarySourceResolver,
-            customThemeCandidateItemPressedBgColorDefault = ContextCompat.getColor(
-                this,
-                com.kazumaproject.core.R.color.qwety_key_bg_color
-            )
+        val startInputPrefsKey = AppliedStartInputPrefsKey(
+            prefVersion = imePreferenceChangeVersion.get(),
+            dictRevision = dictionaryOverrideStore.currentRevision,
+            nightMode = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK,
+            mainRootHash = mainLayoutBinding?.root?.let(System::identityHashCode) ?: 0,
+            floatingRootHash = floatingKeyboardBinding?.root?.let(System::identityHashCode) ?: 0,
+            floatingCandidateSurfaceActive = floatingCandidateSurfaceActive,
+            inMemoryFloatingMode = isKeyboardFloatingMode,
+            keyboardTrialTarget = keyboardTrialTarget,
         )
-        applyImePreferences(preferences)
+        val cachedPrefs = cachedStartInputPreferences
+        val floatingDriftedFromPrefs =
+            splitController == null &&
+                splitLoadingJob?.isActive != true &&
+                cachedPrefs != null &&
+                isKeyboardFloatingMode != cachedPrefs.isKeyboardFloatingMode
+        val prefsReapplied: Boolean
+        val preferences = if (lastAppliedStartInputPrefsKey == startInputPrefsKey &&
+            cachedPrefs != null &&
+            !floatingDriftedFromPrefs
+        ) {
+            prefsReapplied = false
+            cachedPrefs
+        } else {
+            prefsReapplied = true
+            val fresh = ImePreferencesSnapshot.from(
+                appPreference = appPreference,
+                dictionarySourceResolver = dictionarySourceResolver,
+                customThemeCandidateItemPressedBgColorDefault = ContextCompat.getColor(
+                    this,
+                    com.kazumaproject.core.R.color.qwety_key_bg_color
+                )
+            )
+            applyImePreferences(fresh)
+            cachedStartInputPreferences = fresh
+            lastAppliedStartInputPrefsKey = startInputPrefsKey.copy(
+                inMemoryFloatingMode = isKeyboardFloatingMode,
+            )
+            fresh
+        }
         conversionBackend = preferences.conversionBackend
         replaceKanaKanjiConversionSession(null)
         editorMutationRevision.restart()
@@ -4747,15 +5148,18 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             backend = preferences.conversionBackend,
             editorMutationRevision = editorMutationRevision.current(),
         )
-        candidateRefreshCoordinator.restart()
+        cancelPrelaunchedCoreQuery()
+        candidateRefreshCoordinator.restart { propagateCancelRevision(it.cancelRevision) }
         activateKanaKanjiEngineWhenReady(
             preferences = preferences,
             inputSessionId = flickPreviewEditorSessionId,
         )
-        applyCandidateAppearance()
-        applySymbolKeyboardAppearance()
+        if (prefsReapplied) {
+            applyCandidateAppearance()
+            applySymbolKeyboardAppearance()
+        }
         resetKeyboard()
-        prepareEnglishDictionaryCache(attribute)
+        warmUpEnglishEngineForCurrentMode(attribute)
         refreshClipboardPreviewSnapshot()
         syncCustomKeyboardSuggestionPreference()
         refreshCandidateStripContent()
@@ -4792,7 +5196,10 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         }
     }
 
-    private fun startKanaKanjiConversionSession(backend: ConversionBackend) {
+    private fun startKanaKanjiConversionSession(
+        backend: ConversionBackend,
+        preserveActiveInput: Boolean = false,
+    ) {
         conversionBackend = backend
         val nextSession = KanaKanjiConversionSession(
             engine = kanaKanjiEngine,
@@ -4803,11 +5210,17 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             }
         }
         replaceKanaKanjiConversionSession(nextSession)
-        candidateRequestTracker.restart(
-            backend = backend,
-            editorMutationRevision = editorMutationRevision.current(),
+        val hasActiveInputOrRefresh = preserveActiveInput && (
+            inputString.value.isNotEmpty() ||
+                candidateRefreshCoordinator.requests.value.flag != CandidateShowFlag.Idle
         )
-        candidateRefreshCoordinator.restart()
+        if (!hasActiveInputOrRefresh) {
+            candidateRequestTracker.restart(
+                backend = backend,
+                editorMutationRevision = editorMutationRevision.current(),
+            )
+            candidateRefreshCoordinator.restart { propagateCancelRevision(it.cancelRevision) }
+        }
     }
 
     private fun syncCustomKeyboardSuggestionPreference() {
@@ -4821,9 +5234,10 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
     }
 
     private fun syncNgramDictionaryPreferences() {
-        SystemNgramRuntime.setEnabled(
+        SystemNgramRuntime.setEnabledAsync(
             this,
             appPreference.system_ngram_dictionary_enable_preference,
+            ioScope,
         )
         ngramRuleScorerManager.setEnabled(
             appPreference.custom_ngram_dictionary_enable_preference,
@@ -4854,6 +5268,18 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             appPreference.stabilize_candidate_strip_height_preference
         if (previousStabilizeCandidateStripHeight != stabilizeCandidateStripHeightPreference && isInputViewActive) {
             mainLayoutBinding?.let { updateKeyboardLayout(it) }
+        }
+
+        applyCandidateFullscreenButtonVisibility(
+            appPreference.candidate_fullscreen_button_visibility_preference
+        )
+
+        val zeroQueryDisplayChanged = updateZeroQueryDisplayPreferences(
+            appPreference.zero_query_display_as_normal_candidate_preference,
+            appPreference.zero_query_toggle_visibility_preference,
+        )
+        if (zeroQueryDisplayChanged && isInputViewActive && zeroQueryCandidates.isNotEmpty()) {
+            refreshCandidateStripContent()
         }
 
         customDirectInputReplaceComposingPreference =
@@ -4923,7 +5349,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             tenkeyUseThreeStateKeyboard = latestTenkeyUseThreeStateKeyboard
             tenkeyNumberSymbolKeyGapDp = latestTenkeyNumberSymbolKeyGapDp
             buildList {
-                mainLayoutBinding?.keyboardView?.let(::add)
+                mainLayoutBinding?.keyboardViewOrNull?.let(::add)
                 floatingKeyboardBinding?.keyboardViewFloating?.let(::add)
                 splitInputs.values.forEach { add(it.binding.keyboardViewFloating) }
             }.distinct().forEach { tenkeyView ->
@@ -4948,22 +5374,30 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         )
 
         mainLayoutBinding?.apply {
-            keyboardView.setFlickSensitivityValue(sensitivity)
-            keyboardView.setFlickThresholdShape(thresholdShape)
-            keyboardView.setLongPressTimeout(longPressTimeout.toLong())
-            keyboardView.setFlickGuideEnabled(
-                japaneseEnabled = tenkeyKeymapGuideSettings.japanese,
-                englishEnabled = tenkeyKeymapGuideSettings.english,
-                numberEnabled = tenkeyKeymapGuideSettings.number
-            )
-            gojuonView.setFlickSensitivityValue(sensitivity)
-            gojuonView.setFlickThresholdShape(thresholdShape)
-            gojuonView.setLongPressTimeout(longPressTimeout.toLong())
-            qwertyView.setFlickSensitivityValue(sensitivity)
-            qwertyView.setFlickThresholdShape(thresholdShape)
-            qwertyView.setLongPressTimeout(longPressTimeout.toLong())
-            customLayoutDefault.setTfbiPopupPresentationMode(tfbiPopupPresentationMode)
-            customLayoutDefault.setTfbiFlickStartPositionMode(tfbiFlickStartPositionMode)
+            keyboardViewOrNull?.apply {
+                setFlickSensitivityValue(sensitivity)
+                setFlickThresholdShape(thresholdShape)
+                setLongPressTimeout(longPressTimeout.toLong())
+                setFlickGuideEnabled(
+                    japaneseEnabled = tenkeyKeymapGuideSettings.japanese,
+                    englishEnabled = tenkeyKeymapGuideSettings.english,
+                    numberEnabled = tenkeyKeymapGuideSettings.number
+                )
+            }
+            gojuonViewOrNull?.apply {
+                setFlickSensitivityValue(sensitivity)
+                setFlickThresholdShape(thresholdShape)
+                setLongPressTimeout(longPressTimeout.toLong())
+            }
+            qwertyViewOrNull?.apply {
+                setFlickSensitivityValue(sensitivity)
+                setFlickThresholdShape(thresholdShape)
+                setLongPressTimeout(longPressTimeout.toLong())
+            }
+            customLayoutDefaultOrNull?.apply {
+                setTfbiPopupPresentationMode(tfbiPopupPresentationMode)
+                setTfbiFlickStartPositionMode(tfbiFlickStartPositionMode)
+            }
         }
         floatingKeyboardBinding?.apply {
             keyboardViewFloating.setFlickSensitivityValue(sensitivity)
@@ -4985,7 +5419,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         }
         updateShortcutActiveStates()
         buildList {
-            mainLayoutBinding?.customLayoutDefault?.let(::add)
+            mainLayoutBinding?.customLayoutDefaultOrNull?.let(::add)
             floatingKeyboardBinding?.customLayoutFloating?.let(::add)
             splitInputs.values.forEach { add(it.binding.customLayoutFloating) }
         }.distinct().forEach(::applyCurrentFlickGuidePreference)
@@ -4998,7 +5432,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
     }
 
     private fun syncKeyPopupVisibility() {
-        mainLayoutBinding?.keyboardView?.let(::applyTenKeyPopupVisibility)
+        mainLayoutBinding?.keyboardViewOrNull?.let(::applyTenKeyPopupVisibility)
         buildList {
             floatingKeyboardBinding?.let(::add)
             splitInputs.values.forEach { add(it.binding) }
@@ -5009,7 +5443,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                 .filter { it.presentedMode == TenKeyQWERTYMode.Sumire }
                 .forEach { applySumirePopupVisibility(it.binding.customLayoutFloating) }
         } else if (qwertyMode.value == TenKeyQWERTYMode.Sumire) {
-            mainLayoutBinding?.customLayoutDefault?.let(::applySumirePopupVisibility)
+            mainLayoutBinding?.customLayoutDefaultOrNull?.let(::applySumirePopupVisibility)
             floatingKeyboardBinding?.customLayoutFloating?.let(::applySumirePopupVisibility)
         }
     }
@@ -5033,9 +5467,9 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
     private fun applyIndependentMultiTouchPreference() {
         val enabled = appPreference.independent_multi_touch_preference
         mainLayoutBinding?.apply {
-            keyboardView.setIndependentMultiTouchEnabled(enabled)
-            gojuonView.setIndependentMultiTouchEnabled(enabled)
-            qwertyView.setIndependentMultiTouchEnabled(enabled)
+            keyboardViewOrNull?.setIndependentMultiTouchEnabled(enabled)
+            gojuonViewOrNull?.setIndependentMultiTouchEnabled(enabled)
+            qwertyViewOrNull?.setIndependentMultiTouchEnabled(enabled)
         }
         buildList {
             floatingKeyboardBinding?.let(::add)
@@ -5124,13 +5558,14 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         isOmissionSearchEnable = preferences.isOmissionSearchEnable
         delayTime = preferences.delayTime
         isLearnDictionaryMode = preferences.isLearnDictionaryMode
+        learningStrength = preferences.learningStrength
         incognitoModeDetectionPreference = preferences.incognitoModeDetectionPreference
         showLearnedCandidatesInIncognitoPreference =
             preferences.showLearnedCandidatesInIncognitoPreference
         isUserDictionaryEnable = preferences.isUserDictionaryEnable
         isUserTemplateEnable = preferences.isUserTemplateEnable
         isTextMacroCandidateEnable = preferences.isTextMacroCandidateEnable
-        SystemNgramRuntime.setEnabled(this, preferences.systemNgramDictionaryEnabled)
+        SystemNgramRuntime.setEnabledAsync(this, preferences.systemNgramDictionaryEnabled, ioScope)
         ngramRuleScorerManager.setEnabled(preferences.customNgramDictionaryEnabled)
         listOfNotNull(suggestionAdapter, suggestionAdapterFull).forEach { adapter ->
             adapter.setShowCharacterIndicators(preferences.showCharacterIndicators)
@@ -5145,8 +5580,14 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         }
         suppressHentaiganaCandidates = preferences.suppressHentaiganaCandidates
         zeroQuerySuggestionPreference = preferences.zeroQuerySuggestionPreference
+        val zeroQueryDisplayModeChanged = updateZeroQueryDisplayPreferences(
+            preferences.zeroQueryDisplayAsNormalCandidate,
+            preferences.zeroQueryToggleEnabled,
+        )
         if (!zeroQuerySuggestionPreference) {
             clearZeroQueryAllState(refresh = true)
+        } else if (zeroQueryDisplayModeChanged && zeroQueryCandidates.isNotEmpty()) {
+            refreshCandidateStripContent()
         }
         hankakuPreference = preferences.hankakuPreference
         customDirectModeSpaceHankakuPreference =
@@ -5254,6 +5695,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         candidateColumnsLandscape = preferences.candidateColumnsLandscape
         candidateTabVisibility = preferences.candidateTabVisibility
         stabilizeCandidateStripHeightPreference = preferences.stabilizeCandidateStripHeightPreference
+        applyCandidateFullscreenButtonVisibility(preferences.candidateFullscreenButtonVisibility)
         symbolKeyboardFirstItem = preferences.symbolKeyboardFirstItem
         defaultEmojiSkinTonePreference = preferences.defaultEmojiSkinTone
         isCustomKeyboardTwoWordsOutputEnable = preferences.isCustomKeyboardTwoWordsOutputEnable
@@ -5476,8 +5918,11 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         enableZenzRightContextPreference = preferences.enableZenzRightContextPreference
         learnFirstCandidateDictionaryPreference =
             preferences.learnFirstCandidateDictionaryPreference
-        learnDictionaryAllowMixedSymbolsNumbersPreference =
-            preferences.learnDictionaryAllowMixedSymbolsNumbersPreference
+        if (learningEligibilityPolicy != preferences.learningEligibilityPolicy) {
+            conversionLearningSession.cancel()
+            clearBigramContextToken()
+            learningEligibilityPolicy = preferences.learningEligibilityPolicy
+        }
         enablePredictionSearchLearnDictionaryPreference =
             preferences.enablePredictionSearchLearnDictionaryPreference
         learnPredictionPreference = preferences.learnPredictionPreference
@@ -5496,7 +5941,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         enableTypoCorrectionJapaneseFlickKeyboardPreference =
             preferences.enableTypoCorrectionJapaneseFlickKeyboardPreference
         val spatialEnabled = enableTypoCorrectionJapaneseFlickKeyboardPreference == true
-        mainLayoutBinding?.keyboardView?.spatialTouchCollectionEnabled = spatialEnabled
+        mainLayoutBinding?.keyboardViewOrNull?.spatialTouchCollectionEnabled = spatialEnabled
         floatingKeyboardBinding?.keyboardViewFloating?.spatialTouchCollectionEnabled = spatialEnabled
         enableTypoCorrectionQwertyEnglishKeyboardPreference =
             preferences.enableTypoCorrectionQwertyEnglishKeyboardPreference
@@ -5518,7 +5963,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                     Timber.w(it, "Failed to load system user dictionary asynchronously")
                 }
                 withContext(Dispatchers.Main.immediate) {
-                    if (isInputViewActive) {
+                    if (isInputViewActive && inputString.value.isNotEmpty()) {
                         requestCandidateRefresh(CandidateShowFlag.Updating)
                     }
                 }
@@ -5547,12 +5992,13 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
     }
 
     private fun learnedRepositoryForSuggestion(): LearnRepository? {
-        if (isLearnDictionaryMode != true) return null
+        if (isLearnDictionaryMode != true || !learningStrength.isEnabled) return null
         if (isPrivateMode && !showLearnedCandidatesInIncognitoPreference) return null
         return learnRepository
     }
 
     private fun applyDictionaryOverrideRevisionIfNeeded() {
+        if (!::dictionaryOverrideStore.isInitialized || !::dictionarySourceResolver.isInitialized) return
         val currentRevision = dictionaryOverrideStore.currentRevision
         val englishReadingEnabled =
             dictionarySourceResolver.resolveCategoryLoadState(DictionaryCategory.ENGLISH_READING) !=
@@ -5578,7 +6024,11 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                 if (initialOptionalStateOnly) {
                     kanaKanjiEngine.initializeOptionalDictionaryStateFromCurrentSources()
                 } else {
-                    kanaKanjiEngine.applyDictionaryOverrideState(applicationContext)
+                    if (kanaKanjiEngine.currentAppliedOverrideRevision() != revisionToApply ||
+                        kanaKanjiEngine.isEnglishReadingDictionaryLoaded() != englishReadingEnabledToApply
+                    ) {
+                        kanaKanjiEngine.applyDictionaryOverrideState(applicationContext)
+                    }
                     englishEngine.reloadDictionariesFromCurrentSources(
                         reader = dictionaryBinaryReader,
                         qwertyGlideInputEnabled = qwertyGlideInputPreference,
@@ -5631,7 +6081,13 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
 
             if (success) {
                 withContext(Dispatchers.Main.immediate) {
-                    if (isInputViewActive) {
+                    if (!initialOptionalStateOnly) {
+                        englishDictionaryCacheJob?.cancel()
+                        englishDictionaryCacheJob = null
+                        englishDictionaryCachePrepared = false
+                        warmUpEnglishEngineForCurrentMode(currentInputEditorInfo)
+                    }
+                    if (isInputViewActive && inputString.value.isNotEmpty()) {
                         requestCandidateRefresh(CandidateShowFlag.Updating)
                     }
                 }
@@ -5717,8 +6173,8 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
     }
 
     private fun releaseKeyboardBackgroundVideoPlayer() {
-        mainLayoutBinding?.keyboardBackgroundVideo?.player = null
-        mainLayoutBinding?.keyboardBackgroundVideo?.isVisible = false
+        mainLayoutBinding?.keyboardBackgroundVideoOrNull?.player = null
+        mainLayoutBinding?.keyboardBackgroundVideoOrNull?.isVisible = false
         keyboardBackgroundPlayer?.release()
         keyboardBackgroundPlayer = null
     }
@@ -5773,8 +6229,19 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
 
     @androidx.annotation.OptIn(UnstableApi::class)
     private fun applyKeyboardBackgroundVideoIfNeeded(mainView: MainLayoutBinding): Boolean {
+        val uriString = if (keyboardSkinId == KeyboardSkinId.DEFAULT) {
+            appPreference.keyboard_background_video_uri
+        } else {
+            ""
+        }
+        if (uriString.isBlank()) {
+            releaseKeyboardBackgroundVideoPlayer()
+            mainView.keyboardBackgroundVideoOrNull?.isVisible = false
+            return false
+        }
+        val playerView = mainView.inflateKeyboardBackgroundVideo()
         return applyKeyboardBackgroundVideoToViewIfNeeded(
-            playerView = mainView.keyboardBackgroundVideo,
+            playerView = playerView,
             releasePlayer = ::releaseKeyboardBackgroundVideoPlayer,
             onPlayerCreated = { keyboardBackgroundPlayer = it },
             surfaceName = "main"
@@ -5872,50 +6339,60 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
     private fun prepareNormalRootAsFloatingHost(mainView: MainLayoutBinding) {
         releaseKeyboardBackgroundVideoPlayer()
         clearKeyboardBackgroundImage(mainView.keyboardBackgroundImage)
-        mainView.suminagashiInkView.clearInk()
-        mainView.suminagashiInkView.configure(
-            enabled = false,
-            colorMode = keyboardTouchEffectColorModePreference,
-            fixedColor = keyboardTouchEffectColorPreference,
-            quality = keyboardTouchEffectQualityPreference
-        )
-        mainView.liquidRippleEffectView.clearRipple()
-        mainView.liquidRippleEffectView.configure(
-            enabled = false,
-            quality = keyboardTouchEffectQualityPreference
-        )
-        mainView.sprayPaintEffectView.clearSpray()
-        mainView.sprayPaintEffectView.configure(
-            enabled = false,
-            colorMode = keyboardTouchEffectColorModePreference,
-            fixedColor = keyboardTouchEffectColorPreference,
-            palette = keyboardTouchEffectPalettePreference,
-            quality = keyboardTouchEffectQualityPreference
-        )
-        mainView.luminousBlobEffectView.clearBlob()
-        mainView.luminousBlobEffectView.configure(
-            enabled = false,
-            colorMode = keyboardTouchEffectColorModePreference,
-            fixedColor = resolveKeyboardTouchEffectBaseColor(mainView.root),
-            quality = keyboardTouchEffectQualityPreference
-        )
-        mainView.cinematicWaveEffectView.clearWave()
-        mainView.cinematicWaveEffectView.configure(
-            enabled = false,
-            colorMode = cinematicWaveColorModePreference,
-            primaryColor = cinematicWavePrimaryColorPreference,
-            secondaryColor = cinematicWaveSecondaryColorPreference,
-            secondaryColorAuto = cinematicWaveSecondaryColorAutoPreference,
-            waveType = cinematicWaveTypePreference,
-            opacityPercent = cinematicWaveOpacityPercentPreference,
-            intensityPercent = cinematicWaveIntensityPercentPreference,
-            motion = cinematicWaveMotionPreference,
-            touchResponse = cinematicWaveTouchResponsePreference,
-            quality = cinematicWaveQualityPreference
-        )
+        mainView.suminagashiInkViewOrNull?.apply {
+            clearInk()
+            configure(
+                enabled = false,
+                colorMode = keyboardTouchEffectColorModePreference,
+                fixedColor = keyboardTouchEffectColorPreference,
+                quality = keyboardTouchEffectQualityPreference
+            )
+        }
+        mainView.liquidRippleEffectViewOrNull?.apply {
+            clearRipple()
+            configure(
+                enabled = false,
+                quality = keyboardTouchEffectQualityPreference
+            )
+        }
+        mainView.sprayPaintEffectViewOrNull?.apply {
+            clearSpray()
+            configure(
+                enabled = false,
+                colorMode = keyboardTouchEffectColorModePreference,
+                fixedColor = keyboardTouchEffectColorPreference,
+                palette = keyboardTouchEffectPalettePreference,
+                quality = keyboardTouchEffectQualityPreference
+            )
+        }
+        mainView.luminousBlobEffectViewOrNull?.apply {
+            clearBlob()
+            configure(
+                enabled = false,
+                colorMode = keyboardTouchEffectColorModePreference,
+                fixedColor = resolveKeyboardTouchEffectBaseColor(mainView.root),
+                quality = keyboardTouchEffectQualityPreference
+            )
+        }
+        mainView.cinematicWaveEffectViewOrNull?.apply {
+            clearWave()
+            configure(
+                enabled = false,
+                colorMode = cinematicWaveColorModePreference,
+                primaryColor = cinematicWavePrimaryColorPreference,
+                secondaryColor = cinematicWaveSecondaryColorPreference,
+                secondaryColorAuto = cinematicWaveSecondaryColorAutoPreference,
+                waveType = cinematicWaveTypePreference,
+                opacityPercent = cinematicWaveOpacityPercentPreference,
+                intensityPercent = cinematicWaveIntensityPercentPreference,
+                motion = cinematicWaveMotionPreference,
+                touchResponse = cinematicWaveTouchResponsePreference,
+                quality = cinematicWaveQualityPreference
+            )
+        }
         (mainView.root as? InkTouchDispatchFrameLayout)?.touchEffectMotionEventListener = null
 
-        mainView.keyboardBackgroundVideo.isVisible = false
+        mainView.keyboardBackgroundVideoOrNull?.isVisible = false
         mainView.keyboardBackgroundImage.isVisible = false
 
         mainView.root.background = null
@@ -6013,23 +6490,23 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
     }
 
     private fun clearAndPauseKeyboardTouchEffects() {
-        mainLayoutBinding?.suminagashiInkView?.apply {
+        mainLayoutBinding?.suminagashiInkViewOrNull?.apply {
             clearInk()
             pauseInk()
         }
-        mainLayoutBinding?.liquidRippleEffectView?.apply {
+        mainLayoutBinding?.liquidRippleEffectViewOrNull?.apply {
             clearRipple()
             pauseRipple()
         }
-        mainLayoutBinding?.sprayPaintEffectView?.apply {
+        mainLayoutBinding?.sprayPaintEffectViewOrNull?.apply {
             clearSpray()
             pauseSpray()
         }
-        mainLayoutBinding?.luminousBlobEffectView?.apply {
+        mainLayoutBinding?.luminousBlobEffectViewOrNull?.apply {
             clearBlob()
             pauseBlob()
         }
-        mainLayoutBinding?.cinematicWaveEffectView?.apply {
+        mainLayoutBinding?.cinematicWaveEffectViewOrNull?.apply {
             clearWave()
             pauseWave()
         }
@@ -6056,11 +6533,11 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
     }
 
     private fun releaseKeyboardTouchEffects() {
-        mainLayoutBinding?.suminagashiInkView?.releaseInk()
-        mainLayoutBinding?.liquidRippleEffectView?.releaseRipple()
-        mainLayoutBinding?.sprayPaintEffectView?.releaseSpray()
-        mainLayoutBinding?.luminousBlobEffectView?.releaseBlob()
-        mainLayoutBinding?.cinematicWaveEffectView?.releaseWave()
+        mainLayoutBinding?.suminagashiInkViewOrNull?.releaseInk()
+        mainLayoutBinding?.liquidRippleEffectViewOrNull?.releaseRipple()
+        mainLayoutBinding?.sprayPaintEffectViewOrNull?.releaseSpray()
+        mainLayoutBinding?.luminousBlobEffectViewOrNull?.releaseBlob()
+        mainLayoutBinding?.cinematicWaveEffectViewOrNull?.releaseWave()
         floatingKeyboardBinding?.floatingSuminagashiInkView?.releaseInk()
         floatingKeyboardBinding?.floatingLiquidRippleEffectView?.releaseRipple()
         floatingKeyboardBinding?.floatingSprayPaintEffectView?.releaseSpray()
@@ -6092,7 +6569,8 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             mainSurfaceActive && KeyboardTouchEffectType.isCinematicWave(effectType)
         val effectBaseColor = resolveKeyboardTouchEffectBaseColor(mainView.root)
 
-        mainView.suminagashiInkView.configure(
+        val inkView = if (inkEnabled) mainView.inflateSuminagashiInkView() else mainView.suminagashiInkViewOrNull
+        inkView?.configure(
             enabled = inkEnabled,
             colorMode = keyboardTouchEffectColorModePreference,
             fixedColor = keyboardTouchEffectColorPreference,
@@ -6100,24 +6578,35 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             transportMode = inkTransportMode,
             densityPercent = inkDensityPercent
         )
-        mainView.liquidRippleEffectView.configure(
+        val rippleView = if (liquidRippleEnabled) mainView.inflateLiquidRippleEffectView() else mainView.liquidRippleEffectViewOrNull
+        rippleView?.configure(
             enabled = liquidRippleEnabled,
             quality = keyboardTouchEffectQualityPreference
         )
-        mainView.sprayPaintEffectView.configure(
+        val sprayView = if (sprayPaintEnabled) mainView.inflateSprayPaintEffectView() else mainView.sprayPaintEffectViewOrNull
+        sprayView?.configure(
             enabled = sprayPaintEnabled,
             colorMode = keyboardTouchEffectColorModePreference,
             fixedColor = keyboardTouchEffectColorPreference,
             palette = keyboardTouchEffectPalettePreference,
             quality = keyboardTouchEffectQualityPreference
         )
-        mainView.luminousBlobEffectView.configure(
+        val wasBlobInflated = mainView.luminousBlobEffectViewOrNull != null
+        val blobView = if (luminousBlobEnabled) mainView.inflateLuminousBlobEffectView() else mainView.luminousBlobEffectViewOrNull
+        blobView?.configure(
             enabled = luminousBlobEnabled,
             colorMode = keyboardTouchEffectColorModePreference,
             fixedColor = effectBaseColor,
             quality = keyboardTouchEffectQualityPreference
         )
-        mainView.cinematicWaveEffectView.configure(
+        if (blobView != null && !wasBlobInflated) {
+            val containerHeight = mainView.keyboardTouchEffectContainer.layoutParams?.height ?: 0
+            if (containerHeight > 0) {
+                updateLuminousBlobEffectBounds(blobView = blobView, heightPx = containerHeight)
+            }
+        }
+        val waveView = if (cinematicWaveEnabled) mainView.inflateCinematicWaveEffectView() else mainView.cinematicWaveEffectViewOrNull
+        waveView?.configure(
             enabled = cinematicWaveEnabled,
             colorMode = cinematicWaveColorModePreference,
             primaryColor = cinematicWavePrimaryColorPreference,
@@ -6133,57 +6622,57 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
 
         val root = mainView.root as? InkTouchDispatchFrameLayout
         root?.touchEffectMotionEventListener = when {
-            inkEnabled -> {
+            inkEnabled && inkView != null -> {
                 { event ->
                     dispatchInkMotionEvent(
                         event = event,
                         sourceRoot = mainView.root,
                         targetContainer = mainView.keyboardTouchEffectContainer,
-                        inkView = mainView.suminagashiInkView
+                        inkView = inkView
                     )
                 }
             }
 
-            liquidRippleEnabled -> {
+            liquidRippleEnabled && rippleView != null -> {
                 { event ->
                     dispatchLiquidRippleMotionEvent(
                         event = event,
                         sourceRoot = mainView.root,
                         targetContainer = mainView.keyboardTouchEffectContainer,
-                        rippleView = mainView.liquidRippleEffectView
+                        rippleView = rippleView
                     )
                 }
             }
 
-            sprayPaintEnabled -> {
+            sprayPaintEnabled && sprayView != null -> {
                 { event ->
                     dispatchSprayPaintMotionEvent(
                         event = event,
                         sourceRoot = mainView.root,
                         targetContainer = mainView.keyboardTouchEffectContainer,
-                        sprayView = mainView.sprayPaintEffectView
+                        sprayView = sprayView
                     )
                 }
             }
 
-            luminousBlobEnabled -> {
+            luminousBlobEnabled && blobView != null -> {
                 { event ->
                     dispatchLuminousBlobMotionEvent(
                         event = event,
                         sourceRoot = mainView.root,
-                        targetContainer = mainView.luminousBlobEffectView,
-                        blobView = mainView.luminousBlobEffectView
+                        targetContainer = blobView,
+                        blobView = blobView
                     )
                 }
             }
 
-            cinematicWaveEnabled -> {
+            cinematicWaveEnabled && waveView != null -> {
                 { event ->
                     dispatchCinematicWaveMotionEvent(
                         event = event,
                         sourceRoot = mainView.root,
                         targetContainer = mainView.keyboardTouchEffectContainer,
-                        waveView = mainView.cinematicWaveEffectView
+                        waveView = waveView
                     )
                 }
             }
@@ -7016,7 +7505,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         // The input view can restart without onStartInput() after returning from settings.
         // Re-read preferences that may change while the existing input session is retained.
         syncRuntimeInputPreferences()
-        mainLayoutBinding?.morseView?.let(::configureMorseView)
+        mainLayoutBinding?.morseViewOrNull?.let(::configureMorseView)
         floatingKeyboardBinding?.morseViewFloating?.let(::configureMorseView)
         syncCustomKeyboardSuggestionPreference()
         syncQwertyEnglishDirectInputPreference()
@@ -7036,8 +7525,16 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         dismissKeyboardSelectionPopups()
         addUserDictionaryPopup?.dismiss()
         mainLayoutBinding?.let { mainView ->
-            rebindMainKeyboardInputListeners(mainView)
-            scheduleMainKeyboardInputListenerRebind(mainView)
+            val listenersKey = AppliedMainListenersKey(
+                rootHash = System.identityHashCode(mainView.root),
+                prefVersion = imePreferenceChangeVersion.get(),
+                nightMode = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK,
+            )
+            if (lastBoundMainListenersKey != listenersKey || !mainView.root.isAttachedToWindow) {
+                rebindMainKeyboardInputListeners(mainView)
+                scheduleMainKeyboardInputListenerRebind(mainView)
+                lastBoundMainListenersKey = listenersKey
+            }
         }
         _keyboardSymbolViewState.update { SymbolKeyboardState() }
         _selectMode.update { false }
@@ -7046,6 +7543,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             isDevicePhysicalKeyboard(inputManager.getInputDevice(deviceId))
         }
         clearZenzLiveSlot("onStartInputView")
+        invalidateRerankerAnchorContext()
         setSuggestionAdapterSuggestionsOnMain(emptyList())
         val candidateTextSize = appPreference.candidate_letter_size ?: 14.0f
         suggestionAdapter?.setCandidateTextSize(candidateTextSize)
@@ -7053,6 +7551,9 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         listAdapter.setCandidateTextSize(candidateTextSize)
         listAdapter.setCandidateTextColor(resolveFloatingCandidateTextColor())
         suggestionClickNum = 0
+        if (isKeyboardFloatingMode == true) {
+            ensureFloatingKeyboardBinding()
+        }
         setCurrentInputType(editorInfo)
         suggestionAdapter?.setClipboardDescriptionTextVisibility(
             !(clipboardPreviewTapToDelete ?: false)
@@ -7070,8 +7571,8 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                     InputMode.ModeEnglish -> {
                         if (switchQWERTYPassword == true) {
                             if (currentInputType in passwordTypesWithOutNumber) {
-                                updateQwertyOnActiveSurface { resetQWERTYKeyboard() }
                                 _tenKeyQWERTYMode.update { TenKeyQWERTYMode.TenKeyQWERTY }
+                                updateQwertyOnActiveSurface { resetQWERTYKeyboard() }
                             } else {
                                 if (currentInputType !in numberTypes) {
                                     customKeyboardMode = KeyboardInputMode.ENGLISH
@@ -7132,6 +7633,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         }
 
         if (isKeyboardFloatingMode == true) {
+            ensureFloatingKeyboardBinding()
             val isPortrait =
                 resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT
             val screenWidth = resources.displayMetrics.widthPixels
@@ -7236,102 +7738,85 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             }
         }
         mainLayoutBinding?.let { mainView ->
-            if (!hasPhysicalKeyboard) {
-                if (isKeyboardFloatingMode == true) {
-                    applyFloatingModeState(true)
+            val currentKeyboardType = keyboardOrder.getOrNull(currentKeyboardOrder)
+            val inputViewSetupKey = AppliedInputViewSetupKey(
+                prefVersion = imePreferenceChangeVersion.get(),
+                dictRevision = dictionaryOverrideStore.currentRevision,
+                nightMode = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK,
+                orientation = resources.configuration.orientation,
+                isFloating = isKeyboardFloatingMode == true,
+                hasPhysicalKeyboard = hasPhysicalKeyboard,
+                mainRootHash = System.identityHashCode(mainView.root),
+                inputModeName = currentInputModeForSession.javaClass.simpleName,
+                keyboardType = currentKeyboardType,
+                qwertyMode = qwertyMode.value,
+                showQwertySwitchNumberKey = shouldShowQwertySwitchNumberLayoutKey(),
+                qwertyGlideEnabled = calculateQwertyGlideInputMode(),
+            )
+            val needsFullInputViewSetup =
+                lastAppliedInputViewSetupKey != inputViewSetupKey ||
+                    isKeyboardFloatingMode == true ||
+                    hasPhysicalKeyboard
+            if (needsFullInputViewSetup) {
+                if (!hasPhysicalKeyboard) {
+                    if (isKeyboardFloatingMode == true) {
+                        applyFloatingModeState(true)
+                    } else {
+                        setKeyboardSizeSwitchKeyboard(mainView)
+                        applyFloatingModeState(false)
+                    }
                 } else {
-                    setKeyboardSizeSwitchKeyboard(mainView)
-                    applyFloatingModeState(false)
+                    checkForPhysicalKeyboard(true)
                 }
-            } else {
-                checkForPhysicalKeyboard(true)
             }
             mainView.apply {
-                if (isKeyboardFloatingMode == true) {
-                    ensureFloatingInputHostLayout(mainView)
-                    prepareNormalRootAsFloatingHost(mainView)
-                    floatingKeyboardBinding?.let { applyFloatingKeyboardBackgroundIfNeeded(it) }
+                if (needsFullInputViewSetup) {
+                    if (isKeyboardFloatingMode == true) {
+                        ensureFloatingInputHostLayout(mainView)
+                        prepareNormalRootAsFloatingHost(mainView)
+                        floatingKeyboardBinding?.let { applyFloatingKeyboardBackgroundIfNeeded(it) }
+                    } else {
+                        applyNormalKeyboardChrome(mainView)
+                        applyKeyboardBackgroundIfNeeded(mainView)
+                    }
+                    setupSuminagashiInkEffect(mainView, floatingKeyboardBinding)
                 } else {
-                    applyNormalKeyboardChrome(mainView)
-                    applyKeyboardBackgroundIfNeeded(mainView)
+                    val hasBgVideo = keyboardSkinId == KeyboardSkinId.DEFAULT &&
+                        appPreference.keyboard_background_video_uri.isNotBlank()
+                    if (hasBgVideo) {
+                        applyKeyboardBackgroundIfNeeded(mainView)
+                    }
+                    val hasTouchEffect =
+                        KeyboardTouchEffectType.normalize(keyboardTouchEffectTypePreference) !=
+                            KeyboardTouchEffectType.NONE
+                    if (hasTouchEffect) {
+                        setupSuminagashiInkEffect(mainView, floatingKeyboardBinding)
+                    }
                 }
-                setupSuminagashiInkEffect(mainView, floatingKeyboardBinding)
 
                 suggestionRecyclerView.isVisible = true
                 suggestionVisibility.isVisible = false
-                keyboardView.setFlickSensitivityValue(flickSensitivityPreferenceValue ?: 100)
-                keyboardView.setFlickThresholdShape(flickThresholdShapePreferenceValue)
-                keyboardView.setIndependentMultiTouchEnabled(appPreference.independent_multi_touch_preference)
-                keyboardView.setLongPressTimeout((longPressTimeoutPreferenceValue ?: 300).toLong())
-                keyboardView.applyPopupViewStyle(currentTenKeyPopupViewStyle())
-                keyboardView.setUseThreeStateKeyboard(
-                    tenkeyUseThreeStateKeyboard,
-                    tenkeyNumberSymbolKeyGapDp,
-                )
-                keyboardView.setUseQwertyNumberWhenThreeStateOff(
-                    tenkeySwitchNumberToQwertyNumberPreference
-                )
-                keyboardView.setOnQwertyNumberModeRequestedListener {
-                    switchTenkeyTwoStateNumberToQwertyNumber()
-                }
-                val defaultLetterSize = when (currentInputModeForSession) {
-                    InputMode.ModeJapanese -> 17f
-                    InputMode.ModeEnglish -> 12f
-                    InputMode.ModeNumber -> 16f
-                    else -> 17f
-                }
-                keyboardView.setKeyLetterSize(
-                    (appPreference.key_letter_size ?: 0.0f) + defaultLetterSize
-                )
-                com.kazumaproject.markdownhelperkeyboard.keyboard_presentation.KeyboardKeyPresentation.tenkey(keyboardView)
 
-                setTabsToTabLayout(mainView)
+                if (needsFullInputViewSetup) {
+                    keyboardViewOrNull?.let(::applyMainTenKeySessionConfig)
 
-                refreshSuggestionProgressVisibility()
+                    setTabsToTabLayout(mainView)
 
-                ModeKeySizing.applyGojuon(gojuonView)
-                gojuonView.setFlickSensitivityValue(flickSensitivityPreferenceValue ?: 100)
-                gojuonView.setFlickThresholdShape(flickThresholdShapePreferenceValue)
-                gojuonView.setIndependentMultiTouchEnabled(appPreference.independent_multi_touch_preference)
-                gojuonView.setLongPressTimeout((longPressTimeoutPreferenceValue ?: 300).toLong())
-                applyCurrentFlickGuidePreference(customLayoutDefault)
-                customLayoutDefault.setFlickGuideTextSizeSp(
-                    (flickGuideTextSizeSpPreference ?: 9).coerceIn(6, 16).toFloat()
-                )
-                customLayoutDefault.setFlickGuideMaxCodePoints(
-                    (flickGuideMaxCharactersPreference ?: 1).coerceIn(1, 4)
-                )
-                com.kazumaproject.markdownhelperkeyboard.keyboard_presentation.KeyboardKeyPresentation.qwerty(qwertyView, shouldShowQwertySwitchNumberLayoutKey())
-                qwertyView.setFlickSensitivityValue(flickSensitivityPreferenceValue ?: 100)
-                qwertyView.setFlickThresholdShape(flickThresholdShapePreferenceValue)
-                qwertyView.setIndependentMultiTouchEnabled(appPreference.independent_multi_touch_preference)
-                qwertyView.setLongPressTimeout((longPressTimeoutPreferenceValue ?: 300).toLong())
-                qwertyView.applyPopupViewStyleSet(currentQwertyPopupViewStyleSet())
+                    refreshSuggestionProgressVisibility()
 
-                qwertyView.setPopUpViewState(qwertyShowPopupWindowPreference ?: true)
-                qwertyView.setSpaceUpFlickEnabled(qwertyRomajiSpaceFlickPreference)
-                qwertyView.setEnglishSpaceUpFlickEnabled(qwertyEnglishSpaceFlickPreference)
-                qwertyView.setFlickUpDetectionEnabled(qwertyEnableFlickUpPreference ?: false)
-                qwertyView.setFlickDownDetectionEnabled(qwertyEnableFlickDownPreference ?: false)
-                qwertyView.setNumberKeyFlickUpChars(qwertyNumberKeyFlickUpChars)
-                qwertyView.setNumberKeyFlickDownChars(qwertyNumberKeyFlickDownChars)
+                    gojuonViewOrNull?.let(::applyMainGojuonSessionConfig)
+                    customLayoutDefaultOrNull?.let(::applyMainCustomLayoutSessionConfig)
+                    qwertyViewOrNull?.let(::applyMainQwertySessionConfig)
 
-                qwertyView.setDeleteLeftFlickEnabled(isDeleteLeftFlickPreference ?: true)
-                qwertyView.setDeleteUpFlickEnabled(isDeleteUpFlickPreference ?: true)
-                qwertyView.setDeleteDownFlickEnabled(isDeleteDownFlickPreference ?: true)
-                qwertyView.setGlideTrailFadeDurationMs(qwertyGlideTrailFadeMsPreference)
-                qwertyView.setGlideTrailWidthDp(qwertyGlideTrailWidthDpPreference)
-                qwertyView.setQwertyGlideInputMode(calculateQwertyGlideInputMode())
-
-                if (isKeyboardFloatingMode == true) {
-                    suggestionRecyclerView.adapter = null
-                    candidatesRowView.adapter = null
-                } else {
-                    suggestionRecyclerView.adapter = suggestionAdapter
-                    candidatesRowView.adapter = suggestionAdapterFull
+                    if (isKeyboardFloatingMode == true) {
+                        suggestionRecyclerView.adapter = null
+                        candidatesRowView.adapter = null
+                    } else {
+                        suggestionRecyclerView.adapter = suggestionAdapter
+                        candidatesRowView.adapter = suggestionAdapterFull
+                    }
                 }
                 refreshCandidateStripContent(candidatesShown = false)
-                val currentKeyboardType = keyboardOrder.getOrNull(currentKeyboardOrder)
                 if (shouldSwitchTenkeyEnglishToQwerty() &&
                     currentInputModeForSession == InputMode.ModeEnglish &&
                     currentKeyboardType in setOf(KeyboardType.TENKEY, KeyboardType.GOJUON)
@@ -7346,14 +7831,19 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                         if (returnsToGojuon) TenKeyQWERTYMode.Gojuon
                         else TenKeyQWERTYMode.Default
                     setCurrentQwertyRomajiModeForSession(false)
-                    qwertyView.resetQWERTYKeyboard(editorEnterLabel(japanese = false))
+                    ensureMainQwertyView(mainView).resetQWERTYKeyboard(editorEnterLabel(japanese = false))
                     setKeyboardSizeSwitchKeyboard(mainView)
+                    lastAppliedInputViewSetupKey = null
+                } else if (needsFullInputViewSetup) {
+                    lastAppliedInputViewSetupKey = inputViewSetupKey
                 }
             }
-            setMainSuggestionColumn(mainView)
+            if (needsFullInputViewSetup) {
+                setMainSuggestionColumn(mainView)
+            }
         }
         updateIncognitoModeState(editorInfo)
-        prepareEnglishDictionaryCache(editorInfo)
+        warmUpEnglishEngineForCurrentMode(editorInfo)
         anchorActiveSuggestionStripStartIfLeadingContentExpected()
         if (hasPhysicalKeyboard) {
             floatingDockView.setText("あ")
@@ -7393,6 +7883,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         restoreFeverWindow()
         floatingCursor?.stop()
         resetCursorInputSession()
+        invalidateRerankerAnchorContext()
         dismissKeyboardSelectionPopups()
         if (!dictionaryConfigurationChanging) clipboardFloat?.hide()
         physicalKeyboardPopupPositions.reset()
@@ -7404,10 +7895,12 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         composingGuide?.stop()
         forwardDeleteCoordinator.cancel()
         resetCustomToggleState()
+        deferredLiveComposingInput = null
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             inlineAutofillController?.clear()
         }
         clearPhysicalCandidateCompositionSession("finish input")
+        cancelPrelaunchedCoreQuery()
         replaceKanaKanjiConversionSession(null)
         super.onFinishInput()
     }
@@ -7426,6 +7919,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         restoreFeverWindow()
         floatingCursor?.stop()
         resetCursorInputSession()
+        invalidateRerankerAnchorContext()
         dismissKeyboardSelectionPopups()
         if (!dictionaryConfigurationChanging) clipboardFloat?.hide()
         physicalKeyboardPopupPositions.reset()
@@ -7438,6 +7932,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         composingGuide?.stop()
         forwardDeleteCoordinator.cancel()
         resetCustomToggleState()
+        deferredLiveComposingInput = null
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             inlineAutofillController?.clear()
         }
@@ -7446,8 +7941,9 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         aiVoiceInputController?.cancel()
         gemmaMediaPanelController?.onInputViewHidden()
         gemmaHandwritingController?.onInputViewHidden()
+        cancelPrelaunchedCoreQuery()
         candidateRequestTracker.invalidate()
-        candidateRefreshCoordinator.invalidate()
+        candidateRefreshCoordinator.invalidate { propagateCancelRevision(it.cancelRevision) }
         defaultInputFinalizeJob?.cancel()
         defaultInputFinalizeJob = null
         super.onFinishInputView(finishingInput)
@@ -7488,6 +7984,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         restoreFeverWindow()
         floatingCursor?.stop()
         resetCursorInputSession()
+        invalidateRerankerAnchorContext()
         dismissKeyboardSelectionPopups()
         if (!dictionaryConfigurationChanging) clipboardFloat?.hide()
         floatingPhysicalToolbarWindow?.dismiss()
@@ -7530,29 +8027,87 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         }
     }
 
+    private fun ensureFlickTypoCorrectorPrewarmedAsync() {
+        if (!CandidateRerankerProvider.isSupported ||
+            enableTypoCorrectionJapaneseFlickKeyboardPreference != true
+        ) {
+            return
+        }
+        if (flickTypoCorrectorInstance?.isInitialized == true ||
+            flickTypoPrewarmJob?.isActive == true
+        ) {
+            return
+        }
+        flickTypoPrewarmJob = ioScope.launch {
+            try {
+                getOrCreateKanaTypoCorrector(KanaTypoMode.FLICK).prewarm()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
     private fun cancelIdleMemoryReleaseAndPrewarm() {
         idleMemoryReleaseJob?.cancel()
         idleMemoryReleaseJob = null
-        ioScope.launch {
+        // During cold start, Stage 2 warmup runs in startKanaKanjiEngineLoad() strictly after
+        // kanaKanjiEngineReady completes so auxiliary models never contend with core startup.
+        if (!kanaKanjiEngineReady.isCompleted ||
+            kanaKanjiEngineLoadJob?.isActive == true ||
+            !::kanaKanjiEngine.isInitialized
+        ) {
+            return
+        }
+        // Deduplicate back-to-back calls from onStartInputView() and onWindowShown() so
+        // native dictionary / Layer B / Nazuna warmup never runs twice concurrently.
+        if (idlePrewarmJob?.isActive == true) {
+            return
+        }
+        idlePrewarmJob = ioScope.launch {
+            try {
+                kanaKanjiEngine.prewarmNativeEngine()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+            }
+            ensureActive()
+            if (CandidateRerankerProvider.isSupported &&
+                enableTypoCorrectionJapaneseFlickKeyboardPreference == true &&
+                flickTypoCorrectorInstance?.isInitialized != true
+            ) {
+                try {
+                    getOrCreateKanaTypoCorrector(KanaTypoMode.FLICK).prewarm()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                }
+            }
+            ensureActive()
             if (CandidateRerankerProvider.isSupported &&
                 appPreference.enable_joint_ime_reranker_preference &&
                 !candidateReranker.isReady
             ) {
-                runCatching { candidateReranker.syncEnabled(true) }
-            }
-            if (enableTypoCorrectionJapaneseFlickKeyboardPreference == true &&
-                flickTypoCorrectorInstance == null
-            ) {
-                runCatching { getOrCreateKanaTypoCorrector(KanaTypoMode.FLICK) }
-            }
-            if (::kanaKanjiEngine.isInitialized) {
-                runCatching { kanaKanjiEngine.prewarmNativeEngine() }
+                try {
+                    candidateReranker.syncEnabled(true)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                }
             }
         }
     }
 
     private suspend fun releaseIdleMemoryNow(reason: String) {
         Timber.i("IMEService: releasing idle resident memory (reason=%s)", reason)
+        idlePrewarmJob?.let { job ->
+            idlePrewarmJob = null
+            job.cancelAndJoin()
+        }
+        flickTypoPrewarmJob?.let { job ->
+            flickTypoPrewarmJob = null
+            job.cancelAndJoin()
+        }
         if (CandidateRerankerProvider.isSupported && candidateReranker.isReady) {
             runCatching { candidateReranker.syncEnabled(false) }
         }
@@ -7577,6 +8132,13 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         com.kazumaproject.markdownhelperkeyboard.keyboard_presentation.KeyboardLayoutInflation.clear(this)
         idleMemoryReleaseJob?.cancel()
         idleMemoryReleaseJob = null
+        idlePrewarmJob?.cancel()
+        idlePrewarmJob = null
+        flickTypoPrewarmJob?.cancel()
+        flickTypoPrewarmJob = null
+        if (::englishEngine.isInitialized) {
+            englishEngine.setInteractiveGrammarWarmupListener(null)
+        }
         beginZenzRerankRequest()
         candidateReranker.unload()
         com.kazumaproject.markdownhelperkeyboard.converter.native_engine.ConverterNativeBridge
@@ -7589,6 +8151,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         floatingCursor?.destroy()
         floatingCursor = null
         resetCursorInputSession()
+        invalidateRerankerAnchorContext()
         cursorWorker?.cancel()
         cursorMoves.close()
         localFontScope.cancel()
@@ -7616,8 +8179,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             )
             runtimeInputPreferenceListenerRegistered = false
         }
-        mainHandler.removeCallbacks(refreshGeometryPreference)
-        mainHandler.removeCallbacks(refreshLegacySizePreference)
+        mainHandler.removeCallbacksAndMessages(null)
         updateGemmaBackInvokedCallback(registered = false)
         updateKeyboardSelectionPopupBackInvokedCallback(registered = false)
         aiVoiceInputController?.destroy()
@@ -7647,8 +8209,8 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         releaseFloatingKeyboardBackgroundVideoPlayer()
         super.onDestroy()
         mainLayoutBinding?.apply {
-            keyboardView.cancelTenKeyScope()
-            keyboardSymbolView.release()
+            keyboardViewOrNull?.cancelTenKeyScope()
+            keyboardSymbolViewOrNull?.release()
         }
         floatingKeyboardBinding?.apply {
             keyboardViewFloating.cancelTenKeyScope()
@@ -7661,23 +8223,33 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         cachedZenzModelSelectionVersion = null
         cachedZenzModelPath = null
         qwertyGlideInputCoordinator?.cancelPending()
-        englishEngine.cancelQwertyGlideWarmup()
+        if (::englishEngine.isInitialized) {
+            englishEngine.cancelQwertyGlideWarmup()
+            englishEngine.cancelDictionaryWarmup()
+        }
+        englishDictionaryCacheJob?.cancel()
+        englishDictionaryCacheJob = null
         clearZenzLiveSlot("onDestroy")
         kanaKanjiEngineActivationJob?.cancel()
         replaceKanaKanjiConversionSession(null)
         suggestionAdapter?.release()
         suggestionAdapter = null
-        shortcutAdapter = null
+        suggestionAdapterFull?.release()
         suggestionAdapterFull = null
+        shortcutAdapter = null
         keyboardLayoutEditController = null
         dismissJob = null
         lifecycleRegistry.currentState = Lifecycle.State.DESTROYED
         clearSymbols()
+        runCatching { floatingCandidateWindow?.dismiss() }
         floatingCandidateWindow = null
+        runCatching { dismissFloatingDock() }
         floatingDockWindow = null
-        floatingPhysicalToolbarWindow?.dismiss()
+        runCatching { floatingPhysicalToolbarWindow?.dismiss() }
         floatingPhysicalToolbarWindow = null
+        runCatching { floatingKeyboardView?.dismiss() }
         floatingKeyboardView = null
+        runCatching { floatingModeSwitchWindow?.dismiss() }
         floatingModeSwitchWindow = null
         keyboardSelectionPopupWindow = null
         hasHardwareKeyboardConnected = null
@@ -7693,6 +8265,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         isOmissionSearchEnable = null
         delayTime = null
         isLearnDictionaryMode = null
+        learningStrength = LearningStrength.OFF
         incognitoModeDetectionPreference = true
         showLearnedCandidatesInIncognitoPreference = true
         isUserDictionaryEnable = null
@@ -7718,7 +8291,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         qwertyShowSwitchRomajiEnglishPreference = null
         qwertyEnglishDirectInputPreference = false
         qwertyGlideInputPreference = false
-        qwertyRomajiGlideInputPreference = true
+        qwertyRomajiGlideInputPreference = false
         qwertyRomajiGlideDeleteByWordPreference = true
         qwertyGlideTrailFadeMsPreference = 280
         qwertyGlideTrailWidthDpPreference = 7.5f
@@ -7827,6 +8400,9 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         candidateViewHeight = null
         candidateTabVisibility = null
         stabilizeCandidateStripHeightPreference = false
+        candidateFullscreenButtonVisibility = true
+        zeroQueryDisplayAsNormalCandidate = true
+        zeroQueryToggleEnabled = true
         dockedCandidateHeightStabilized = false
         isTablet = null
         isNgWordEnable = null
@@ -7915,9 +8491,9 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         conversionCandidatesRomajiEnablePreference = null
         enableZenzRightContextPreference = null
         learnFirstCandidateDictionaryPreference = null
-        learnDictionaryAllowMixedSymbolsNumbersPreference = true
+        learningEligibilityPolicy = LearningEligibilityPolicy()
         enablePredictionSearchLearnDictionaryPreference = null
-        learnPredictionPreference = null
+        learnPredictionPreference = AppPreference.DEFAULT_LEARN_PREDICTION_START
         userDictionaryPredictionCandidateLimit = 4
         learnDictionaryPredictionCandidateLimit = 4
         circularFlickWindowScale = null
@@ -7934,7 +8510,6 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         speechRecognizer?.destroy()
         speechRecognizer = null
         System.gc()
-        dismissFloatingDock()
     }
 
     private fun beginHenkan() {
@@ -8090,6 +8665,9 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         lastAppliedUpdatingLayoutKey = null
+        lastAppliedStartInputPrefsKey = null
+        lastAppliedInputViewSetupKey = null
+        lastBoundMainListenersKey = null
         floatingCursor?.stop()
         cancelCursorOperations()
         dismissKeyboardSelectionPopups()
@@ -8103,14 +8681,6 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         } finally {
             dictionaryConfigurationChanging = false
         }
-        mainLayoutBinding?.keyboardTouchEffectContainer?.let { dictionaryFloats?.attach(it) }
-        mainLayoutBinding?.keyboardTouchEffectContainer?.let { clipboardFloat?.attach(it) }
-        mainLayoutBinding?.root?.post { refreshPhysicalToolbar() }
-        mainLayoutBinding?.root?.postDelayed({
-            floatingPhysicalToolbarWindow?.dismiss()
-            floatingPhysicalToolbarWindow = null
-            refreshPhysicalToolbar()
-        }, 350L)
         clearZeroQueryAllState(refresh = false)
         collapseShortcutEntryExpansion()
         when (newConfig.orientation) {
@@ -8144,6 +8714,38 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         if (newNightMode != currentNightMode) {
             setupKeyboardView()
             currentNightMode = newNightMode
+            mainLayoutBinding?.let { newMainView ->
+                if (keyboardContainer != null) {
+                    // Cancelling scope children kills the coordinator worker; reset it so
+                    // Gemma floating translation recreates cleanly on next use.
+                    clearGemmaFloating()
+                    gemmaFloatingCoordinator?.destroy()
+                    gemmaFloatingCoordinator = null
+                    scope.coroutineContext.cancelChildren()
+                    startScope(newMainView)
+                }
+            }
+            if (isInputViewActive) {
+                startComposingGuide()
+                refreshFever()
+            }
+        }
+
+        mainLayoutBinding?.keyboardTouchEffectContainer?.let { dictionaryFloats?.attach(it) }
+        mainLayoutBinding?.keyboardTouchEffectContainer?.let { clipboardFloat?.attach(it) }
+        mainLayoutBinding?.root?.let { currentRoot ->
+            currentRoot.post {
+                if (mainLayoutBinding?.root === currentRoot) {
+                    refreshPhysicalToolbar()
+                }
+            }
+            currentRoot.postDelayed({
+                if (mainLayoutBinding?.root === currentRoot) {
+                    floatingPhysicalToolbarWindow?.dismiss()
+                    floatingPhysicalToolbarWindow = null
+                    refreshPhysicalToolbar()
+                }
+            }, 350L)
         }
 
         lastKeyboardLayoutRootView = null
@@ -8602,7 +9204,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         com.kazumaproject.markdownhelperkeyboard.ime_service.floating_keyboard.FloatingKeyboardWindow(floatingPanel(binding), width)
 
     private fun ensureFloatingKeyboardPopupWindow(): PopupWindow? {
-        val floatingView = floatingKeyboardBinding ?: return null
+        val floatingView = ensureFloatingKeyboardBinding() ?: return null
         floatingKeyboardView?.let { return it }
 
         return createFloatingKeyboardPopup(
@@ -8788,7 +9390,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
     }
 
     private fun applySymbolKeyboardAppearance() {
-        mainLayoutBinding?.keyboardSymbolView?.let { applySymbolKeyboardAppearance(it, floating = false) }
+        mainLayoutBinding?.keyboardSymbolViewOrNull?.let { applySymbolKeyboardAppearance(it, floating = false) }
         (listOfNotNull(floatingKeyboardBinding?.floatingSymbolKeyboard) +
             splitInputs.values.map { it.binding.floatingSymbolKeyboard }).distinct()
             .forEach(::applyFloatingSymbolKeyboardAppearance)
@@ -9006,24 +9608,31 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         }
     }
 
+    private fun applyLocalKeyboardFontToFloating(
+        binding: FloatingKeyboardLayoutBinding,
+        snapshot: KeyboardFontSnapshot,
+    ) {
+        KeyboardFontApplicator.applyToKeyboardViews(binding.keyboardViewFloating, snapshot)
+        KeyboardFontApplicator.applyToKeyboardViews(binding.gojuonViewFloating, snapshot)
+        KeyboardFontApplicator.applyToKeyboardViews(binding.qwertyViewFloating, snapshot)
+        KeyboardFontApplicator.applyToKeyboardViews(binding.customLayoutFloating, snapshot)
+        KeyboardFontApplicator.applyToKeyboardViews(binding.floatingSymbolKeyboard, snapshot)
+        binding.candidatesRowView.adapter?.let {
+            if (it is SuggestionAdapter) it.setKeyboardFont(snapshot)
+        }
+    }
+
     private fun applyLocalKeyboardFont(snapshot: KeyboardFontSnapshot) {
         mainLayoutBinding?.let { binding ->
-            KeyboardFontApplicator.applyToKeyboardViews(binding.keyboardView, snapshot)
-            KeyboardFontApplicator.applyToKeyboardViews(binding.gojuonView, snapshot)
-            KeyboardFontApplicator.applyToKeyboardViews(binding.qwertyView, snapshot)
-            KeyboardFontApplicator.applyToKeyboardViews(binding.customLayoutDefault, snapshot)
-            KeyboardFontApplicator.applyToKeyboardViews(binding.keyboardSymbolView, snapshot)
+            binding.keyboardViewOrNull?.let { KeyboardFontApplicator.applyToKeyboardViews(it, snapshot) }
+            binding.gojuonViewOrNull?.let { KeyboardFontApplicator.applyToKeyboardViews(it, snapshot) }
+            binding.qwertyViewOrNull?.let { KeyboardFontApplicator.applyToKeyboardViews(it, snapshot) }
+            binding.customLayoutDefaultOrNull?.let { KeyboardFontApplicator.applyToKeyboardViews(it, snapshot) }
+            binding.keyboardSymbolViewOrNull?.let { KeyboardFontApplicator.applyToKeyboardViews(it, snapshot) }
             listOfNotNull(suggestionAdapter, suggestionAdapterFull).forEach { it.setKeyboardFont(snapshot) }
         }
         floatingKeyboardBinding?.let { binding ->
-            KeyboardFontApplicator.applyToKeyboardViews(binding.keyboardViewFloating, snapshot)
-            KeyboardFontApplicator.applyToKeyboardViews(binding.gojuonViewFloating, snapshot)
-            KeyboardFontApplicator.applyToKeyboardViews(binding.qwertyViewFloating, snapshot)
-            KeyboardFontApplicator.applyToKeyboardViews(binding.customLayoutFloating, snapshot)
-            KeyboardFontApplicator.applyToKeyboardViews(binding.floatingSymbolKeyboard, snapshot)
-            binding.candidatesRowView.adapter?.let {
-                if (it is SuggestionAdapter) it.setKeyboardFont(snapshot)
-            }
+            applyLocalKeyboardFontToFloating(binding, snapshot)
         }
         if (this::listAdapter.isInitialized) listAdapter.setKeyboardFont(snapshot)
         shortcutAdapter?.setKeyboardFont(snapshot)
@@ -9042,8 +9651,68 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         splitController?.setKeyboardFont(snapshot)
     }
 
+    private fun teardownKeyboardViews(
+        main: MainLayoutBinding?,
+        floating: FloatingKeyboardLayoutBinding?,
+    ) {
+        if (main == null && floating == null) return
+        composingGuide?.stop()
+        detachGeometryCandidates()
+        dockedGeometryCandidateHost = null
+        floatingGeometryCandidateHost = null
+        dockedGeometryCandidateRoot = null
+        floatingGeometryCandidateRoot = null
+        if (candidateSurfaceHost != null) {
+            main?.suggestionRecyclerView?.removeOnLayoutChangeListener(floatingCandidateSizeListener)
+            candidateSurfaceHost?.detach()
+            candidateSurfaceHost = null
+            dockedFullCandidateLayoutManager = null
+            suggestionAdapter?.setFloatingPanelWidth(0)
+        }
+        runCatching { floatingDockWindow?.dismiss() }
+        floatingDockWindow = null
+        runCatching { floatingModeSwitchWindow?.dismiss() }
+        floatingModeSwitchWindow = null
+        dictionaryFloats?.detach()
+        clipboardFloat?.detach()
+        releaseSuminagashiInkEffects()
+        releaseKeyboardBackgroundVideoPlayer()
+        releaseFloatingKeyboardBackgroundVideoPlayer()
+        main?.apply {
+            suggestionRecyclerView.adapter = null
+            suggestionRecyclerView.layoutManager = null
+            candidatesRowView.adapter = null
+            candidatesRowView.layoutManager = null
+            shortcutToolbarRecyclerview.adapter = null
+            shortcutToolbarRecyclerview.layoutManager = null
+            com.kazumaproject.markdownhelperkeyboard.ime_service.composing_guide
+                .CupertinoClassicCandidateChrome.restoreTabs(candidateTabLayout)
+            keyboardViewOrNull?.cancelTenKeyScope()
+            keyboardSymbolViewOrNull?.release()
+            ViewCompat.setOnApplyWindowInsetsListener(root, null)
+            root.fallbackTouchTargetProvider = null
+        }
+        floating?.apply {
+            suggestionRecyclerView.adapter = null
+            suggestionRecyclerView.layoutManager = null
+            candidatesRowView.adapter = null
+            candidatesRowView.layoutManager = null
+            keyboardViewFloating.cancelTenKeyScope()
+            floatingSymbolKeyboard.release()
+            (root as? InkTouchDispatchFrameLayout)?.inputDispatchObserver = null
+        }
+        lastSuggestionLayoutKey = null
+        mainSuggestionGridSpacingDecoration = null
+        lastKeyboardLayoutRootView = null
+        floatingKeyboardPanel = null
+    }
+
     private fun setupKeyboardView() {
+        lastBoundMainListenersKey = null
+        lastAppliedInputViewSetupKey = null
+        lastAppliedStartInputPrefsKey = null
         stopSplitKeyboard()
+        teardownKeyboardViews(mainLayoutBinding, floatingKeyboardBinding)
         Timber.d("setupKeyboardView: Called")
         val isDynamicColorsEnable = DynamicColors.isDynamicColorAvailable()
         val ctx = com.kazumaproject.markdownhelperkeyboard.keyboard_presentation.KeyboardPresentationContext.create(this)
@@ -9122,79 +9791,32 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             com.kazumaproject.markdownhelperkeyboard.keyboard_presentation.KeyboardLayoutInflation.recordMain(this, ctx.resources.configuration.orientation)
             binding.root.fallbackTouchTargetProvider = {
                 sequenceOf(
-                    binding.keyboardView,
-                    binding.gojuonView,
-                    binding.qwertyView,
-                    binding.customLayoutDefault,
-                    binding.gemmaHandwritingKeyboard,
-                ).firstOrNull {
+                    binding.keyboardViewOrNull,
+                    binding.gojuonViewOrNull,
+                    binding.qwertyViewOrNull,
+                    binding.customLayoutDefaultOrNull,
+                    binding.gemmaHandwritingKeyboardOrNull,
+                ).filterNotNull().firstOrNull {
                     it.isAttachedToWindow && it.isShown
                 }
             }
-            ensureGemmaHandwritingController().bindView(binding.gemmaHandwritingKeyboard)
         }
 
         releaseFloatingKeyboardBackgroundVideoPlayer()
+        stopAllOngoingKeyLongPresses()
+        floatingKeyboardView?.dismiss()
+        floatingKeyboardView = null
         floatingKeyboardPanel = null
-        floatingKeyboardBinding = FloatingKeyboardLayoutBinding.inflate(LayoutInflater.from(ctx))
-        applyLocalKeyboardFont(localFontRepository.state.value.snapshot)
-        // floatingKeyboardBinding を作り直したので configureQwertyView guard をリセット。
+        floatingKeyboardBinding = null
         isFloatingQwertyConfigured = false
         floatingQwertyAppliedSkinId = null
         lastAppliedFloatingEditWidthPx = -1
         lastAppliedFloatingEditHeightPx = -1
 
-        floatingKeyboardBinding?.let { floatingKeyboardLayoutBinding ->
-            setFloatingKeyboardListeners(floatingKeyboardLayoutBinding = floatingKeyboardLayoutBinding)
-            val heightPref = tenkeyHeightPreferenceValue ?: 280
-            val widthPref = tenkeyWidthPreferenceValue ?: 100
-            val keyboardMarginBottomPref = appPreference.keyboard_vertical_margin_bottom ?: 0
-
-            val density = resources.displayMetrics.density
-            val screenWidth = resources.displayMetrics.widthPixels
-            val isPortrait =
-                resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT
-            val keyboardMarginBottom = (keyboardMarginBottomPref * density).toInt()
-            val heightPx = when {
-                keyboardSymbolViewState.value.isShown -> {
-                    val height = if (isPortrait) 320 else 220
-                    (height * density).toInt()
-                }
-
-                else -> {
-                    val clampedHeight = heightPref.coerceIn(180, 420)
-                    (clampedHeight * density).toInt()
-                }
-            }
-
-            Timber.d("setKeyboardSize: $heightPx $keyboardMarginBottom")
-
-            val widthPx = when {
-                widthPref == 100 || keyboardSymbolViewState.value.isShown -> {
-                    ViewGroup.LayoutParams.MATCH_PARENT
-                }
-
-                else -> {
-                    (screenWidth * (widthPref / 100f)).toInt()
-                }
-            }
-            if (floatingKeyboardView == null) {
-                floatingKeyboardView = createFloatingKeyboardPopup(floatingKeyboardLayoutBinding, widthPx)
-            } else {
-                stopAllOngoingKeyLongPresses()
-                floatingKeyboardView?.dismiss()
-                floatingKeyboardView = null
-
-                floatingKeyboardView = createFloatingKeyboardPopup(floatingKeyboardLayoutBinding, widthPx)
-            }
-            floatingKeyboardView?.setOnDismissListener {
-                stopAllOngoingKeyLongPresses()
-                disableKeyboardLayoutEditMode(updateSurface = false)
-            }
-            updateFloatingKeyboardBackgroundBounds(floatingKeyboardLayoutBinding, heightPx)
-            updateFloatingFullCandidatesHeight(floatingKeyboardLayoutBinding, heightPx)
-            updateFloatingKeyboardTouchEffectBounds(floatingKeyboardLayoutBinding)
+        if (isKeyboardFloatingMode == true) {
+            ensureFloatingKeyboardBinding(ctx)
         }
+        applyLocalKeyboardFont(localFontRepository.state.value.snapshot)
 
         keyboardContainer?.let { container ->
             fever.stop()
@@ -9311,7 +9933,6 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                             justifyContent = JustifyContent.FLEX_START
                         })
                     setShortCutAdapter(mainView)
-                    setSymbolKeyboard(mainView)
                     rebindMainKeyboardInputListeners(mainView)
                     hideAllKeyboards()
                     setKeyboardSizeSwitchKeyboard(mainView)
@@ -9322,20 +9943,358 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         }
     }
 
+    private fun applyFloatingThemeColors(floatingView: FloatingKeyboardLayoutBinding) {
+        val isDynamicColorsEnable = DynamicColors.isDynamicColorAvailable()
+        when (keyboardThemeMode) {
+            "custom" -> {
+                floatingView.apply {
+                    root.setBackgroundResource(com.kazumaproject.core.R.drawable.keyboard_root_material_floating)
+                    suggestionViewParent.setBackgroundResource(com.kazumaproject.core.R.drawable.keyboard_root_material_floating)
+                    suggestionVisibility.setBackgroundResource(com.kazumaproject.core.R.drawable.recyclerview_size_button_bg_material)
+                    root.setDrawableSolidColor(customThemeBgColor ?: Color.WHITE)
+                    suggestionViewParent.setDrawableSolidColor(customThemeBgColor ?: Color.WHITE)
+                    suggestionVisibility.setDrawableSolidColor(customThemeSpecialKeyColor ?: Color.GRAY)
+                }
+            }
+
+            else -> {
+                if (isDynamicColorsEnable) {
+                    floatingView.apply {
+                        root.setBackgroundResource(com.kazumaproject.core.R.drawable.keyboard_root_material_floating)
+                        suggestionViewParent.setBackgroundResource(com.kazumaproject.core.R.drawable.keyboard_root_material_floating)
+                        suggestionVisibility.setBackgroundResource(com.kazumaproject.core.R.drawable.recyclerview_size_button_bg_material)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun ensureFloatingKeyboardBinding(
+        existingContext: Context? = null,
+    ): FloatingKeyboardLayoutBinding? {
+        floatingKeyboardBinding?.let { return it }
+        val ctx = existingContext
+            ?: mainLayoutBinding?.root?.context
+            ?: com.kazumaproject.markdownhelperkeyboard.keyboard_presentation.KeyboardPresentationContext.create(this)
+        releaseFloatingKeyboardBackgroundVideoPlayer()
+        floatingKeyboardPanel = null
+        val binding = FloatingKeyboardLayoutBinding.inflate(LayoutInflater.from(ctx))
+        floatingKeyboardBinding = binding
+        isFloatingQwertyConfigured = false
+        floatingQwertyAppliedSkinId = null
+        lastAppliedFloatingEditWidthPx = -1
+        lastAppliedFloatingEditHeightPx = -1
+
+        if (::localFontRepository.isInitialized) {
+            applyLocalKeyboardFontToFloating(binding, localFontRepository.state.value.snapshot)
+        }
+        setFloatingKeyboardListeners(floatingKeyboardLayoutBinding = binding)
+
+        val heightPref = tenkeyHeightPreferenceValue ?: 280
+        val widthPref = tenkeyWidthPreferenceValue ?: 100
+        val keyboardMarginBottomPref = appPreference.keyboard_vertical_margin_bottom ?: 0
+        val density = resources.displayMetrics.density
+        val screenWidth = resources.displayMetrics.widthPixels
+        val isPortrait = resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT
+        val keyboardMarginBottom = (keyboardMarginBottomPref * density).toInt()
+        val heightPx = when {
+            keyboardSymbolViewState.value.isShown -> {
+                val height = if (isPortrait) 320 else 220
+                (height * density).toInt()
+            }
+
+            else -> {
+                val clampedHeight = heightPref.coerceIn(180, 420)
+                (clampedHeight * density).toInt()
+            }
+        }
+        Timber.d("setKeyboardSize: $heightPx $keyboardMarginBottom")
+        val widthPx = when {
+            widthPref == 100 || keyboardSymbolViewState.value.isShown -> ViewGroup.LayoutParams.MATCH_PARENT
+            else -> (screenWidth * (widthPref / 100f)).toInt()
+        }
+        stopAllOngoingKeyLongPresses()
+        floatingKeyboardView?.dismiss()
+        floatingKeyboardView = createFloatingKeyboardPopup(binding, widthPx).apply {
+            setOnDismissListener {
+                stopAllOngoingKeyLongPresses()
+                disableKeyboardLayoutEditMode(updateSurface = false)
+            }
+        }
+        applyFloatingThemeColors(binding)
+        configureFloatingSuggestionViews(binding)
+        mainLayoutBinding?.let { configureFloatingSymbolKeyboardView(binding, it) }
+        applySymbolKeyboardAppearance(binding.floatingSymbolKeyboard, floating = true)
+        binding.floatingSymbolKeyboard.setClipboardHistoryEnabled(
+            isClipboardHistoryFeatureEnabled
+        )
+        binding.floatingSymbolKeyboard.setDefaultEmojiSkinTone(defaultEmojiSkinTonePreference)
+        val sensitivity = flickSensitivityPreferenceValue ?: 100
+        val thresholdShape = flickThresholdShapePreferenceValue
+        val longPressTimeout = (longPressTimeoutPreferenceValue ?: 300).toLong()
+        val multiTouch = appPreference.independent_multi_touch_preference
+        binding.keyboardViewFloating.apply {
+            setFlickSensitivityValue(sensitivity)
+            setFlickThresholdShape(thresholdShape)
+            setLongPressTimeout(longPressTimeout)
+            setIndependentMultiTouchEnabled(multiTouch)
+            setSpecialKeyLabelScales(appPreference.tenkeySpecialKeyLabelScales)
+            setFlickGuideEnabled(
+                japaneseEnabled = tenkeyKeymapGuideSettings.japanese,
+                englishEnabled = tenkeyKeymapGuideSettings.english,
+                numberEnabled = tenkeyKeymapGuideSettings.number,
+            )
+            applyTenKeyPopupVisibility(this)
+        }
+        binding.gojuonViewFloating.apply {
+            setFlickSensitivityValue(sensitivity)
+            setFlickThresholdShape(thresholdShape)
+            setLongPressTimeout(longPressTimeout)
+            setIndependentMultiTouchEnabled(multiTouch)
+        }
+        binding.qwertyViewFloating.apply {
+            setFlickSensitivityValue(sensitivity)
+            setFlickThresholdShape(thresholdShape)
+            setLongPressTimeout(longPressTimeout)
+            setIndependentMultiTouchEnabled(multiTouch)
+        }
+        binding.customLayoutFloating.apply {
+            setTfbiPopupPresentationMode(appPreference.flick_tfbi_popup_presentation)
+            setTfbiFlickStartPositionMode(appPreference.flick_tfbi_flick_start_position)
+            setQwertyPopupSettings(
+                appPreference.custom_keyboard_show_key_preview,
+                currentCustomQwertyPopupViewStyleSet(),
+            )
+            applyFreeFlickOptions(this)
+            applyCurrentFlickGuidePreference(this)
+            if (qwertyMode.value == TenKeyQWERTYMode.Sumire) {
+                applySumirePopupVisibility(this)
+            }
+        }
+        setDrawableToEnterKeyCorrespondingToImeOptionsFloating(binding)
+        updateFloatingKeyboardBackgroundBounds(binding, heightPx)
+        updateFloatingFullCandidatesHeight(binding, heightPx)
+        updateFloatingKeyboardTouchEffectBounds(binding)
+        if (isKeyboardFloatingMode == true) {
+            applyFloatingKeyboardBackgroundIfNeeded(binding)
+        }
+        setupFloatingKeyboardTouchEffect(binding)
+        return binding
+    }
+
+    private fun applyMainTenKeySessionConfig(tenKey: TenKey) {
+        tenKey.setFlickSensitivityValue(flickSensitivityPreferenceValue ?: 100)
+        tenKey.setFlickThresholdShape(flickThresholdShapePreferenceValue)
+        tenKey.setIndependentMultiTouchEnabled(appPreference.independent_multi_touch_preference)
+        tenKey.setLongPressTimeout((longPressTimeoutPreferenceValue ?: 300).toLong())
+        tenKey.applyPopupViewStyle(currentTenKeyPopupViewStyle())
+        tenKey.setUseThreeStateKeyboard(
+            tenkeyUseThreeStateKeyboard,
+            tenkeyNumberSymbolKeyGapDp,
+        )
+        tenKey.setUseQwertyNumberWhenThreeStateOff(
+            tenkeySwitchNumberToQwertyNumberPreference
+        )
+        tenKey.setOnQwertyNumberModeRequestedListener {
+            switchTenkeyTwoStateNumberToQwertyNumber()
+        }
+        tenKey.setSpecialKeyLabelScales(appPreference.tenkeySpecialKeyLabelScales)
+        tenKey.setFlickGuideEnabled(
+            japaneseEnabled = tenkeyKeymapGuideSettings.japanese,
+            englishEnabled = tenkeyKeymapGuideSettings.english,
+            numberEnabled = tenkeyKeymapGuideSettings.number,
+        )
+        tenKey.spatialTouchCollectionEnabled = enableTypoCorrectionJapaneseFlickKeyboardPreference == true
+        val defaultLetterSize = when (currentInputModeForSession) {
+            InputMode.ModeJapanese -> 17f
+            InputMode.ModeEnglish -> 12f
+            InputMode.ModeNumber -> 16f
+        }
+        tenKey.setKeyLetterSize(
+            (appPreference.key_letter_size ?: 0.0f) + defaultLetterSize
+        )
+        com.kazumaproject.markdownhelperkeyboard.keyboard_presentation.KeyboardKeyPresentation.tenkey(tenKey)
+    }
+
+    private fun applyMainGojuonSessionConfig(gojuonView: GojuonKeyboardView) {
+        ModeKeySizing.applyGojuon(gojuonView)
+        gojuonView.setFlickSensitivityValue(flickSensitivityPreferenceValue ?: 100)
+        gojuonView.setFlickThresholdShape(flickThresholdShapePreferenceValue)
+        gojuonView.setIndependentMultiTouchEnabled(appPreference.independent_multi_touch_preference)
+        gojuonView.setLongPressTimeout((longPressTimeoutPreferenceValue ?: 300).toLong())
+    }
+
+    private fun applyMainCustomLayoutSessionConfig(customLayout: FlickKeyboardView) {
+        applyCurrentFlickGuidePreference(customLayout)
+        customLayout.setFlickGuideTextSizeSp(
+            (flickGuideTextSizeSpPreference ?: 9).coerceIn(6, 16).toFloat()
+        )
+        customLayout.setFlickGuideMaxCodePoints(
+            (flickGuideMaxCharactersPreference ?: 1).coerceIn(1, 4)
+        )
+        customLayout.setTfbiPopupPresentationMode(appPreference.flick_tfbi_popup_presentation)
+        customLayout.setTfbiFlickStartPositionMode(appPreference.flick_tfbi_flick_start_position)
+        customLayout.setQwertyPopupSettings(
+            appPreference.custom_keyboard_show_key_preview,
+            currentCustomQwertyPopupViewStyleSet(),
+        )
+        applyFreeFlickOptions(customLayout)
+        if (qwertyMode.value == TenKeyQWERTYMode.Sumire) {
+            applySumirePopupVisibility(customLayout)
+        }
+    }
+
+    private fun applyMainQwertySessionConfig(qwertyView: QWERTYKeyboardView) {
+        com.kazumaproject.markdownhelperkeyboard.keyboard_presentation.KeyboardKeyPresentation.qwerty(
+            qwertyView,
+            shouldShowQwertySwitchNumberLayoutKey()
+        )
+        qwertyView.setFlickSensitivityValue(flickSensitivityPreferenceValue ?: 100)
+        qwertyView.setFlickThresholdShape(flickThresholdShapePreferenceValue)
+        qwertyView.setIndependentMultiTouchEnabled(appPreference.independent_multi_touch_preference)
+        qwertyView.setLongPressTimeout((longPressTimeoutPreferenceValue ?: 300).toLong())
+        qwertyView.applyPopupViewStyleSet(currentQwertyPopupViewStyleSet())
+        qwertyView.setPopUpViewState(qwertyShowPopupWindowPreference ?: true)
+        qwertyView.setSpaceUpFlickEnabled(qwertyRomajiSpaceFlickPreference)
+        qwertyView.setEnglishSpaceUpFlickEnabled(qwertyEnglishSpaceFlickPreference)
+        qwertyView.setFlickUpDetectionEnabled(qwertyEnableFlickUpPreference ?: false)
+        qwertyView.setFlickDownDetectionEnabled(qwertyEnableFlickDownPreference ?: false)
+        qwertyView.setNumberKeyFlickUpChars(qwertyNumberKeyFlickUpChars)
+        qwertyView.setNumberKeyFlickDownChars(qwertyNumberKeyFlickDownChars)
+        qwertyView.setDeleteLeftFlickEnabled(isDeleteLeftFlickPreference ?: true)
+        qwertyView.setDeleteUpFlickEnabled(isDeleteUpFlickPreference ?: true)
+        qwertyView.setDeleteDownFlickEnabled(isDeleteDownFlickPreference ?: true)
+        qwertyView.setGlideTrailFadeDurationMs(qwertyGlideTrailFadeMsPreference)
+        qwertyView.setGlideTrailWidthDp(qwertyGlideTrailWidthDpPreference)
+        qwertyView.setQwertyGlideInputMode(calculateQwertyGlideInputMode())
+    }
+
+    private fun ensureMainTenKey(mainView: MainLayoutBinding): TenKey {
+        val view = mainView.inflateKeyboardView()
+        val holder = mainView.lazyHolderOrNull()
+        if (holder == null || !holder.tenKeyInitialized) {
+            holder?.tenKeyInitialized = true
+            setTenKeyListeners(mainView, view)
+            applyMainTenKeySessionConfig(view)
+            if (::localFontRepository.isInitialized) {
+                KeyboardFontApplicator.applyToKeyboardViews(view, localFontRepository.state.value.snapshot)
+            }
+            view.setCurrentMode(currentInputModeForSession)
+            if (selectMode.value) view.setTextToAllButtonsFromSelectMode(true)
+            if (cursorMoveMode.value) view.setTextToMoveCursorMode(true)
+            view.setSideKeyEnterDrawable(editorEnterDrawable())
+            lastKeyboardLayoutRootView = null
+            if (isKeyboardFloatingMode != true) setKeyboardSizeSwitchKeyboard(mainView)
+        }
+        return view
+    }
+
+    private fun ensureMainQwertyView(mainView: MainLayoutBinding): QWERTYKeyboardView {
+        val view = mainView.inflateQwertyView()
+        val holder = mainView.lazyHolderOrNull()
+        if (holder == null || !holder.qwertyInitialized) {
+            holder?.qwertyInitialized = true
+            configureQwertyView(view, mainView)
+            applyMainQwertySessionConfig(view)
+            if (::localFontRepository.isInitialized) {
+                KeyboardFontApplicator.applyToKeyboardViews(view, localFontRepository.state.value.snapshot)
+            }
+            lastKeyboardLayoutRootView = null
+            if (isKeyboardFloatingMode != true) setKeyboardSizeSwitchKeyboard(mainView)
+        }
+        return view
+    }
+
+    private fun ensureMainGojuonView(mainView: MainLayoutBinding): GojuonKeyboardView {
+        val view = mainView.inflateGojuonView()
+        val holder = mainView.lazyHolderOrNull()
+        if (holder == null || !holder.gojuonInitialized) {
+            holder?.gojuonInitialized = true
+            configureGojuonKeyView(view, mainView, floatingView = null)
+            applyMainGojuonSessionConfig(view)
+            if (::localFontRepository.isInitialized) {
+                KeyboardFontApplicator.applyToKeyboardViews(view, localFontRepository.state.value.snapshot)
+            }
+            view.currentInputMode.set(currentInputModeForSession)
+            view.setSideKeyEnterDrawable(editorEnterDrawable())
+            lastKeyboardLayoutRootView = null
+            if (isKeyboardFloatingMode != true) setKeyboardSizeSwitchKeyboard(mainView)
+        }
+        return view
+    }
+
+    private fun ensureMainCustomLayout(mainView: MainLayoutBinding): FlickKeyboardView {
+        val view = mainView.inflateCustomLayoutDefault()
+        val holder = mainView.lazyHolderOrNull()
+        if (holder == null || !holder.customInitialized) {
+            holder?.customInitialized = true
+            configureFlickKeyboardView(view, mainView, isFloatingView = false)
+            applyMainCustomLayoutSessionConfig(view)
+            if (::localFontRepository.isInitialized) {
+                KeyboardFontApplicator.applyToKeyboardViews(view, localFontRepository.state.value.snapshot)
+            }
+            lastKeyboardLayoutRootView = null
+            if (isKeyboardFloatingMode != true) setKeyboardSizeSwitchKeyboard(mainView)
+        }
+        return view
+    }
+
+    private fun ensureMainMorseView(mainView: MainLayoutBinding): MorseKeyboardView {
+        val alreadyInflated = mainView.morseViewOrNull != null
+        val view = mainView.inflateMorseView()
+        configureMorseView(view)
+        if (!alreadyInflated) {
+            lastKeyboardLayoutRootView = null
+            if (isKeyboardFloatingMode != true) setKeyboardSizeSwitchKeyboard(mainView)
+        }
+        return view
+    }
+
+    private fun ensureMainGemmaHandwritingKeyboard(mainView: MainLayoutBinding): GemmaHandwritingKeyboardView {
+        val view = mainView.inflateGemmaHandwritingKeyboard()
+        val holder = mainView.lazyHolderOrNull()
+        if (holder == null || !holder.gemmaHandwritingInitialized) {
+            holder?.gemmaHandwritingInitialized = true
+            ensureGemmaHandwritingController().bindView(view)
+            lastKeyboardLayoutRootView = null
+            if (isKeyboardFloatingMode != true) setKeyboardSizeSwitchKeyboard(mainView)
+        }
+        return view
+    }
+
+    private fun ensureMainSymbolKeyboard(mainView: MainLayoutBinding): CustomSymbolKeyboardView {
+        val view = mainView.inflateKeyboardSymbolView()
+        val holder = mainView.lazyHolderOrNull()
+        if (holder == null || !holder.symbolKeyboardInitialized) {
+            holder?.symbolKeyboardInitialized = true
+            setSymbolKeyboard(mainView, view)
+            applySymbolKeyboardAppearance(view, floating = false)
+            if (::localFontRepository.isInitialized) {
+                KeyboardFontApplicator.applyToKeyboardViews(view, localFontRepository.state.value.snapshot)
+            }
+            view.setClipboardHistoryEnabled(isClipboardHistoryFeatureEnabled)
+            view.setDefaultEmojiSkinTone(defaultEmojiSkinTonePreference)
+            lastKeyboardLayoutRootView = null
+            if (isKeyboardFloatingMode != true) setKeyboardSizeSwitchKeyboard(mainView)
+        }
+        return view
+    }
+
     /**
      * Reconnects input listeners after the IME input view is reused.
      *
      * InputMethodService may detach and reattach the same keyboard hierarchy during
      * rotation or an input-view restart. TenKey intentionally clears its listeners when
      * detached, while the service keeps reusing the existing hierarchy. Rebinding all
-     * main-surface keyboard listeners here keeps the view lifecycle and the service
-     * lifecycle synchronized.
+     * already-inflated main-surface keyboard listeners here keeps the view lifecycle and
+     * the service lifecycle synchronized without eagerly inflating unused keyboards.
      */
     private fun rebindMainKeyboardInputListeners(mainView: MainLayoutBinding) {
-        setupCustomKeyboardListeners(mainView)
-        setQWERTYKeyboard(mainView)
-        setGojuonKeyListeners(mainView)
-        setTenKeyListeners(mainView)
+        mainView.customLayoutDefaultOrNull?.let { configureFlickKeyboardView(it, mainView, isFloatingView = false) }
+        mainView.qwertyViewOrNull?.let { configureQwertyView(it, mainView) }
+        mainView.morseViewOrNull?.let(::configureMorseView)
+        mainView.gojuonViewOrNull?.let { configureGojuonKeyView(it, mainView, floatingView = null) }
+        mainView.keyboardViewOrNull?.let { setTenKeyListeners(mainView, it) }
     }
 
     /**
@@ -9423,6 +10382,14 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                 refreshReconversionUi()
                 return
             }
+        }
+
+        if (deferredLiveComposingInput != null &&
+            inputString.value == deferredLiveComposingInput &&
+            !composingTextArbiter.hasCanonicalText() &&
+            !composingTextArbiter.isPreviewVisible()
+        ) {
+            return
         }
 
         if (cursorInputTracking && hasCursorPreedit()) {
@@ -9529,6 +10496,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         cursorNativeComposingRange = null
         cursorWrittenComposing = null
         liveConversionDisplay = null
+        invalidateRerankerAnchorContext()
         followPreeditBoundary = false
         pendingEditorBoundaryInputState = null
         staleCandidatesAwaitingEditorBoundaryRefresh = false
@@ -9580,6 +10548,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                 stringInTail.set("")
                 if (_inputString.value.isNotEmpty()) {
                     clearFunctionKeyConversionSource()
+                    deferredLiveComposingInput = null
                     _inputString.update { "" }
                     composingTextArbiter.markCanonicalFinished()
                 }
@@ -9588,17 +10557,19 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                 ) // avoid unnecessary allocations elsewhere
             }
 
-            // Caret moved while tail exists → commit tail
             hasTail -> {
                 Timber.d("onUpdateSelection hasTail : $tail")
-                _inputString.update { tail }
+                // Main.immediate can render input + tail inside the StateFlow write.
+                // Transfer the reading out of the pending range before publishing it.
                 stringInTail.set("")
+                _inputString.value = tail
             }
 
             // No tail but still holding input → cleanup
             _inputString.value.isNotEmpty() -> {
                 Timber.d("onUpdateSelection _inputString.value.isNotEmpty() : $tail")
                 clearFunctionKeyConversionSource()
+                deferredLiveComposingInput = null
                 _inputString.update { "" }
                 composingTextArbiter.markCanonicalFinished()
             }
@@ -10398,6 +11369,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                 }
             }
             isKeyboardFloatingMode = false
+            lastAppliedStartInputPrefsKey = null
             updateShortcutActiveStates()
             val sb = StringBuilder() // ここで宣言
 
@@ -10930,7 +11902,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         val session = ensurePhysicalCandidateCompositionSession(insertString) ?: return null
         val composition = session.resolve(
             suggestion.formulaFallbackText ?: suggestion.word,
-            suggestion.length.toInt(),
+            suggestion.effectiveLength,
         ) ?: run {
             Timber.e("Invalid physical candidate range: reason=%s generation=%d", reason, session.generation)
             return null
@@ -11073,11 +12045,11 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         // existing composing behavior when this shared navigation method is reached.
         val tail = FloatingCandidateTailResolver.resolveTail(
             originalInput = insertString,
-            selectedCandidateLength = selectedSuggestion.length.toInt()
+            selectedCandidateLength = selectedSuggestion.effectiveLength
         )
         val commitWord = selectedSuggestion.formulaFallbackText ?: selectedSuggestion.word
         stringInTail.set(tail)
-        Timber.d("displayComposingTextInHardwareKeyboardConnected: $commitWord ${selectedSuggestion.length} $insertString $tail ${insertString.length} ${selectedSuggestion.length.toInt()}")
+        Timber.d("displayComposingTextInHardwareKeyboardConnected: $commitWord ${selectedSuggestion.length} $insertString $tail ${insertString.length} ${selectedSuggestion.effectiveLength}")
         val spannableString = SpannableString(commitWord + tail)
         setComposingTextAfterEdit(
             inputString = commitWord,
@@ -11157,6 +12129,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             // 古い値 (true) のまま残り、getActiveKeyboardSurface() が見えていない floating 側を
             // 返してしまう。
             this.isKeyboardFloatingMode = false
+            lastAppliedStartInputPrefsKey = null
             updateImeWindowBlurForCurrentMode()
             updateShortcutActiveStates()
             return
@@ -11166,6 +12139,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         refreshZenzFloatingCandidates()
         updateImeWindowBlurForCurrentMode()
         if (isFloatingMode) {
+            ensureFloatingKeyboardBinding()
             ensureFloatingInputHostLayout(mainView)
             bindSuggestionAdaptersForFloatingMode(mainView, isFloatingMode = true)
             prepareNormalRootAsFloatingHost(mainView)
@@ -11283,14 +12257,14 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         val mainView = mainLayoutBinding ?: return null
         return KeyboardSurface(
             rootView = mainView.root,
-            keyboardView = mainView.keyboardView,
-            gojuonView = mainView.gojuonView,
-            morseView = mainView.morseView,
-            qwertyView = mainView.qwertyView,
-            customLayout = mainView.customLayoutDefault,
-            handwritingView = mainView.gemmaHandwritingKeyboard,
+            keyboardView = mainView.keyboardViewOrNull,
+            gojuonView = mainView.gojuonViewOrNull,
+            morseView = mainView.morseViewOrNull,
+            qwertyView = mainView.qwertyViewOrNull,
+            customLayout = mainView.customLayoutDefaultOrNull,
+            handwritingView = mainView.gemmaHandwritingKeyboardOrNull,
             suggestionRecyclerView = mainView.suggestionRecyclerView,
-            symbolKeyboard = mainView.keyboardSymbolView
+            symbolKeyboard = mainView.keyboardSymbolViewOrNull
         )
     }
 
@@ -11335,60 +12309,70 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         mode: TenKeyQWERTYMode,
         isFloating: Boolean
     ) {
+        val mainView = if (!isFloating) mainLayoutBinding else null
         val target: View? = if (handwritingModeActive && !isFloating) {
-            surface.handwritingView
+            surface.handwritingView ?: mainView?.let(::ensureMainGemmaHandwritingKeyboard)
         } else {
             when (mode) {
-                TenKeyQWERTYMode.Default -> surface.keyboardView
-                TenKeyQWERTYMode.Morse -> surface.morseView
-                TenKeyQWERTYMode.Gojuon -> surface.gojuonView
-                TenKeyQWERTYMode.TenKeyQWERTY, TenKeyQWERTYMode.TenKeyQWERTYRomaji -> surface.qwertyView
-                else -> surface.customLayout
+                TenKeyQWERTYMode.Default -> surface.keyboardView ?: mainView?.let(::ensureMainTenKey)
+                TenKeyQWERTYMode.Morse -> surface.morseView ?: mainView?.let(::ensureMainMorseView)
+                TenKeyQWERTYMode.Gojuon -> surface.gojuonView ?: mainView?.let(::ensureMainGojuonView)
+                TenKeyQWERTYMode.TenKeyQWERTY, TenKeyQWERTYMode.TenKeyQWERTYRomaji ->
+                    surface.qwertyView ?: mainView?.let(::ensureMainQwertyView)
+                else -> surface.customLayout ?: mainView?.let(::ensureMainCustomLayout)
             }
         }
         // Rendering the current mode must not cancel gestures on its already-visible surface.
-        listOfNotNull(surface.keyboardView, surface.gojuonView, surface.morseView, surface.qwertyView,
-            surface.customLayout, surface.handwritingView)
-            .filter { it !== target }.forEach { it.isVisible = false }
+        listOfNotNull(
+            surface.keyboardView ?: mainView?.keyboardViewOrNull,
+            surface.gojuonView ?: mainView?.gojuonViewOrNull,
+            surface.morseView ?: mainView?.morseViewOrNull,
+            surface.qwertyView ?: mainView?.qwertyViewOrNull,
+            surface.customLayout ?: mainView?.customLayoutDefaultOrNull,
+            surface.handwritingView ?: mainView?.gemmaHandwritingKeyboardOrNull,
+        ).distinct().filter { it !== target }.forEach { it.isVisible = false }
         if (handwritingModeActive && !isFloating) {
-            surface.handwritingView?.isVisible = true
+            (target as? GemmaHandwritingKeyboardView)?.isVisible = true
             return
         }
         when (mode) {
             TenKeyQWERTYMode.Default -> {
-                surface.keyboardView?.isVisible = true
+                (target as? TenKey)?.isVisible = true
             }
 
             TenKeyQWERTYMode.Morse -> {
+                val morseTarget = target as? MorseKeyboardView
                 if (splitController == null) {
-                    val other = if (isFloating) mainLayoutBinding?.morseView else floatingKeyboardBinding?.morseViewFloating
-                    if (other != null && other !== surface.morseView && other.signal.isNotEmpty()) {
-                        surface.morseView?.restoreSignal(other.signal)
+                    val other = if (isFloating) mainLayoutBinding?.morseViewOrNull else floatingKeyboardBinding?.morseViewFloating
+                    if (other != null && other !== morseTarget && other.signal.isNotEmpty()) {
+                        morseTarget?.restoreSignal(other.signal)
                         other.cancelInput(clearPattern = true)
                     }
                 }
-                surface.morseView?.isVisible = true
+                morseTarget?.isVisible = true
             }
             TenKeyQWERTYMode.Gojuon -> {
-                surface.gojuonView?.isVisible = true
+                (target as? GojuonKeyboardView)?.isVisible = true
             }
 
             TenKeyQWERTYMode.TenKeyQWERTY -> {
-                surface.qwertyView?.setRomajiEnglishSwitchKeyVisibility(false)
-                surface.qwertyView?.isVisible = true
+                val qwertyTarget = target as? QWERTYKeyboardView
+                qwertyTarget?.setRomajiEnglishSwitchKeyVisibility(false)
+                qwertyTarget?.isVisible = true
             }
 
             TenKeyQWERTYMode.TenKeyQWERTYRomaji -> {
-                surface.qwertyView?.setRomajiEnglishSwitchKeyVisibility(
+                val qwertyTarget = target as? QWERTYKeyboardView
+                qwertyTarget?.setRomajiEnglishSwitchKeyVisibility(
                     qwertyShowSwitchRomajiEnglishPreference == true
                 )
-                surface.qwertyView?.isVisible = true
+                qwertyTarget?.isVisible = true
             }
 
             TenKeyQWERTYMode.Custom,
             TenKeyQWERTYMode.Sumire,
             TenKeyQWERTYMode.Number -> {
-                surface.customLayout?.isVisible = true
+                (target as? FlickKeyboardView)?.isVisible = true
             }
         }
     }
@@ -11425,10 +12409,12 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
     private fun currentTenkeyInputMode(mainView: MainLayoutBinding): InputMode {
         return if (isGojuonSurface()) {
             getActiveKeyboardSurface()?.gojuonView?.currentInputMode?.get()
-                ?: mainView.gojuonView.currentInputMode.get()
+                ?: mainView.gojuonViewOrNull?.currentInputMode?.get()
+                ?: currentInputModeForSession
         } else {
             getActiveKeyboardSurface()?.keyboardView?.currentInputMode?.value
-                ?: mainView.keyboardView.currentInputMode.value
+                ?: mainView.keyboardViewOrNull?.currentInputMode?.value
+                ?: currentInputModeForSession
         }
     }
 
@@ -11506,6 +12492,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             setKeyboardHeightWithAdditional(mainView)
         }
         previousTenKeyQWERTYMode = sourceMode
+        warmUpEnglishEngineForCurrentMode(currentInputEditorInfo)
         return true
     }
 
@@ -11587,6 +12574,9 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
     private fun setCurrentInputModeForSession(inputMode: InputMode) {
         currentInputModeForSession = inputMode
         setInputModeOnActiveSurface(inputMode)
+        if (inputMode == InputMode.ModeEnglish) {
+            warmUpEnglishEngineForCurrentMode(currentInputEditorInfo)
+        }
     }
 
     private fun InputMode.toRestartPreferenceValue(): String {
@@ -11837,9 +12827,13 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
     }
 
     private fun updateQwertyOnActiveSurface(block: QWERTYKeyboardView.() -> Unit) {
-        getActiveKeyboardSurface()
-            ?.qwertyView
-            ?.block()
+        val target = getActiveKeyboardSurface()?.qwertyView
+            ?: if (isKeyboardFloatingMode != true && splitController == null) {
+                mainLayoutBinding?.let(::ensureMainQwertyView)
+            } else {
+                null
+            }
+        target?.block()
     }
 
     private fun renderCurrentKeyboardStateOnActiveSurface() {
@@ -11881,7 +12875,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         }
         if (qwertyMode.value != TenKeyQWERTYMode.Sumire) return
         listOfNotNull(
-            mainLayoutBinding?.customLayoutDefault,
+            mainLayoutBinding?.customLayoutDefaultOrNull,
             floatingKeyboardBinding?.customLayoutFloating
         ).distinct().forEach(::setSumireLayoutTo)
         renderDynamicKeysOnActiveSurface()
@@ -12133,9 +13127,10 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         suggestionAdapter?.updateState(TenKeyQWERTYMode.Number, emptyList())
         mainLayoutBinding?.apply {
             hideAllKeyboards()
-            customLayoutDefault.isVisible = true
-            qwertyView.setRomajiEnglishSwitchKeyVisibility(false)
-            setNumberLayoutTo(customLayoutDefault)
+            val customView = ensureMainCustomLayout(this)
+            customView.isVisible = true
+            qwertyViewOrNull?.setRomajiEnglishSwitchKeyVisibility(false)
+            setNumberLayoutTo(customView)
             suggestionRecyclerView.isVisible = true
             refreshCandidateStripContent()
         }
@@ -12380,7 +13375,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         mainView: MainLayoutBinding,
         floatingView: FloatingKeyboardLayoutBinding,
     ) {
-        val state = mainView.qwertyView.snapshotUiState()
+        val state = mainView.qwertyViewOrNull?.snapshotUiState() ?: return
         floatingView.qwertyViewFloating.renderUiState(state)
     }
 
@@ -12409,12 +13404,13 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         floatingView: FloatingKeyboardLayoutBinding,
     ) {
         val floatingState = floatingView.qwertyViewFloating.snapshotUiState()
-        val mainState = mainView.qwertyView.snapshotUiState()
+        val mainQwerty = ensureMainQwertyView(mainView)
+        val mainState = mainQwerty.snapshotUiState()
         val merged = floatingState.copy(
             enterKeyText = mainState.enterKeyText,
             spaceKeyText = mainState.spaceKeyText
         )
-        mainView.qwertyView.renderUiState(merged)
+        mainQwerty.renderUiState(merged)
     }
 
     private fun configureFloatingTenKeyView(
@@ -12453,6 +13449,9 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             japaneseEnabled = tenkeyKeymapGuideSettings.japanese,
             englishEnabled = tenkeyKeymapGuideSettings.english,
             numberEnabled = tenkeyKeymapGuideSettings.number
+        )
+        floatingKeyboardLayoutBinding.keyboardViewFloating.setLanguageEnableKeyState(
+            tenkeyShowIMEButtonPreference ?: true
         )
         ModeKeySizing.applyTenkey(floatingKeyboardLayoutBinding.keyboardViewFloating)
         floatingKeyboardLayoutBinding.keyboardViewFloating.apply {
@@ -12511,6 +13510,9 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                 val mainView = mainLayoutBinding
                 if (mainView != null && switchTenkeyEnglishToQwertyIfNeeded(inputMode, mainView)) {
                     return@setOnInputModeChangedListener
+                }
+                if (inputMode == InputMode.ModeEnglish) {
+                    warmUpEnglishEngineForCurrentMode(currentInputEditorInfo)
                 }
                 setTenkeyIconsInHenkanFloating(inputString.value, floatingKeyboardLayoutBinding)
             }
@@ -12643,9 +13645,10 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
     }
 
     private fun setTenKeyListeners(
-        mainView: MainLayoutBinding
+        mainView: MainLayoutBinding,
+        tenKey: TenKey = ensureMainTenKey(mainView),
     ) {
-        mainView.keyboardView.apply {
+        tenKey.apply {
             setOnAttachedToWindowListener {
                 rebindMainKeyboardInputListeners(mainView)
             }
@@ -12728,6 +13731,9 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
     ) {
         currentInputModeForSession = inputMode
         if (switchTenkeyEnglishToQwertyIfNeeded(inputMode, mainView)) return
+        if (inputMode == InputMode.ModeEnglish) {
+            warmUpEnglishEngineForCurrentMode(currentInputEditorInfo)
+        }
         setTenkeyIconsInHenkan(inputString.value, mainView)
     }
 
@@ -12858,7 +13864,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
 
     private fun cancelMorseInputs(clearPattern: Boolean = false) {
         if (clearPattern) morseRomajiComposition = false
-        (listOfNotNull(mainLayoutBinding?.morseView, floatingKeyboardBinding?.morseViewFloating) +
+        (listOfNotNull(mainLayoutBinding?.morseViewOrNull, floatingKeyboardBinding?.morseViewFloating) +
             splitInputs.values.map { it.binding.morseViewFloating }).distinct().forEach { it.cancelInput(clearPattern) }
     }
 
@@ -12866,7 +13872,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         view.guideAnchor = mainLayoutBinding?.root
         view.guideAvoidView = {
             splitInputForView(view)?.binding?.suggestionViewParent
-                ?: if (view === mainLayoutBinding?.morseView) mainLayoutBinding?.suggestionViewParent
+                ?: if (view === mainLayoutBinding?.morseViewOrNull) mainLayoutBinding?.suggestionViewParent
                 else floatingKeyboardBinding?.suggestionViewParent
         }
         view.guideAllowed = {
@@ -12874,10 +13880,10 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                 splitInputForView(view) != null -> !isInactiveSplitView(view)
                 splitController != null -> false
                 isKeyboardFloatingMode == true -> view === floatingKeyboardBinding?.morseViewFloating
-                else -> view === mainLayoutBinding?.morseView
+                else -> view === mainLayoutBinding?.morseViewOrNull
             }
         }
-        view.protectNavigationBar = view === mainLayoutBinding?.morseView
+        view.protectNavigationBar = view === mainLayoutBinding?.morseViewOrNull
         val preferences = MorsePreferences(this)
         val maps = preferences.enabledMaps()
         val selected = if (splitInputForView(view) != null && view.hasConfiguration && maps.any { it.id == view.selectedMapId })
@@ -12989,8 +13995,8 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
     private fun setGojuonKeyListeners(
         mainView: MainLayoutBinding
     ) {
-        configureMorseView(mainView.morseView)
-        configureGojuonKeyView(mainView.gojuonView, mainView, floatingView = null)
+        mainView.morseViewOrNull?.let(::configureMorseView)
+        mainView.gojuonViewOrNull?.let { configureGojuonKeyView(it, mainView, floatingView = null) }
     }
 
     private fun configureFloatingGojuonView(
@@ -13078,6 +14084,9 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                 currentInputModeForSession = inputMode
                 if (switchTenkeyEnglishToQwertyIfNeeded(inputMode, mainView)) {
                     return@setOnInputModeChangedListener
+                }
+                if (inputMode == InputMode.ModeEnglish) {
+                    warmUpEnglishEngineForCurrentMode(currentInputEditorInfo)
                 }
                 if (floatingView != null) {
                     setTenkeyIconsInHenkanFloating(inputString.value, floatingView)
@@ -13190,9 +14199,8 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                 stopDeleteLongPress()
             }
 
-            Key.SideKeyInputMode -> {
-                setTenkeyIconsInHenkan(insertString, mainView)
-            }
+            Key.SideKeyInputMode,
+            Key.SideKeyNumberMode -> Unit
 
             Key.SideKeyImeSwitch -> {
                 if (!isFlick && !onKeyboardSwitchLongPressUp) switchNextKeyboard()
@@ -13392,9 +14400,8 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                 stopDeleteLongPress()
             }
 
-            Key.SideKeyInputMode -> {
-                setTenkeyIconsInHenkanFloating(insertString, floatingKeyboardLayoutBinding)
-            }
+            Key.SideKeyInputMode,
+            Key.SideKeyNumberMode -> Unit
 
             Key.SideKeyImeSwitch -> {
                 if (!isFlick && !onKeyboardSwitchLongPressUp) switchNextKeyboard()
@@ -14228,7 +15235,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             ].reading
         }
         candidate.yomi?.takeIf { it.isNotEmpty() }?.let { return it }
-        val readingLength = candidate.length.toInt().coerceAtMost(insertString.length)
+        val readingLength = candidate.effectiveLength.coerceAtMost(insertString.length)
         return insertString.take(readingLength)
     }
 
@@ -15205,13 +16212,13 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
 
     private fun enterTenKeyCursorMoveMode() {
         _cursorMoveMode.update { true }
-        mainLayoutBinding?.keyboardView?.setTextToMoveCursorMode(true)
+        mainLayoutBinding?.keyboardViewOrNull?.setTextToMoveCursorMode(true)
         floatingKeyboardBinding?.keyboardViewFloating?.setTextToMoveCursorMode(true)
     }
 
     private fun finishTenKeyCursorMoveModeAfterLongPressRelease() {
         _cursorMoveMode.update { false }
-        mainLayoutBinding?.keyboardView?.setTextToMoveCursorMode(false)
+        mainLayoutBinding?.keyboardViewOrNull?.setTextToMoveCursorMode(false)
         floatingKeyboardBinding?.keyboardViewFloating?.setTextToMoveCursorMode(false)
     }
 
@@ -15450,13 +16457,13 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
      */
     private fun hideAllKeyboards() {
         mainLayoutBinding?.apply {
-            keyboardView.isVisible = false
-            qwertyView.isVisible = false
-            gojuonView.isVisible = false
-            morseView.isVisible = false
-            customLayoutDefault.isVisible = false
-            gemmaHandwritingKeyboard.isVisible = false
-            keyboardSymbolView.isVisible = false
+            keyboardViewOrNull?.isVisible = false
+            qwertyViewOrNull?.isVisible = false
+            gojuonViewOrNull?.isVisible = false
+            morseViewOrNull?.isVisible = false
+            customLayoutDefaultOrNull?.isVisible = false
+            gemmaHandwritingKeyboardOrNull?.isVisible = false
+            keyboardSymbolViewOrNull?.isVisible = false
             candidatesRowView.isVisible = false
         }
     }
@@ -15559,23 +16566,24 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                     clearQwertySwitchNumberKeyReturnSource()
                     _tenKeyQWERTYMode.value = TenKeyQWERTYMode.Morse
                     setCurrentInputModeForSession(InputMode.ModeJapanese)
-                    configureMorseView(morseView)
-                    morseView.isVisible = true
+                    val morse = ensureMainMorseView(this)
+                    morse.isVisible = true
                 }
                 KeyboardType.TENKEY -> {
                     if (qwertyMode.value != TenKeyQWERTYMode.Number) {
                         clearQwertySwitchNumberKeyReturnSource()
                         _tenKeyQWERTYMode.update { TenKeyQWERTYMode.Default }
-                        keyboardView.isVisible = true
-                        gojuonView.isVisible = false
+                        ensureMainTenKey(this).isVisible = true
+                        gojuonViewOrNull?.isVisible = false
                         switchTenkeyEnglishToQwertyIfNeeded(currentInputModeForSession, this)
                     } else {
                         customKeyboardMode = KeyboardInputMode.HIRAGANA
-                        customLayoutDefault.isVisible = true
+                        val customView = ensureMainCustomLayout(this)
+                        customView.isVisible = true
                         setCurrentInputModeForSession(InputMode.ModeNumber)
-                        setNumberLayoutTo(customLayoutDefault)
-                        qwertyView.isVisible = false
-                        keyboardView.isVisible = false
+                        setNumberLayoutTo(customView)
+                        qwertyViewOrNull?.isVisible = false
+                        keyboardViewOrNull?.isVisible = false
                     }
                 }
 
@@ -15583,67 +16591,73 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                     if (qwertyMode.value != TenKeyQWERTYMode.Number) {
                         clearQwertySwitchNumberKeyReturnSource()
                         _tenKeyQWERTYMode.update { TenKeyQWERTYMode.Gojuon }
-                        gojuonView.isVisible = true
-                        gojuonView.resetLayout()
-                        keyboardView.isVisible = false
+                        val gojuon = ensureMainGojuonView(this)
+                        gojuon.isVisible = true
+                        gojuon.resetLayout()
+                        keyboardViewOrNull?.isVisible = false
                         switchTenkeyEnglishToQwertyIfNeeded(currentInputModeForSession, this)
                     } else {
                         customKeyboardMode = KeyboardInputMode.HIRAGANA
-                        customLayoutDefault.isVisible = true
+                        val customView = ensureMainCustomLayout(this)
+                        customView.isVisible = true
                         setCurrentInputModeForSession(InputMode.ModeNumber)
-                        setNumberLayoutTo(customLayoutDefault)
-                        qwertyView.isVisible = false
-                        keyboardView.isVisible = false
-                        gojuonView.isVisible = false
+                        setNumberLayoutTo(customView)
+                        qwertyViewOrNull?.isVisible = false
+                        keyboardViewOrNull?.isVisible = false
+                        gojuonViewOrNull?.isVisible = false
                     }
                 }
 
                 KeyboardType.QWERTY -> {
                     if (qwertyMode.value != TenKeyQWERTYMode.Number) {
                         clearQwertySwitchNumberKeyReturnSource()
-                        qwertyView.isVisible = true
-                        keyboardView.isVisible = false
-                        customLayoutDefault.isVisible = false
                         _tenKeyQWERTYMode.update { TenKeyQWERTYMode.TenKeyQWERTY }
                         setCurrentInputModeForSession(InputMode.ModeEnglish)
                         setCurrentQwertyRomajiModeForSession(false)
+                        val qwerty = ensureMainQwertyView(this)
+                        qwerty.isVisible = true
+                        keyboardViewOrNull?.isVisible = false
+                        customLayoutDefaultOrNull?.isVisible = false
                         val qwertyEnterKeyText = editorEnterLabel(japanese = false)
-                        qwertyView.resetQWERTYKeyboard(qwertyEnterKeyText)
+                        qwerty.resetQWERTYKeyboard(qwertyEnterKeyText)
                     } else {
                         customKeyboardMode = KeyboardInputMode.HIRAGANA
-                        customLayoutDefault.isVisible = true
+                        val customView = ensureMainCustomLayout(this)
+                        customView.isVisible = true
                         setCurrentInputModeForSession(InputMode.ModeNumber)
-                        setNumberLayoutTo(customLayoutDefault)
-                        qwertyView.isVisible = false
-                        keyboardView.isVisible = false
+                        setNumberLayoutTo(customView)
+                        qwertyViewOrNull?.isVisible = false
+                        keyboardViewOrNull?.isVisible = false
                     }
                 }
 
                 KeyboardType.ROMAJI -> {
                     if (qwertyMode.value != TenKeyQWERTYMode.Number) {
                         clearQwertySwitchNumberKeyReturnSource()
-                        qwertyView.isVisible = true
-                        keyboardView.isVisible = false
-                        customLayoutDefault.isVisible = false
                         _tenKeyQWERTYMode.update { TenKeyQWERTYMode.TenKeyQWERTYRomaji }
                         val initialInputMode = initialRomajiInputMode()
                         val isJapanese = initialInputMode == InputMode.ModeJapanese
                         setCurrentInputModeForSession(initialInputMode)
                         setCurrentQwertyRomajiModeForSession(isJapanese)
+                        val qwerty = ensureMainQwertyView(this)
+                        qwerty.isVisible = true
+                        keyboardViewOrNull?.isVisible = false
+                        customLayoutDefaultOrNull?.isVisible = false
                         val qwertyEnterKeyText = editorEnterLabel(japanese = isJapanese)
                         if (isJapanese) {
-                            qwertyView.setRomajiKeyboard(qwertyEnterKeyText)
+                            qwerty.setRomajiKeyboard(qwertyEnterKeyText)
                         } else {
-                            qwertyView.resetQWERTYKeyboard(qwertyEnterKeyText)
+                            qwerty.resetQWERTYKeyboard(qwertyEnterKeyText)
                         }
-                        qwertyView.setRomajiEnglishSwitchKeyVisibility(true)
+                        qwerty.setRomajiEnglishSwitchKeyVisibility(true)
                     } else {
                         customKeyboardMode = KeyboardInputMode.HIRAGANA
-                        customLayoutDefault.isVisible = true
+                        val customView = ensureMainCustomLayout(this)
+                        customView.isVisible = true
                         setCurrentInputModeForSession(InputMode.ModeNumber)
-                        setNumberLayoutTo(customLayoutDefault)
-                        qwertyView.isVisible = false
-                        keyboardView.isVisible = false
+                        setNumberLayoutTo(customView)
+                        qwertyViewOrNull?.isVisible = false
+                        keyboardViewOrNull?.isVisible = false
                     }
                 }
 
@@ -15659,17 +16673,19 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                             setCurrentQwertyRomajiModeForSession(false)
                             setKeyboardSizeSwitchKeyboard(this)
                             previousTenKeyQWERTYMode = TenKeyQWERTYMode.Sumire
-                            qwertyView.resetQWERTYKeyboard(
+                            val qwerty = ensureMainQwertyView(this)
+                            qwerty.resetQWERTYKeyboard(
                                 editorEnterLabel(japanese = false)
                             )
-                            qwertyView.isVisible = true
-                            customLayoutDefault.isVisible = false
-                            keyboardView.isVisible = false
+                            qwerty.isVisible = true
+                            customLayoutDefaultOrNull?.isVisible = false
+                            keyboardViewOrNull?.isVisible = false
                         } else {
-                            customLayoutDefault.isVisible = true
-                            setNumberLayoutTo(customLayoutDefault)
-                            qwertyView.isVisible = false
-                            keyboardView.isVisible = false
+                            val customView = ensureMainCustomLayout(this)
+                            customView.isVisible = true
+                            setNumberLayoutTo(customView)
+                            qwertyViewOrNull?.isVisible = false
+                            keyboardViewOrNull?.isVisible = false
 
                             customKeyboardMode = when (currentInputModeForSession) {
                                 InputMode.ModeJapanese -> {
@@ -15687,16 +16703,20 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                         }
                     } else {
                         clearQwertySwitchNumberKeyReturnSource()
-                        customLayoutDefault.isVisible = true
-                        if (qwertyMode.value != TenKeyQWERTYMode.Number) {
+                        val isNumberMode = qwertyMode.value == TenKeyQWERTYMode.Number
+                        if (!isNumberMode) {
                             currentEnterKeyIndex = editorEnterKeyStateIndex()
                             _tenKeyQWERTYMode.update { TenKeyQWERTYMode.Sumire }
-                            setSumireLayoutTo(customLayoutDefault)
-                        } else {
-                            setNumberLayoutTo(customLayoutDefault)
                         }
-                        qwertyView.isVisible = false
-                        keyboardView.isVisible = false
+                        val customView = ensureMainCustomLayout(this)
+                        customView.isVisible = true
+                        if (!isNumberMode) {
+                            setSumireLayoutTo(customView)
+                        } else {
+                            setNumberLayoutTo(customView)
+                        }
+                        qwertyViewOrNull?.isVisible = false
+                        keyboardViewOrNull?.isVisible = false
 
                         customKeyboardMode = when (currentInputModeForSession) {
                             InputMode.ModeJapanese -> {
@@ -15720,17 +16740,19 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                         fallbackFromCustomKeyboardIfNeeded()
                         return@apply
                     }
-                    if (qwertyMode.value != TenKeyQWERTYMode.Number) {
+                    val isNumberMode = qwertyMode.value == TenKeyQWERTYMode.Number
+                    if (!isNumberMode) {
                         clearQwertySwitchNumberKeyReturnSource()
                         _tenKeyQWERTYMode.update { TenKeyQWERTYMode.Custom }
-                    } else {
-                        setNumberLayoutTo(customLayoutDefault)
-                        //_tenKeyQWERTYMode.update { TenKeyQWERTYMode.Number }
                     }
-                    customLayoutDefault.isVisible = true
+                    val customView = ensureMainCustomLayout(this)
+                    if (isNumberMode) {
+                        setNumberLayoutTo(customView)
+                    }
+                    customView.isVisible = true
                     setCurrentInputModeForSession(InputMode.ModeJapanese)
-                    qwertyView.isVisible = false
-                    keyboardView.isVisible = false
+                    qwertyViewOrNull?.isVisible = false
+                    keyboardViewOrNull?.isVisible = false
                 }
             }
             suggestionRecyclerView.isVisible = true
@@ -15817,10 +16839,10 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                                 fallbackFromCustomKeyboardIfNeeded()
                                 return@let
                             }
-                            mainView.customLayoutDefault.isVisible = true
+                            ensureMainCustomLayout(mainView).isVisible = true
                             setCurrentInputModeForSession(InputMode.ModeJapanese)
-                            mainView.qwertyView.isVisible = false
-                            mainView.keyboardView.isVisible = false
+                            mainView.qwertyViewOrNull?.isVisible = false
+                            mainView.keyboardViewOrNull?.isVisible = false
                         }
                     }
 
@@ -16371,7 +17393,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
     }
 
     private fun setupCustomKeyboardListeners(mainView: MainLayoutBinding) {
-        configureFlickKeyboardView(mainView.customLayoutDefault, mainView, isFloatingView = false)
+        configureFlickKeyboardView(mainView.inflateCustomLayoutDefault(), mainView, isFloatingView = false)
     }
 
     private fun popupBackgroundColorOrNull(): Int? =
@@ -17526,8 +18548,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             }
 
             private fun performCommittedAction(action: KeyAction, isFlick: Boolean, caseResolved: Boolean): Boolean {
-                fun outputCase(text: String): String =
-                    if (caseResolved) text else applyCustomLayoutShiftAndCapLock(text)
+                val inputBeforeCustomToggleAction = inputString.value
                 if (action !is KeyAction.Text) invalidateSmallTsu()
                 activateSplitView(flickView)
                 if (isKeyboardLayoutEditModeActive()) return false
@@ -17539,7 +18560,31 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                 }
                 if (action !in setOf(KeyAction.DoNothing, KeyAction.MoveCursorLeft, KeyAction.MoveCursorRight,
                         KeyAction.MoveCursorUp, KeyAction.MoveCursorDown)) endCursorSelectionForInput()
-                finishCustomToggleForAction()
+                val hadWaitingCustomToggle = qwertyMode.value == TenKeyQWERTYMode.Custom &&
+                    customToggleRemainingMillis() > 0 && !isCustomToggleDirectInput() &&
+                    inputString.value.isNotEmpty() && !isHenkan.get()
+                val deferToggleColorRestore = shouldDeferCustomToggleColorRestoreForAction(action)
+                try {
+                    finishCustomToggleForAction(restoreColorIfWaiting = !deferToggleColorRestore)
+                    return applyCommittedAction(action, isFlick, caseResolved)
+                } finally {
+                    if (
+                        hadWaitingCustomToggle && deferToggleColorRestore &&
+                        qwertyMode.value == TenKeyQWERTYMode.Custom &&
+                        !isCustomToggleDirectInput() &&
+                        inputString.value == inputBeforeCustomToggleAction &&
+                        inputString.value.isNotEmpty() &&
+                        composingTextArbiter.hasCanonicalText() &&
+                        !isHenkan.get()
+                    ) {
+                        applyRawComposingFallback(inputString.value)
+                    }
+                }
+            }
+
+            private fun applyCommittedAction(action: KeyAction, isFlick: Boolean, caseResolved: Boolean): Boolean {
+                fun outputCase(text: String): String =
+                    if (caseResolved) text else applyCustomLayoutShiftAndCapLock(text)
                 if (action != KeyAction.DoNothing) handleKeyReleaseFeedback()
 
                 Timber.d("onAction: $action $isFlick")
@@ -18172,13 +19217,42 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         customToggleInputState.reset()
         customToggleWasDirect = false
         customToggleExpectedEditorSelection = null
+        customToggleRenderedInput = null
     }
 
     private var customToggleExpectedEditorSelection: CustomToggleEditorSelection? = null
     private var customToggleEditInProgress = false
+    private var customToggleRenderedInput: String? = null
+    private var deferredLiveComposingInput: String? = null
+    private var failedCandidateRefreshRevision: Long = -1L
 
-    private fun finishCustomToggleForAction() {
-        val shouldUpdateColor = qwertyMode.value == TenKeyQWERTYMode.Custom &&
+    private fun shouldDeferCustomToggleColorRestoreForAction(action: KeyAction): Boolean =
+        when (action) {
+            is KeyAction.Text -> action.text.isNotEmpty()
+            is KeyAction.InputText,
+            KeyAction.Delete,
+            KeyAction.DeleteUntilSymbol,
+            KeyAction.Enter,
+            KeyAction.NewLine,
+            KeyAction.Confirm,
+            KeyAction.ForceNewLine,
+            KeyAction.CommitAndInsertSpace,
+            KeyAction.SwitchToNextIme,
+            KeyAction.ToggleDakuten,
+            KeyAction.StripKanaModifiers,
+            KeyAction.ToggleDakutenOnly,
+            KeyAction.ToggleHandakutenOnly,
+            KeyAction.ToggleCase,
+            KeyAction.ToggleKatakana -> true
+            else -> false
+        }
+
+    private fun finishCustomToggleForAction() =
+        finishCustomToggleForAction(restoreColorIfWaiting = true)
+
+    private fun finishCustomToggleForAction(restoreColorIfWaiting: Boolean) {
+        val shouldUpdateColor = restoreColorIfWaiting &&
+            qwertyMode.value == TenKeyQWERTYMode.Custom &&
             customToggleRemainingMillis() > 0 && !isCustomToggleDirectInput() &&
             inputString.value.isNotEmpty() && !isHenkan.get()
         resetCustomToggleState()
@@ -18216,12 +19290,20 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         if (string.isEmpty()) return
         // Render here as well: cycling equal output values does not emit a StateFlow update.
         renderCustomKeyboardComposingText(string)
+        customToggleRenderedInput = string
         val revision = editorMutationRevision.current()
         customToggleFinalizeJob = scope.launch {
             delay(customToggleRemainingMillis())
+            val liveConversionWillOwnComposing =
+                shouldStartLiveConversion(string) &&
+                    !hasConvertedKatakana &&
+                    !suppressSuggestions &&
+                    suggestionClickNum == 0 &&
+                    failedCandidateRefreshRevision != candidateRefreshCoordinator.requests.value.revision
             if (qwertyMode.value != TenKeyQWERTYMode.Custom ||
                 inputString.value != string || !editorMutationRevision.isCurrent(revision) ||
-                isCustomToggleDirectInput() || isHenkan.get()
+                isCustomToggleDirectInput() || isHenkan.get() ||
+                liveConversionWillOwnComposing
             ) return@launch
             applyRawComposingFallback(string)
         }
@@ -18502,11 +19584,11 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         isSpaceKeyLongPressed = false
         _cursorMoveMode.update { false }
 
-        mainLayoutBinding?.keyboardView?.setTextToMoveCursorMode(false)
+        mainLayoutBinding?.keyboardViewOrNull?.setTextToMoveCursorMode(false)
         floatingKeyboardBinding?.keyboardViewFloating?.setTextToMoveCursorMode(false)
-        mainLayoutBinding?.qwertyView?.setCursorMode(false)
+        mainLayoutBinding?.qwertyViewOrNull?.setCursorMode(false)
         floatingKeyboardBinding?.qwertyViewFloating?.setCursorMode(false)
-        mainLayoutBinding?.customLayoutDefault?.setCursorMode(false)
+        mainLayoutBinding?.customLayoutDefaultOrNull?.setCursorMode(false)
         floatingKeyboardBinding?.customLayoutFloating?.setCursorMode(false)
     }
 
@@ -19098,6 +20180,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         resizeKeyboardAfterRestartQwertyProxy()
         syncFloatingKeyboardContentForMode(TenKeyQWERTYMode.TenKeyQWERTY)
         updateFloatingKeyboardSizeForMode(TenKeyQWERTYMode.TenKeyQWERTY)
+        warmUpEnglishEngineForCurrentMode(currentInputEditorInfo)
     }
 
     private fun applyTenkeyQwertyNumberProxyFromRestartState(state: RestartInputModeState) {
@@ -19562,7 +20645,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                 continue
             }
 
-            if (candidate.length.toInt() != displayInput.length) {
+            if (candidate.effectiveLength != displayInput.length) {
                 continue
             }
 
@@ -19720,7 +20803,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         if (state.requestToken != zenzLiveRequestToken) return false
         if (state.candidate != candidate) return false
         if (candidate.yomi != state.displayInput) return false
-        if (candidate.length.toInt() != state.displayInput.length) return false
+        if (candidate.effectiveLength != state.displayInput.length) return false
         if (!shouldRequestZenzLiveGenerate(state.displayInput, state.source)) return false
         if (isBunsetsuCursorMoveSessionActive()) return false
         if (state.source == ZenzRequestSource.ManualConvertLongPress) return true
@@ -20144,9 +21227,9 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         }
         if (inputString.value != displayInput) return
 
-        val beamCandidates = if (deepQuery.chunkLattice != null) {
+        val beamResult = if (deepQuery.chunkLattice != null) {
             runCatching {
-                candidateReranker.decodeChunkLattice(
+                candidateReranker.decodeChunkLatticeWithScores(
                     leftContext = lc,
                     rightContext = rc,
                     rawInput = displayInput,
@@ -20154,10 +21237,13 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                     chunkLattice = deepQuery.chunkLattice,
                     timeoutMs = 300L,
                 )
-            }.getOrDefault(emptyList())
+            }.getOrElse {
+                BunsetsuNazunaBeamDecoder.BeamDecodeResult(emptyList(), 0.0, false)
+            }
         } else {
-            emptyList()
+            BunsetsuNazunaBeamDecoder.BeamDecodeResult(emptyList(), 0.0, false)
         }
+        val beamCandidates = beamResult.candidates
         if (inputString.value != displayInput) return
 
         val baseCandidates = if (deepQuery.candidates.isNotEmpty()) {
@@ -20171,15 +21257,18 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             layerBVerified = emptyList(),
             maxPoolSize = 12,
             beamCandidates = beamCandidates,
+            learningStrength = learningStrength,
+            hasExternalContext = JointCandidateFusion.hasEffectiveExternalContext(lc, rc),
         )
         val reranked = if (deepPool.size > 1) {
             runCatching {
-                candidateReranker.rerank(
+                candidateReranker.rerankWithPrecomputedScores(
                     leftContext = lc,
                     rightContext = rc,
                     rawInput = displayInput,
                     style = rerankerStyle,
                     candidates = deepPool,
+                    precomputedLmScores = beamResult.finalStepLmScores,
                     timeoutMs = CandidateReranker.DEFAULT_TIMEOUT_MS,
                 )
             }.getOrNull()
@@ -20528,8 +21617,8 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
     }
 
     @OptIn(FlowPreview::class)
-    private fun startScope(mainView: MainLayoutBinding) = scope.launch {
-        launch {
+    private fun startScope(mainView: MainLayoutBinding) = scope.launch(Dispatchers.Main.immediate) {
+        launch(Dispatchers.Main.immediate) {
             var prevFlag: CandidateShowFlag? = null
             candidateRefreshRequests.collectLatest { request ->
                 deleteLongPressConversionGate.onCandidateRefreshStarted()
@@ -20564,9 +21653,9 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                             }
                         }
 
-                        physicalKeyboardEnable.replayCache.isEmpty() && (mainView.keyboardView.isVisible ||
-                                mainView.morseView.isVisible || mainView.gojuonView.isVisible || mainView.qwertyView.isVisible ||
-                                mainView.customLayoutDefault.isVisible) -> {
+                        physicalKeyboardEnable.replayCache.isEmpty() && (mainView.keyboardViewOrNull?.isVisible == true ||
+                                mainView.morseViewOrNull?.isVisible == true || mainView.gojuonViewOrNull?.isVisible == true || mainView.qwertyViewOrNull?.isVisible == true ||
+                                mainView.customLayoutDefaultOrNull?.isVisible == true) -> {
                             if (!suppressSuggestions) {
                                 animateSuggestionImageViewVisibility(
                                     mainView.suggestionVisibility, true
@@ -20575,8 +21664,8 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                         }
 
                         (physicalKeyboardEnable.replayCache.isNotEmpty() && !physicalKeyboardEnable.replayCache.first()) &&
-                                (mainView.keyboardView.isVisible || mainView.morseView.isVisible || mainView.gojuonView.isVisible ||
-                                        mainView.qwertyView.isVisible || mainView.customLayoutDefault.isVisible) -> {
+                                (mainView.keyboardViewOrNull?.isVisible == true || mainView.morseViewOrNull?.isVisible == true || mainView.gojuonViewOrNull?.isVisible == true ||
+                                        mainView.qwertyViewOrNull?.isVisible == true || mainView.customLayoutDefaultOrNull?.isVisible == true) -> {
                             animateSuggestionImageViewVisibility(
                                 mainView.suggestionVisibility, true
                             )
@@ -20599,7 +21688,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                     } else if ((qwertyMode.value == TenKeyQWERTYMode.TenKeyQWERTY && currentInputModeForSession == InputMode.ModeEnglish) || qwertyMode.value == TenKeyQWERTYMode.TenKeyQWERTYRomaji && currentInputModeForSession == InputMode.ModeEnglish) {
                         updateQwertyOnActiveSurface { setReturnKeyText("done") }
                     }
-                    if (mainView.customLayoutDefault.isVisible) {
+                    if (mainView.customLayoutDefaultOrNull?.isVisible == true) {
                         updateSumireDakutenKeyForCurrentInput()
                         setSumireKeyboardEnterKey(5)
                         when (currentInputModeForSession) {
@@ -20636,7 +21725,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                                     )
                                 }
                             }
-                            if (mainView.customLayoutDefault.isVisible) {
+                            if (mainView.customLayoutDefaultOrNull?.isVisible == true) {
                                 resetSumireKeyboardDakutenMode()
                             }
                             if (qwertyMode.value == TenKeyQWERTYMode.TenKeyQWERTYRomaji && currentInputModeForSession == InputMode.ModeJapanese) {
@@ -20669,10 +21758,10 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                         val softwareKeyboardVisible =
                             physicalKeyboardEnable.replayCache.firstOrNull() != true
                         val normalKeyboardSurfaceVisible =
-                            mainView.keyboardView.isVisible ||
-                                mainView.morseView.isVisible || mainView.gojuonView.isVisible ||
-                                mainView.qwertyView.isVisible ||
-                                mainView.customLayoutDefault.isVisible
+                            mainView.keyboardViewOrNull?.isVisible == true ||
+                                mainView.morseViewOrNull?.isVisible == true || mainView.gojuonViewOrNull?.isVisible == true ||
+                                mainView.qwertyViewOrNull?.isVisible == true ||
+                                mainView.customLayoutDefaultOrNull?.isVisible == true
                         val updatingLayoutKey = if (
                             candidateStripActive &&
                             softwareKeyboardVisible &&
@@ -20715,7 +21804,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                             }
                         }
                         try {
-                            setSuggestionOnView(insertString, mainView)
+                            setSuggestionOnView(insertString, mainView, expectedRevision = request.cancelRevision)
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
@@ -20758,11 +21847,11 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                 applySymbolKeyboardAppearance()
                 setKeyboardSizeSwitchKeyboard(mainView)
                 if (isKeyboardFloatingMode == true) {
-                    floatingKeyboardBinding?.let { floatingKeyboardLayoutBinding ->
-                        setSymbolsFloating(floatingKeyboardLayoutBinding,
-                            if (isSymbolKeyboardShow.mode == SymbolMode.CLIPBOARD) SymbolMode.CLIPBOARD
-                            else symbolKeyboardFirstItem ?: SymbolMode.EMOJI)
+                    ensureFloatingKeyboardBinding()?.let { floatingKeyboardLayoutBinding ->
                         if (isSymbolKeyboardShow.isShown) {
+                            setSymbolsFloating(floatingKeyboardLayoutBinding,
+                                if (isSymbolKeyboardShow.mode == SymbolMode.CLIPBOARD) SymbolMode.CLIPBOARD
+                                else symbolKeyboardFirstItem ?: SymbolMode.EMOJI)
                             hideKeyboardViews(getFloatingKeyboardSurface() ?: return@let)
                             floatingKeyboardLayoutBinding.floatingSymbolKeyboard.isVisible = true
                         } else {
@@ -20771,6 +21860,8 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                         }
                         updateFloatingKeyboardTouchEffectBounds(floatingKeyboardLayoutBinding)
                     }
+                    refreshCandidateStripContent()
+                    return@collectLatest
                 } else {
                     setKeyboardSizeForHeightSymbol(mainView, isSymbolKeyboardShow.isShown)
                 }
@@ -20778,23 +21869,24 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                     refreshCandidateStripContent()
                     if (isSymbolKeyboardShow.isShown) {
                         when {
-                            customLayoutDefault.isVisible -> {
-                                customLayoutDefault.visibility = View.INVISIBLE
+                            customLayoutDefaultOrNull?.isVisible == true -> {
+                                customLayoutDefaultOrNull?.visibility = View.INVISIBLE
                             }
 
-                            gojuonView.isVisible && isGojuonSurface() -> {
-                                gojuonView.visibility = View.INVISIBLE
+                            gojuonViewOrNull?.isVisible == true && isGojuonSurface() -> {
+                                gojuonViewOrNull?.visibility = View.INVISIBLE
                             }
 
-                            keyboardView.isVisible -> {
-                                keyboardView.visibility = View.INVISIBLE
+                            keyboardViewOrNull?.isVisible == true -> {
+                                keyboardViewOrNull?.visibility = View.INVISIBLE
                             }
 
-                            qwertyView.isVisible -> {
-                                qwertyView.visibility = View.INVISIBLE
+                            qwertyViewOrNull?.isVisible == true -> {
+                                qwertyViewOrNull?.visibility = View.INVISIBLE
                             }
                         }
-                        animateViewVisibility(keyboardSymbolView, true)
+                        val symbolView = ensureMainSymbolKeyboard(mainView)
+                        animateViewVisibility(symbolView, true)
                         suggestionRecyclerView.isVisible = false
                         if (isSymbolKeyboardShow.mode == SymbolMode.CLIPBOARD) {
                             setSymbolsClipboard(mainView = mainView)
@@ -20804,37 +21896,38 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                     } else {
                         if (isGojuonSurface()) {
                             when {
-                                gojuonView.isInvisible -> {
-                                    gojuonView.isVisible = true
+                                gojuonViewOrNull?.isInvisible == true -> {
+                                    gojuonViewOrNull?.isVisible = true
                                 }
 
-                                qwertyView.isInvisible -> {
-                                    qwertyView.isVisible = true
+                                qwertyViewOrNull?.isInvisible == true -> {
+                                    qwertyViewOrNull?.isVisible = true
                                 }
 
-                                customLayoutDefault.isInvisible -> {
-                                    customLayoutDefault.isVisible = true
+                                customLayoutDefaultOrNull?.isInvisible == true -> {
+                                    customLayoutDefaultOrNull?.isVisible = true
                                 }
                             }
                         } else {
                             when {
-                                keyboardView.isInvisible -> {
-                                    keyboardView.isVisible = true
+                                keyboardViewOrNull?.isInvisible == true -> {
+                                    keyboardViewOrNull?.isVisible = true
                                 }
 
-                                qwertyView.isInvisible -> {
-                                    qwertyView.isVisible = true
+                                qwertyViewOrNull?.isInvisible == true -> {
+                                    qwertyViewOrNull?.isVisible = true
                                 }
 
-                                customLayoutDefault.isInvisible -> {
-                                    customLayoutDefault.isVisible = true
+                                customLayoutDefaultOrNull?.isInvisible == true -> {
+                                    customLayoutDefaultOrNull?.isVisible = true
                                 }
                             }
                         }
-                        animateViewVisibility(keyboardSymbolView, false)
+                        keyboardSymbolViewOrNull?.let { animateViewVisibility(it, false) }
                         suggestionRecyclerView.isVisible = true
-                        if (customLayoutDefault.isInvisible) customLayoutDefault.visibility =
-                            View.VISIBLE
+                        customLayoutDefaultOrNull?.let {
+                            if (it.isInvisible) it.visibility = View.VISIBLE
+                        }
                     }
                 }
             }
@@ -20842,13 +21935,13 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
 
         launch {
             selectMode.collectLatest { selectMode ->
-                mainView.keyboardView.setTextToAllButtonsFromSelectMode(selectMode)
+                mainView.keyboardViewOrNull?.setTextToAllButtonsFromSelectMode(selectMode)
             }
         }
 
         launch {
             cursorMoveMode.collect { isCursorMoveMode ->
-                mainView.keyboardView.setTextToMoveCursorMode(isCursorMoveMode)
+                mainView.keyboardViewOrNull?.setTextToMoveCursorMode(isCursorMoveMode)
                 floatingKeyboardBinding?.keyboardViewFloating?.setTextToMoveCursorMode(
                     isCursorMoveMode
                 )
@@ -20972,7 +22065,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                 clipboardFloat?.updateItems(uiItems)
 
                 // 3. CustomSymbolKeyboardViewの表示を更新する
-                mainView.keyboardSymbolView.updateClipboardItems(uiItems)
+                mainView.keyboardSymbolViewOrNull?.updateClipboardItems(uiItems)
                 updateFloatingClipboardItems(uiItems)
             }
         }
@@ -21152,9 +22245,9 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                 }
         }
 
-        launch {
+        launch(Dispatchers.Main.immediate) {
             inputString.collect { string ->
-                (listOfNotNull(mainLayoutBinding?.morseView, floatingKeyboardBinding?.morseViewFloating) +
+                (listOfNotNull(mainLayoutBinding?.morseViewOrNull, floatingKeyboardBinding?.morseViewFloating) +
                     splitInputs.values.map { it.binding.morseViewFloating }).distinct().forEach { it.hasComposingText = string.isNotEmpty() }
 
                 refreshZenzFloatingCandidates()
@@ -21254,6 +22347,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                 beamWidth = conversionBeamWidth,
                 enabledDictionaryCategories = enabledDictionaryCategories,
                 learnRepository = learnedRepositoryForSuggestion(),
+                learningStrength = learningStrength,
             )
         } ?: return null
         val ngWords = if (isNgWordEnable == true) ngWordsList.value else emptyList()
@@ -21318,7 +22412,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         val rerankTargets = candidates.withIndex()
             .filter {
                 it.value.type != CANDIDATE_TYPE_TEXT_MACRO &&
-                    it.value.length.toInt() == insertString.length
+                    it.value.effectiveLength == insertString.length
             }
             .take(ZENZ_RERANK_TOP_K)
 
@@ -21513,8 +22607,10 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         candidates: List<Candidate>,
         token: CandidateRequestToken? = null,
         prefetchedKanaTypoTopK: Deferred<KanaTypoTopKResult?>? = null,
+        expectedRevision: Long = 0L,
     ): List<Candidate>? {
         if (!shouldApplyCandidateResult(insertString, token)) {
+            prefetchedKanaTypoTopK?.cancel()
             return null
         }
         val localCandidates = candidates.withoutZenzLiveSlot(insertString)
@@ -21571,9 +22667,16 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             candidateReranker.unload()
         }
 
+        val layerBReady = flickTypoCorrectorInstance?.isInitialized == true
+        if (neuralCorrectionActiveForMode && !layerBReady) {
+            // Warm up Layer B off the critical path so the first keystrokes after startup
+            // or 30s idle release never block candidate display waiting for 4.8MB model load.
+            ensureFlickTypoCorrectorPrewarmedAsync()
+        }
         val shouldRunLayerBInline = kanaTypoMode != null &&
             !isHenkan.get() &&
             neuralCorrectionActiveForMode &&
+            layerBReady &&
             (!jointRerankerEnabled || insertString.length >= 3)
 
         val cachedResult = if (kanaTypoMode != null && neuralCorrectionActiveForMode) {
@@ -21595,6 +22698,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                 originalDisplayedCandidates = displayedCandidates,
                 token = token,
                 prefetchedTopK = prefetchedKanaTypoTopK,
+                expectedRevision = expectedRevision,
             )
         } else {
             prefetchedKanaTypoTopK?.cancel()
@@ -21627,6 +22731,9 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         // Skip Layer C on short clean standalone words with NO external context (`ろく`, `ろぐ`, `きる`)
         // so dictionary frequency ordering stays 100% deterministic at 0ms.
         val rerankerEligibleForInput = jointRerankerEnabled &&
+            currentInputModeForSession == InputMode.ModeJapanese &&
+            currentInputType !in passwordTypes &&
+            stringInTail.get().isEmpty() &&
             insertString.length >= 2 &&
             (baseDisplayedCandidates.size > 1 || resolvedVerified.isNotEmpty())
         val rerankerContext = if (rerankerEligibleForInput) {
@@ -21636,13 +22743,20 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         }
         val (lc, rc) = rerankerContext
         val rerankerStyle = appPreference.joint_ime_reranker_style_preference
-        val hasStyleSensitiveTopPair = rerankerStyle != "none" &&
+        val hasStyleSensitiveTopPair = rerankerStyle != "none" && (
             com.kazumaproject.markdownhelperkeyboard.converter.candidate.NumeralCounterOrthography
                 .hasTopCandidateOrthographyPair(
                     candidates = baseDisplayedCandidates,
                     limit = 5,
                     reading = insertString,
+                ) ||
+                JointCandidateFusion.hasExplicitStyleScriptPairInTopCandidates(
+                    candidates = baseDisplayedCandidates,
+                    style = rerankerStyle,
+                    reading = insertString,
+                    limit = 5,
                 )
+            )
         val hasEffectiveContext = JointCandidateFusion.hasEffectiveExternalContext(lc, rc)
         val isZeroContextShortClean = !hasEffectiveContext &&
             insertString.length <= JointCandidateFusion.SHORT_KANA_GUARD_MAX_LENGTH &&
@@ -21672,10 +22786,12 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                 layerACandidates = baseDisplayedCandidates,
                 layerBVerified = resolvedVerified,
                 maxPoolSize = rerankerMaxK,
+                learningStrength = learningStrength,
+                hasExternalContext = hasEffectiveContext,
             )
             if (basePool.size > 1) {
                 candidateReranker.getCachedRerank(lc, rc, insertString, rerankerStyle, basePool)
-                    ?: runCatching {
+                    ?: try {
                         candidateReranker.rerank(
                             leftContext = lc,
                             rightContext = rc,
@@ -21683,8 +22799,13 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                             style = rerankerStyle,
                             candidates = basePool,
                             timeoutMs = CandidateReranker.INLINE_TIMEOUT_MS,
+                            expectedRevision = expectedRevision,
                         )
-                    }.getOrNull()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Throwable) {
+                        null
+                    }
             } else {
                 null
             }
@@ -21710,6 +22831,8 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                     bigramContextBonuses = bigramBonuses,
                 ),
             )
+        } else if (!shouldPreMergeCorrections && !resolvedCorrections.isNullOrEmpty()) {
+            KanaTypoCandidateMerger.mergeWithOriginal(baseDisplayedCandidates, resolvedCorrections)
         } else {
             baseDisplayedCandidates
         }
@@ -21724,6 +22847,8 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                     bigramContextBonuses = bigramBonuses,
                 ),
             )
+        } else if (!shouldPreMergeCorrections && !resolvedCorrections.isNullOrEmpty()) {
+            KanaTypoCandidateMerger.mergeWithOriginal(baseFullCandidates, resolvedCorrections)
         } else {
             baseFullCandidates
         }
@@ -21790,6 +22915,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             this@IMEService, this, appPreference.show_dictionary_candidate_labels_preference,
             true
         ).toString(),
+        fullLength = effectiveLength,
     )
 
     private fun candidateForAutomaticApplication(
@@ -21908,35 +23034,102 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         kanaTypoJob = null
     }
 
+    private fun invalidateRerankerAnchorContext() {
+        rerankerAnchorContext = null
+        synchronized(rerankerRecentComposingLock) {
+            rerankerRecentComposing.clear()
+        }
+    }
+
+    private fun recordRerankerComposingText(text: String) {
+        if (text.isEmpty()) return
+        synchronized(rerankerRecentComposingLock) {
+            if (rerankerRecentComposing.lastOrNull() != text) {
+                if (rerankerRecentComposing.size >= 6) {
+                    rerankerRecentComposing.removeFirst()
+                }
+                rerankerRecentComposing.addLast(text)
+            }
+        }
+    }
+
+    private fun captureRerankerAnchorIfIdle() {
+        if (rerankerAnchorContext != null) return
+        if (cursorWrittenComposing != null) return
+        if (!isNazunaRerankerActive()) return
+        if (currentInputModeForSession != InputMode.ModeJapanese || currentInputType in passwordTypes) return
+        val ic = currentInputConnection ?: return
+        val leftRaw = runCatching {
+            ic.getTextBeforeCursor(CandidateReranker.MAX_LEFT_CONTEXT_CHARS + 8, 0)?.toString().orEmpty()
+        }.getOrDefault("")
+        val rightRaw = runCatching {
+            ic.getTextAfterCursor(CandidateReranker.MAX_RIGHT_CONTEXT_CHARS + 8, 0)?.toString().orEmpty()
+        }.getOrDefault("")
+        rerankerAnchorContext = RerankerContextSanitizer.extractContext(
+            leftRaw = leftRaw,
+            rightRaw = rightRaw,
+            insertString = "",
+            tailText = stringInTail.get(),
+        )
+    }
+
     private fun readRerankerContext(insertString: String): Pair<String, String> {
+        rerankerAnchorContext?.let { return it }
         val activeComposing = lastCandidate?.takeIf {
             it.isNotEmpty() && (isHenkan.get() || shouldStartLiveConversion(insertString))
         }
         val writtenComposing = cursorWrittenComposing?.text?.takeIf { it.isNotEmpty() }
+        val recentComposing = synchronized(rerankerRecentComposingLock) {
+            rerankerRecentComposing.toList()
+        }
+        val tailText = stringInTail.get()
         val extraStripLen = maxOf(
             insertString.length,
             activeComposing?.length ?: 0,
             writtenComposing?.length ?: 0,
+            recentComposing.maxOfOrNull { it.length } ?: 0,
         ) + 8
-        val leftRaw = runCatching {
-            currentInputConnection?.getTextBeforeCursor(
-                CandidateReranker.MAX_LEFT_CONTEXT_CHARS + extraStripLen,
-                0,
-            )?.toString().orEmpty()
-        }.getOrDefault("")
-        val rightRaw = runCatching {
-            currentInputConnection?.getTextAfterCursor(
-                CandidateReranker.MAX_RIGHT_CONTEXT_CHARS + 8,
-                0,
-            )?.toString().orEmpty()
-        }.getOrDefault("")
-        return RerankerContextSanitizer.extractContext(
+        val ic = currentInputConnection
+        var ipcSucceeded = ic != null
+        val leftRaw = if (ic != null) {
+            runCatching {
+                ic.getTextBeforeCursor(
+                    CandidateReranker.MAX_LEFT_CONTEXT_CHARS + extraStripLen,
+                    0,
+                )?.toString().orEmpty()
+            }.getOrElse {
+                ipcSucceeded = false
+                ""
+            }
+        } else {
+            ""
+        }
+        val rightRaw = if (ic != null) {
+            runCatching {
+                ic.getTextAfterCursor(
+                    CandidateReranker.MAX_RIGHT_CONTEXT_CHARS + tailText.length + 8,
+                    0,
+                )?.toString().orEmpty()
+            }.getOrElse {
+                ipcSucceeded = false
+                ""
+            }
+        } else {
+            ""
+        }
+        val extracted = RerankerContextSanitizer.extractContext(
             leftRaw = leftRaw,
             rightRaw = rightRaw,
             insertString = insertString,
             activeComposing = activeComposing,
             writtenComposing = writtenComposing,
+            recentComposingCandidates = recentComposing,
+            tailText = tailText,
         )
+        if (ipcSucceeded) {
+            rerankerAnchorContext = extracted
+        }
+        return extracted
     }
 
     private suspend fun resolvePreConversionKanaTypoCorrectionInline(
@@ -21949,19 +23142,25 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         originalDisplayedCandidates: List<Candidate>,
         token: CandidateRequestToken?,
         prefetchedTopK: Deferred<KanaTypoTopKResult?>? = null,
+        expectedRevision: Long = 0L,
     ): CachedKanaTypoResult? {
         val omissionOffsetScore = appPreference.omission_search_offset_score_preference
         val flickOffsetScore =
             enableTypoCorrectionJapaneseFlickKeyboardOffsetScorePreference ?: 3000
         val totalStartNs = System.nanoTime()
 
-        val protectedByUserOrLearned = withContext(Dispatchers.Default) {
+        val protectedByUserOrLearned =
             KanaTypoUserProtection.isProtectedByOriginalCandidates(insertString, originalDisplayedCandidates) ||
-                runCatching {
-                    userDictionaryRepository.exactMatchesForConversion(insertString).isNotEmpty() ||
-                        (learnedRepositoryForSuggestion()?.findExactMatchesForConversion(insertString)?.isNotEmpty() == true)
-                }.getOrDefault(false)
-        }
+                withContext(Dispatchers.Default) {
+                    try {
+                        userDictionaryRepository.exactMatchesForConversion(insertString).isNotEmpty() ||
+                            (learnedRepositoryForSuggestion()?.findExactMatchesForConversion(insertString)?.isNotEmpty() == true)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Throwable) {
+                        false
+                    }
+                }
         if (protectedByUserOrLearned) {
             prefetchedTopK?.cancel()
             val empty = CachedKanaTypoResult(emptyList(), emptyList())
@@ -21970,21 +23169,29 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         }
 
         val topK = if (prefetchedTopK != null) {
-            runCatching { prefetchedTopK.await() }.getOrNull()
+            try {
+                prefetchedTopK.await()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                null
+            }
         } else {
-            runCatching {
+            try {
                 getOrCreateKanaTypoCorrector(mode).correctTopK(
                     rawReading = insertString,
                     mode = mode,
                     spatialPriors = spatialPriors,
                     maxPass2Candidates = 1,
                     maxReturnedCandidates = 3,
+                    expectedRevision = expectedRevision,
                 )
-            }.onFailure { error ->
-                if (error !is CancellationException) {
-                    Timber.d(error, "KanaTypoCorrector skipped for mode=%s", mode)
-                }
-            }.getOrNull()
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Throwable) {
+                Timber.d(error, "KanaTypoCorrector skipped for mode=%s", mode)
+                null
+            }
         } ?: return null
 
         if (!shouldApplyCandidateResult(insertString, token)) return null
@@ -22007,7 +23214,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         // Reuse already-computed exact-length Layer A top candidate when available to avoid a
         // redundant Viterbi pass on the raw reading.
         val cachedExactOriginal = originalDisplayedCandidates
-            .filter { it.length.toInt() == insertString.length && it.type != 9.toByte() }
+            .filter { it.effectiveLength == insertString.length && it.type != 9.toByte() }
             .take(1)
         val hasCleanNonHiraganaOriginal = cachedExactOriginal.firstOrNull()?.let { cand ->
             cand.correctionMask == 0 && cand.string.any { ch -> ch !in '\u3040'..'\u309F' && ch != 'ー' }
@@ -22305,11 +23512,11 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             GeometryKeyboard.QWERTY -> floatBinding!!.qwertyViewFloating
             GeometryKeyboard.TENKEY -> floatBinding!!.keyboardViewFloating
             GeometryKeyboard.SUMIRE -> floatBinding!!.customLayoutFloating
-        } else when (type) {
-            GeometryKeyboard.QWERTY -> main.qwertyView
-            GeometryKeyboard.TENKEY -> main.keyboardView
-            GeometryKeyboard.SUMIRE -> main.customLayoutDefault
-        }
+        } else (when (type) {
+            GeometryKeyboard.QWERTY -> main.qwertyViewOrNull
+            GeometryKeyboard.TENKEY -> main.keyboardViewOrNull
+            GeometryKeyboard.SUMIRE -> main.customLayoutDefaultOrNull
+        } ?: run { detachGeometryCandidates(); return })
         if (!body.isShown || root.width <= 0 || body.width <= 0 || body.height <= 0) { detachGeometryCandidates(); return }
         val minCandidateWidth = (96f * resources.displayMetrics.density).toInt()
         val bodyBounds = geometryBoundsInHost(body, root, android.graphics.RectF(0f, 0f, body.width.toFloat(), body.height.toFloat()))
@@ -22499,15 +23706,15 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
 
         val geometryType = if (isSymbol || splitController != null || splitLoadingJob?.isActive == true) null else geometryKeyboardForCurrentMode()
         val activeGeometryView: View? = when (geometryType) {
-            GeometryKeyboard.TENKEY -> mainView.keyboardView
-            GeometryKeyboard.SUMIRE -> mainView.customLayoutDefault
-            GeometryKeyboard.QWERTY -> mainView.qwertyView
+            GeometryKeyboard.TENKEY -> mainView.keyboardViewOrNull
+            GeometryKeyboard.SUMIRE -> mainView.customLayoutDefaultOrNull
+            GeometryKeyboard.QWERTY -> mainView.qwertyViewOrNull
             null -> null
         }
         val geometry = geometryType?.let {
             keyboardGeometryPreferences.read(it, !isPortrait).geometry
         } ?: KeyboardGeometry()
-        listOf(mainView.keyboardView, mainView.customLayoutDefault, mainView.qwertyView).forEach { view ->
+        listOfNotNull(mainView.keyboardViewOrNull, mainView.customLayoutDefaultOrNull, mainView.qwertyViewOrNull).forEach { view ->
             val active = view === activeGeometryView
             applyKeyboardGeometry(view, if (active) geometry else KeyboardGeometry(), if (active) baseHeightPx else 0) { required ->
                 if (geometryRequiredHeights[view] != required) {
@@ -22539,7 +23746,8 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             symbolKeyboardShown = false,
         )
         val configuredCandidateStripHeightDp = resolveCandidateStripHeightDp(
-            candidatesShown = candidatesShown,
+            candidatesShown = candidatesShown ||
+                CandidateStripLayoutPolicy.usesNormalZeroQueryHeight(currentCandidateStripContent),
             candidateHeightDp = prefs.candidateHeight,
             emptyHeightDp = prefs.candidateEmptyHeight
         )
@@ -22605,7 +23813,8 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                 activeCandidateHeightPx = candidateHeightPx(prefs.candidateHeight),
                 candidateTabHeightPx = if (candidateTabVisibility == true) candidateTabHeightPx else 0,
                 shortcutToolbarHeightPx = if (independentToolbarEnabled) shortcutToolbarHeightPx() else 0,
-                bottomInsetPx = systemBottomInset
+                bottomInsetPx = systemBottomInset,
+                normalZeroQueryEnabled = zeroQuerySuggestionPreference && zeroQueryDisplayAsNormalCandidate,
             )
         } else {
             null
@@ -22691,7 +23900,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             forceLayout = forceFullLayout
         )
 
-        listOf(mainView.keyboardView, mainView.customLayoutDefault, mainView.qwertyView).forEach { view ->
+        listOfNotNull(mainView.keyboardViewOrNull, mainView.customLayoutDefaultOrNull, mainView.qwertyViewOrNull).forEach { view ->
             val params = view.layoutParams as? FrameLayout.LayoutParams ?: return@forEach
             if (sidePlacement && view === activeGeometryView) {
                 val targetWidth = desiredWidth - sideWidth
@@ -22710,14 +23919,16 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         mainView.root.post { refreshGeometryCandidates() }
 
         if (isSymbol) {
-            (mainView.keyboardSymbolView.layoutParams as? FrameLayout.LayoutParams)?.let { param ->
-                // The root reserves the navigation-bar inset as bottom padding, so the
-                // symbol surface should consume the complete content budget. Shrinking
-                // it by a fixed portrait-only amount leaves an empty strip above the
-                // bottom-aligned view.
-                param.height = contentKeyboardHeight.coerceAtLeast(0)
-                param.width = finalKeyboardWidth
-                mainView.keyboardSymbolView.layoutParams = param
+            mainView.keyboardSymbolViewOrNull?.let { symbolView ->
+                (symbolView.layoutParams as? FrameLayout.LayoutParams)?.let { param ->
+                    // The root reserves the navigation-bar inset as bottom padding, so the
+                    // symbol surface should consume the complete content budget. Shrinking
+                    // it by a fixed portrait-only amount leaves an empty strip above the
+                    // bottom-aligned view.
+                    param.height = contentKeyboardHeight.coerceAtLeast(0)
+                    param.width = finalKeyboardWidth
+                    symbolView.layoutParams = param
+                }
             }
         }
 
@@ -22824,14 +24035,14 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             }
         }
 
-        listOf(
+        listOfNotNull(
             mainView.suggestionViewParent,
-            mainView.keyboardView,
-            mainView.gojuonView,
-            mainView.morseView,
-            mainView.customLayoutDefault,
-            mainView.qwertyView,
-            mainView.gemmaHandwritingKeyboard,
+            mainView.keyboardViewOrNull,
+            mainView.gojuonViewOrNull,
+            mainView.morseViewOrNull,
+            mainView.customLayoutDefaultOrNull,
+            mainView.qwertyViewOrNull,
+            mainView.gemmaHandwritingKeyboardOrNull,
             mainView.candidatesRowView
         ).forEach { view ->
             (view.layoutParams as? FrameLayout.LayoutParams)?.let { params ->
@@ -22904,10 +24115,12 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             mainView = mainView,
             keyboardBodyHeightPx = heightPx
         )
-        updateLuminousBlobEffectBounds(
-            blobView = mainView.luminousBlobEffectView,
-            heightPx = heightPx
-        )
+        mainView.luminousBlobEffectViewOrNull?.let {
+            updateLuminousBlobEffectBounds(
+                blobView = it,
+                heightPx = heightPx
+            )
+        }
 
         if (
             mainView.root.paddingLeft != 0 ||
@@ -23058,14 +24271,14 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                 keyboardBottomMargin
             }
 
-        listOf(
+        listOfNotNull(
             mainView.suggestionViewParent,
-            mainView.keyboardView,
-            mainView.gojuonView,
-            mainView.morseView,
-            mainView.customLayoutDefault,
-            mainView.qwertyView,
-            mainView.gemmaHandwritingKeyboard,
+            mainView.keyboardViewOrNull,
+            mainView.gojuonViewOrNull,
+            mainView.morseViewOrNull,
+            mainView.customLayoutDefaultOrNull,
+            mainView.qwertyViewOrNull,
+            mainView.gemmaHandwritingKeyboardOrNull,
         ).forEach { view ->
             (view.layoutParams as? FrameLayout.LayoutParams)?.let { params ->
                 if (view != mainView.suggestionViewParent) params.height = heightPx
@@ -23090,10 +24303,12 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             mainView = mainView,
             keyboardBodyHeightPx = heightPx
         )
-        updateLuminousBlobEffectBounds(
-            blobView = mainView.luminousBlobEffectView,
-            heightPx = heightPx
-        )
+        mainView.luminousBlobEffectViewOrNull?.let {
+            updateLuminousBlobEffectBounds(
+                blobView = it,
+                heightPx = heightPx
+            )
+        }
 
         // Adjust suggestion view constraints since it's no longer attached to the parent bottom
         val params = mainView.suggestionVisibility.layoutParams as ConstraintLayout.LayoutParams
@@ -23213,38 +24428,30 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         if (isVisible) {
             mainLayoutBinding?.apply {
                 when {
-                    customLayoutDefault.isInvisible -> {
-                        animateViewVisibility(
-                            customLayoutDefault, isVisible = true, true
-                        )
+                    customLayoutDefaultOrNull?.isInvisible == true -> {
+                        customLayoutDefaultOrNull?.let { animateViewVisibility(it, isVisible = true, true) }
                     }
 
-                    keyboardView.isInvisible -> {
-                        animateViewVisibility(
-                            keyboardView, isVisible = true, true
-                        )
+                    keyboardViewOrNull?.isInvisible == true -> {
+                        keyboardViewOrNull?.let { animateViewVisibility(it, isVisible = true, true) }
                     }
 
-                    qwertyView.isInvisible -> {
-                        animateViewVisibility(
-                            qwertyView, isVisible = true, true
-                        )
+                    qwertyViewOrNull?.isInvisible == true -> {
+                        qwertyViewOrNull?.let { animateViewVisibility(it, isVisible = true, true) }
                     }
 
-                    gojuonView.isInvisible -> {
-                        animateViewVisibility(
-                            gojuonView, isVisible = true, true
-                        )
+                    gojuonViewOrNull?.isInvisible == true -> {
+                        gojuonViewOrNull?.let { animateViewVisibility(it, isVisible = true, true) }
                     }
                 }
             }
         } else {
             mainLayoutBinding?.apply {
                 when {
-                    keyboardView.isVisible -> keyboardView.visibility = View.INVISIBLE
-                    qwertyView.isVisible -> qwertyView.visibility = View.INVISIBLE
-                    customLayoutDefault.isVisible -> customLayoutDefault.visibility = View.INVISIBLE
-                    gojuonView.isVisible -> gojuonView.visibility = View.INVISIBLE
+                    keyboardViewOrNull?.isVisible == true -> keyboardViewOrNull?.visibility = View.INVISIBLE
+                    qwertyViewOrNull?.isVisible == true -> qwertyViewOrNull?.visibility = View.INVISIBLE
+                    customLayoutDefaultOrNull?.isVisible == true -> customLayoutDefaultOrNull?.visibility = View.INVISIBLE
+                    gojuonViewOrNull?.isVisible == true -> gojuonViewOrNull?.visibility = View.INVISIBLE
                 }
             }
         }
@@ -23258,6 +24465,9 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             refreshCandidateStripContent(candidatesShown = true)
             scheduleExpandedSideCandidateFirstRow()
         } else if (wasExpanded) {
+            if (isNormalZeroQueryCandidatesShown()) {
+                refreshCandidateStripContent(candidatesShown = false)
+            }
             // The expanded list remains visible until its closing animation finishes.
             // Reattach side candidates after it is gone, without waiting for another keystroke.
             mainView.root.postDelayed({
@@ -23337,15 +24547,72 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         }
     }
 
+    private fun hasExpandableCandidateStripContent(): Boolean =
+        (currentCandidateStripContent as? CandidateStripContent.Candidates)?.candidates?.isNotEmpty() == true ||
+            isNormalZeroQueryCandidatesShown()
+
+    private fun applyCandidateFullscreenButtonVisibility(enabled: Boolean) {
+        val changed = candidateFullscreenButtonVisibility != enabled
+        candidateFullscreenButtonVisibility = enabled
+        if (!enabled) {
+            mainLayoutBinding?.suggestionVisibility?.let { button ->
+                button.animate().cancel()
+                button.visibility = View.GONE
+            }
+            floatingKeyboardBinding?.suggestionVisibility?.let { button ->
+                button.animate().cancel()
+                button.visibility = View.GONE
+            }
+            if (!_suggestionViewStatus.value) {
+                _suggestionViewStatus.value = true
+            }
+            return
+        }
+        if (!changed || !isInputViewActive || suppressSuggestions) return
+        val softwareKeyboardVisible = physicalKeyboardEnable.replayCache.firstOrNull() != true
+        if (!softwareKeyboardVisible) return
+        val shouldShow = CandidateFullscreenButtonPolicy.shouldShow(
+            buttonEnabled = true,
+            floatingCandidateSurfaceActive = floatingCandidateSurfaceActive,
+            hasExpandableCandidates = hasExpandableCandidateStripContent(),
+        )
+        if (!shouldShow) return
+        if (isKeyboardFloatingMode == true) {
+            floatingKeyboardBinding?.suggestionVisibility?.let { button ->
+                animateSuggestionImageViewVisibility(button, true)
+            }
+        } else {
+            mainLayoutBinding?.let { binding ->
+                if (binding.keyboardViewOrNull?.isVisible == true ||
+                    binding.morseViewOrNull?.isVisible == true ||
+                    binding.gojuonViewOrNull?.isVisible == true ||
+                    binding.qwertyViewOrNull?.isVisible == true ||
+                    binding.customLayoutDefaultOrNull?.isVisible == true
+                ) {
+                    animateSuggestionImageViewVisibility(binding.suggestionVisibility, true)
+                }
+            }
+        }
+    }
+
     private fun animateSuggestionImageViewVisibility(
         mainView: View, isVisible: Boolean
     ) {
         mainView.post {
-            if (floatingCandidateSurfaceActive && mainView === mainLayoutBinding?.suggestionVisibility) {
+            val isFullscreenButton = mainView === mainLayoutBinding?.suggestionVisibility ||
+                mainView === floatingKeyboardBinding?.suggestionVisibility
+            if (isFullscreenButton && !CandidateFullscreenButtonPolicy.shouldShow(
+                    buttonEnabled = candidateFullscreenButtonVisibility,
+                    floatingCandidateSurfaceActive = floatingCandidateSurfaceActive &&
+                        mainView === mainLayoutBinding?.suggestionVisibility,
+                    hasExpandableCandidates = true,
+                )
+            ) {
                 mainView.animate().cancel()
                 mainView.visibility = View.GONE
                 return@post
             }
+            mainView.animate().cancel()
             mainView.pivotX = mainView.width / 2f
             mainView.pivotY = mainView.height / 2f
 
@@ -23360,6 +24627,12 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                         mainView.scaleY = 1f
                     }.start()
             } else {
+                if (mainView.visibility != View.VISIBLE) {
+                    mainView.visibility = View.GONE
+                    mainView.scaleX = 1f
+                    mainView.scaleY = 1f
+                    return@post
+                }
                 mainView.visibility = View.VISIBLE
                 mainView.scaleX = 1f
                 mainView.scaleY = 1f
@@ -23478,11 +24751,6 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                 refreshReconversionUi()
                 return
             }
-            if (BuildConfig.APP_EDITION == "lite" && currentInputModeForSession == InputMode.ModeEnglish &&
-                string.length == 1 && string.isAllEnglishLetters()
-            ) {
-                prepareEnglishDictionaryCache(currentInputEditorInfo)
-            }
             showInitialEnglishCaseCandidates(string, mainView)
             if (qwertyMode.value == TenKeyQWERTYMode.TenKeyQWERTY) {
                 handleTenKeyQwertyInput(string)
@@ -23490,6 +24758,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                 handleDefaultInput(string)
             }
         } else {
+            deferredLiveComposingInput = null
             if (stringInTail.get().isNotEmpty()) {
                 if (!matchedEditorBoundary) {
                     setComposingText(stringInTail.get(), 1)
@@ -23551,13 +24820,13 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                 }
             }
             if (isGojuonSurface()) {
-                mainView.gojuonView.apply {
+                mainView.gojuonViewOrNull?.apply {
                     setSideKeySpaceDrawable(
                         cachedSpaceDrawable
                     )
                 }
             } else {
-                mainView.keyboardView.apply {
+                mainView.keyboardViewOrNull?.apply {
                     setSideKeySpaceDrawable(
                         cachedSpaceDrawable
                     )
@@ -23591,23 +24860,14 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
      * TenKeyQWERTYモードの入力処理を担当します。
      */
     private fun handleTenKeyQwertyInput(string: String) {
+        captureRerankerAnchorIfIdle()
         val spannable = createSpannableWithTail(string)
+        // Dispatch conversion on kanaKanjiConversionDispatcher before the synchronous
+        // setComposingText Binder IPC so conversion overlaps with editor IPC in parallel.
         requestCandidateRefresh(CandidateShowFlag.Updating, string)
-        if (!shouldDeferComposingForLiveConversion(string)) {
-            setComposingTextPreEdit(
-                inputString = string,
-                spannableString = spannable,
-                backgroundColor = if (customComposingTextPreference == true) {
-                    inputCompositionBackgroundColor
-                        ?: getColor(com.kazumaproject.core.R.color.char_in_edit_color)
-                } else {
-                    getColor(com.kazumaproject.core.R.color.char_in_edit_color)
-                },
-                textColor = if (customComposingTextPreference == true) inputCompositionTextColor else null
-            )
-        }
         if (isLiveConversionEnable != true) {
-            // ライブ変換が無効な場合は、入力されたテキストをそのまま表示します。
+            deferredLiveComposingInput = null
+            // ライブ変換が無効な場合は、入力されたテキストを編集後スタイルで 1 回の IPC で表示します。
             setComposingTextAfterEdit(
                 inputString = string,
                 spannableString = spannable,
@@ -23623,20 +24883,8 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                     null
                 }
             )
-        }
-    }
-
-    /**
-     * TenKeyQWERTY以外のモードの入力処理を担当します。
-     */
-    private fun handleDefaultInput(string: String) {
-        if (qwertyMode.value == TenKeyQWERTYMode.Custom) {
-            renderCustomKeyboardComposingText(string)
-            requestCandidateRefresh(CandidateShowFlag.Updating, string)
-            return
-        }
-        val spannable = createSpannableWithTail(string)
-        if (!shouldDeferComposingForLiveConversion(string)) {
+        } else if (!shouldDeferComposingForLiveConversion(string)) {
+            deferredLiveComposingInput = null
             setComposingTextPreEdit(
                 inputString = string,
                 spannableString = spannable,
@@ -23648,8 +24896,56 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                 },
                 textColor = if (customComposingTextPreference == true) inputCompositionTextColor else null
             )
+        } else {
+            deferredLiveComposingInput = string
         }
+    }
+
+    /**
+     * TenKeyQWERTY以外のモードの入力処理を担当します。
+     */
+    private fun handleDefaultInput(string: String) {
+        captureRerankerAnchorIfIdle()
+        if (qwertyMode.value == TenKeyQWERTYMode.Custom) {
+            requestCandidateRefresh(CandidateShowFlag.Updating, string)
+            if (customToggleRenderedInput == string &&
+                customToggleRemainingMillis() > 0 &&
+                !isCustomToggleDirectInput() &&
+                composingTextArbiter.hasCanonicalText()
+            ) {
+                customToggleRenderedInput = null
+                deferredLiveComposingInput = null
+                return
+            }
+            customToggleRenderedInput = null
+            if (!shouldDeferComposingForLiveConversion(string)) {
+                deferredLiveComposingInput = null
+                renderCustomKeyboardComposingText(string)
+            } else {
+                deferredLiveComposingInput = string
+            }
+            return
+        }
+        val spannable = createSpannableWithTail(string)
+        // Dispatch conversion on kanaKanjiConversionDispatcher before the synchronous
+        // setComposingText Binder IPC so conversion overlaps with editor IPC in parallel.
         requestCandidateRefresh(CandidateShowFlag.Updating, string)
+        if (!shouldDeferComposingForLiveConversion(string)) {
+            deferredLiveComposingInput = null
+            setComposingTextPreEdit(
+                inputString = string,
+                spannableString = spannable,
+                backgroundColor = if (customComposingTextPreference == true) {
+                    inputCompositionBackgroundColor
+                        ?: getColor(com.kazumaproject.core.R.color.char_in_edit_color)
+                } else {
+                    getColor(com.kazumaproject.core.R.color.char_in_edit_color)
+                },
+                textColor = if (customComposingTextPreference == true) inputCompositionTextColor else null
+            )
+        } else {
+            deferredLiveComposingInput = string
+        }
         if (isLiveConversionEnable != true) {
             scheduleDefaultInputFinalize(string)
         }
@@ -23713,14 +25009,30 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         }
     }
 
+    private fun isCustomRomajiPendingLatinInput(input: String): Boolean =
+        qwertyMode.value == TenKeyQWERTYMode.Custom &&
+            isCustomLayoutRomajiMode &&
+            input.lastOrNull()?.isLatinAlphabet() == true
+
     private fun shouldStartLiveConversion(input: String): Boolean {
+        if (isCustomRomajiPendingLatinInput(input)) return false
         return isLiveConversionEnable == true && input.length >= liveConversionStartLength
     }
 
-    private fun shouldDeferComposingForLiveConversion(input: String): Boolean =
+    private fun shouldDeferComposingForLiveConversion(input: String): Boolean {
         // English typing must reach the editor while the candidate search runs.
-        currentInputModeForSession != InputMode.ModeEnglish &&
-            isFlickOnlyMode == true && shouldStartLiveConversion(input)
+        if (currentInputModeForSession == InputMode.ModeEnglish) return false
+        if (!shouldStartLiveConversion(input)) return false
+        if (hasConvertedKatakana || suppressSuggestions || suggestionClickNum > 0 || isHenkan.get()) return false
+        if (remainingEditorBoundaryLiveConversionDelayMillis() > 0L) return false
+
+        return if (qwertyMode.value == TenKeyQWERTYMode.Custom) {
+            if (isCustomLayoutDirectMode) return false
+            customToggleRemainingMillis() == 0L
+        } else {
+            isFlickOnlyMode == true
+        }
+    }
 
     object FlickLatencyTelemetry {
         @Volatile
@@ -23745,16 +25057,110 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         var lastRequestInput: String = ""
     }
 
+    private fun propagateCancelRevision(cancelRevision: Long) {
+        cancelPrelaunchedCoreQuery()
+        // Lock-free cooperative cancellation into C++ Backward A*, Layer B, and Nazuna (~10 ns each)
+        kanaKanjiConversionSession?.setCancelRevision(cancelRevision)
+        flickTypoCorrectorInstance?.setCancelRevision(cancelRevision)
+        if (candidateRerankerInitialized) {
+            candidateReranker.setCancelRevision(cancelRevision)
+        }
+    }
+
     private fun requestCandidateRefresh(
         flag: CandidateShowFlag,
         input: String = inputString.value,
         applyLiveImmediately: Boolean = false,
     ) {
-        val req = candidateRefreshCoordinator.request(input, flag, applyLiveImmediately)
-        FlickLatencyTelemetry.lastRequestInput = input
-        FlickLatencyTelemetry.lastRequestPublishedNs = req.publishedAtNanos
-        // Phase 3: lock-free cooperative cancellation into C++ Backward A* (~10 ns)
-        kanaKanjiConversionSession?.setCancelRevision(req.revision)
+        failedCandidateRefreshRevision = -1L
+        cancelPrelaunchedCoreQuery()
+        candidateRefreshCoordinator.request(
+            input = input,
+            flag = flag,
+            applyLiveImmediately = applyLiveImmediately,
+        ) { req ->
+            FlickLatencyTelemetry.lastRequestInput = input
+            FlickLatencyTelemetry.lastRequestPublishedNs = req.publishedAtNanos
+            propagateCancelRevision(req.cancelRevision)
+            maybePrelaunchCoreQuery(req, input, flag)
+        }
+    }
+
+    private fun maybePrelaunchCoreQuery(
+        req: CandidateRefreshRequest,
+        input: String,
+        flag: CandidateShowFlag,
+    ) {
+        if (flag != CandidateShowFlag.Updating ||
+            input.isEmpty() ||
+            suppressSuggestions ||
+            suggestionClickNum > 0 ||
+            currentInputModeForSession != InputMode.ModeJapanese ||
+            Looper.myLooper() != Looper.getMainLooper() ||
+            !kanaKanjiEngineReady.isCompleted ||
+            systemUserDictionaryLoadJob?.isActive == true
+        ) {
+            return
+        }
+        val mainView = mainLayoutBinding ?: return
+        val mode = CandidateQueryModeResolver.resolve(
+            tabVisible = candidateTabVisibility == true,
+            tabOrder = candidateTabOrder,
+            selectedPosition = mainView.candidateTabLayout.selectedTabPosition,
+        )
+        if (mode == CandidateQueryMode.EISUKANA) return
+        if (canRunBest1LivePreviewFastPath(input, mode)) return
+        val learnRepo = learnedRepositoryForSuggestion()
+        val deferred = scope.async(kanaKanjiConversionDispatcher) {
+            queryKanaKanjiCore(
+                input = input,
+                mode = mode,
+                learnRepository = learnRepo,
+                expectedRevision = req.cancelRevision,
+            )
+        }
+        prelaunchedCoreQuery.getAndSet(
+            PrelaunchedCoreQuery(
+                cancelRevision = req.cancelRevision,
+                input = input,
+                mode = mode,
+                learnRepository = learnRepo,
+                deferred = deferred,
+            )
+        )?.deferred?.cancel()
+    }
+
+    private suspend fun awaitPrelaunchedOrQueryKanaKanjiCore(
+        input: String,
+        mode: CandidateQueryMode,
+        learnRepository: LearnRepository?,
+        expectedRevision: Long,
+    ): KanaKanjiQueryResult {
+        val pre = prelaunchedCoreQuery.getAndSet(null)
+        if (pre != null) {
+            if (pre.cancelRevision == expectedRevision &&
+                pre.input == input &&
+                pre.mode == mode &&
+                pre.learnRepository === learnRepository
+            ) {
+                return try {
+                    pre.deferred.await()
+                } catch (e: CancellationException) {
+                    pre.deferred.cancel(e)
+                    throw e
+                }
+            } else {
+                pre.deferred.cancel()
+            }
+        }
+        return withContext(kanaKanjiConversionDispatcher) {
+            queryKanaKanjiCore(
+                input = input,
+                mode = mode,
+                learnRepository = learnRepository,
+                expectedRevision = expectedRevision,
+            )
+        }
     }
 
     private fun restoreRawComposingTextAfterCandidateFailure(
@@ -23762,7 +25168,8 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
     ) {
         if (!candidateRefreshCoordinator.isCurrent(request)) return
         if (request.input.isEmpty() || inputString.value != request.input) return
-        if (!shouldStartLiveConversion(request.input) || isFlickOnlyMode != true) return
+        failedCandidateRefreshRevision = request.revision
+        if (!shouldDeferComposingForLiveConversion(request.input)) return
 
         applyRawComposingFallback(request.input)
     }
@@ -23893,7 +25300,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         )
         if (cursorWrittenComposing !== previousWrite || composingTextArbiter.isPreviewVisible()) {
             val resolvedSegments = when {
-                candidate.length.toInt() != input.length -> emptyList()
+                candidate.effectiveLength != input.length -> emptyList()
                 candidate.conversionSegments.isNotEmpty() -> candidate.conversionSegments
                 latestCandidateSegmentInput == input -> latestCandidateSegmentsByString[commitString].orEmpty()
                 else -> emptyList()
@@ -23961,7 +25368,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
     ): List<Int> {
         val result = engineResult ?: return emptyList()
         for (candidate in mergedCandidates) {
-            if (candidate.length.toInt() != input.length) continue
+            if (candidate.effectiveLength != input.length) continue
             // Merging can attach ruby paths or keep a dictionary duplicate with different
             // scores/types. Those changes must not discard the engine's reading boundaries.
             val engineCandidate = result.candidates.firstOrNull {
@@ -24077,7 +25484,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         val templateCandidates = getLegacyUserTemplateCandidates(input)
         val ngWords = if (isNgWordEnable == true) ngWordsList.value else emptyList()
         val filteredCandidates = (templateCandidates + result.candidates + romajiCandidates).filter {
-            it.length.toInt() == input.length &&
+            it.effectiveLength == input.length &&
                 !NgWordMatcher.matchesAny(input, it.string, ngWords)
         }.withoutHentaiganaCandidatesIfNeeded()
         val candidates = CandidateDisplayMerger.merge(
@@ -24110,7 +25517,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                 ?.candidates
                 ?.withoutZenzLiveSlot(targetSegment.reading)
                 ?.filter { cand ->
-                    (cand.length.toInt() == targetSegment.reading.length ||
+                    (cand.effectiveLength == targetSegment.reading.length ||
                         cand.type == CANDIDATE_TYPE_KANA_TYPO_CORRECTION ||
                         (cand.correctionMask and com.kazumaproject.markdownhelperkeyboard.converter.candidate.ConversionCorrection.TAIL_PREDICTION) != 0) &&
                         !NgWordMatcher.matchesAny(targetSegment.reading, cand.string, ngWords)
@@ -24143,6 +25550,8 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                 layerACandidates = candidates,
                 layerBVerified = emptyList(),
                 maxPoolSize = appPreference.joint_ime_reranker_max_candidates_preference,
+                learningStrength = learningStrength,
+                hasExternalContext = JointCandidateFusion.hasEffectiveExternalContext(segLeft, segRight),
             )
             if (pool.size > 1) {
                 val reranked = candidateReranker.getCachedRerank(segLeft, segRight, targetSegment.reading, style, pool)
@@ -24917,7 +26326,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             currentInputModeForSession = defaultInputModeFor(currentInputType)
             Timber.d("setCurrentInputType: $currentInputType $inputType ${attribute.hintText} ${attribute.actionId} ${attribute.fieldName} ${attribute.inputType} ")
             if (isGojuonSurface()) {
-                mainLayoutBinding?.gojuonView?.apply {
+                mainLayoutBinding?.gojuonViewOrNull?.apply {
                     when (currentInputType) {
                         InputTypeForIME.Text,
                         InputTypeForIME.TypeNull,
@@ -25034,7 +26443,27 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                     }
                 }
             } else {
-                mainLayoutBinding?.keyboardView?.apply {
+                // Always update mode state even when TenKey has not been inflated yet
+                // (e.g., QWERTY, Romaji, Sumire, Custom, Morse, or Floating sessions),
+                // otherwise leaving a Number field leaves _tenKeyQWERTYMode stuck on Number.
+                when (currentInputType) {
+                    InputTypeForIME.Number,
+                    InputTypeForIME.NumberDecimal,
+                    InputTypeForIME.NumberPassword,
+                    InputTypeForIME.NumberSigned,
+                    InputTypeForIME.Phone,
+                    InputTypeForIME.Date,
+                    InputTypeForIME.Datetime,
+                    InputTypeForIME.Time,
+                        -> {
+                        _tenKeyQWERTYMode.update { TenKeyQWERTYMode.Number }
+                    }
+
+                    else -> {
+                        setFirstKeyboardType()
+                    }
+                }
+                mainLayoutBinding?.keyboardViewOrNull?.apply {
                     when (currentInputType) {
                         InputTypeForIME.Text,
                         InputTypeForIME.TypeNull,
@@ -25055,7 +26484,6 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                             this.setSideKeyEnterDrawable(
                                 cachedArrowRightDrawable
                             )
-                            setFirstKeyboardType()
                         }
 
                         InputTypeForIME.TextMultiLine,
@@ -25068,7 +26496,6 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                             this.setSideKeyEnterDrawable(
                                 cachedReturnDrawable
                             )
-                            setFirstKeyboardType()
                         }
 
                         InputTypeForIME.TextEmailSubject, InputTypeForIME.TextNextLine -> {
@@ -25077,7 +26504,6 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                             this.setSideKeyEnterDrawable(
                                 cachedTabDrawable
                             )
-                            setFirstKeyboardType()
                         }
 
                         InputTypeForIME.TextDone -> {
@@ -25086,7 +26512,6 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                             this.setSideKeyEnterDrawable(
                                 cachedCheckDrawable
                             )
-                            setFirstKeyboardType()
                         }
 
                         InputTypeForIME.TextSend -> {
@@ -25095,7 +26520,6 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                             this.setSideKeyEnterDrawable(
                                 cachedArrowRightDrawable
                             )
-                            setFirstKeyboardType()
                         }
 
                         InputTypeForIME.TextWebSearchView, InputTypeForIME.TextWebSearchViewFireFox, InputTypeForIME.TextSearchView -> {
@@ -25104,7 +26528,6 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                             this.setSideKeyEnterDrawable(
                                 cachedSearchDrawable
                             )
-                            setFirstKeyboardType()
                         }
 
                         InputTypeForIME.TextEmailAddress,
@@ -25120,7 +26543,6 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                             this.setSideKeyEnterDrawable(
                                 cachedArrowRightDrawable
                             )
-                            setFirstKeyboardType()
                         }
 
                         InputTypeForIME.None, InputTypeForIME.TextNotCursorUpdate -> {
@@ -25129,7 +26551,6 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                             this.setSideKeyEnterDrawable(
                                 cachedArrowRightDrawable
                             )
-                            setFirstKeyboardType()
                         }
 
                         InputTypeForIME.Number,
@@ -25140,9 +26561,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                         InputTypeForIME.Date,
                         InputTypeForIME.Datetime,
                         InputTypeForIME.Time,
-                            -> {
-                            _tenKeyQWERTYMode.update { TenKeyQWERTYMode.Number }
-                        }
+                            -> Unit
 
                     }
                 }
@@ -25249,7 +26668,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                         InputTypeForIME.Time,
                             -> {
                             setCurrentMode(InputMode.ModeNumber)
-                            setSideKeyPreviousState(true)
+                            setSideKeyPreviousState(false)
                             this.setSideKeyEnterDrawable(
                                 cachedArrowRightDrawable
                             )
@@ -25261,7 +26680,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                     floatingKeyboardBinding?.gojuonViewFloating?.apply {
                         currentInputMode.set(currentInputModeForSession)
                         setInputModeSwitchState()
-                        setSideKeyPreviousState(currentInputModeForSession != InputMode.ModeEnglish)
+                        setSideKeyPreviousState(currentInputModeForSession != InputMode.ModeNumber)
                     }
                     floatingKeyboardBinding?.let {
                         setDrawableToEnterKeyCorrespondingToImeOptionsFloating(it)
@@ -25426,7 +26845,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
 
             adapter.setOnPhysicalKeyboardListener {
                 mainView.apply {
-                    if (morseView.isVisible || keyboardView.isVisible || customLayoutDefault.isVisible || qwertyView.isVisible || gojuonView.isVisible) {
+                    if (morseViewOrNull?.isVisible == true || keyboardViewOrNull?.isVisible == true || customLayoutDefaultOrNull?.isVisible == true || qwertyViewOrNull?.isVisible == true || gojuonViewOrNull?.isVisible == true) {
                         disableKeyboardLayoutEditMode()
                         hideAllKeyboards()
                         val heightPx = dpToPx(40f)
@@ -25625,6 +27044,13 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                     }
                 }
             }
+            adapter.setOnZeroQueryCandidateClickListener { candidate ->
+                feverSoftwareOperation {
+                    vibrate()
+                    _suggestionViewStatus.value = true
+                    commitZeroQueryCandidate(candidate)
+                }
+            }
         }
         mainView.suggestionRecyclerView.apply {
             itemAnimator = null
@@ -25637,29 +27063,35 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         }
         suggestionAdapter.apply {
             mainView.candidatesRowView.layoutManager = flexboxLayoutManagerRow
-            floatingKeyboardBinding?.let { floatingKeyboardLayoutBinding ->
-                floatingKeyboardLayoutBinding.suggestionRecyclerView.let { sRecyclerView ->
-                    sRecyclerView.layoutManager = FlexboxLayoutManager(applicationContext).apply {
-                        flexDirection = FlexDirection.COLUMN
-                    }
-                    sRecyclerView.itemAnimator = null
-                    sRecyclerView.isFocusable = false
-                }
-                floatingKeyboardLayoutBinding.candidatesRowView.let { fullCandidateView ->
-                    fullCandidateView.itemAnimator = null
-                    fullCandidateView.isFocusable = false
-                    fullCandidateView.layoutManager =
-                        FlexboxLayoutManager(applicationContext).apply {
-                            flexDirection = FlexDirection.ROW
-                            justifyContent = JustifyContent.FLEX_START
-                        }
-                }
-            }
+            floatingKeyboardBinding?.let(::configureFloatingSuggestionViews)
         }
         mainView.suggestionVisibility.setOnClickListener {
+            if (!candidateFullscreenButtonVisibility) return@setOnClickListener
             _suggestionViewStatus.update { !it }
         }
-        floatingKeyboardBinding?.suggestionVisibility?.setOnClickListener {
+    }
+
+    private fun configureFloatingSuggestionViews(
+        floatingKeyboardLayoutBinding: FloatingKeyboardLayoutBinding,
+    ) {
+        floatingKeyboardLayoutBinding.suggestionRecyclerView.let { sRecyclerView ->
+            sRecyclerView.layoutManager = FlexboxLayoutManager(applicationContext).apply {
+                flexDirection = FlexDirection.COLUMN
+            }
+            sRecyclerView.itemAnimator = null
+            sRecyclerView.isFocusable = false
+        }
+        floatingKeyboardLayoutBinding.candidatesRowView.let { fullCandidateView ->
+            fullCandidateView.itemAnimator = null
+            fullCandidateView.isFocusable = false
+            fullCandidateView.layoutManager =
+                FlexboxLayoutManager(applicationContext).apply {
+                    flexDirection = FlexDirection.ROW
+                    justifyContent = JustifyContent.FLEX_START
+                }
+        }
+        floatingKeyboardLayoutBinding.suggestionVisibility.setOnClickListener {
+            if (!candidateFullscreenButtonVisibility) return@setOnClickListener
             _suggestionViewStatus.update { !it }
         }
     }
@@ -25772,7 +27204,8 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                                 SuggestionAdapter.VIEW_TYPE_CUSTOM_LAYOUT_PICKER,
                                 SuggestionAdapter.VIEW_TYPE_SHORTCUT,
                                 SuggestionAdapter.VIEW_TYPE_INLINE_TOGGLE,
-                                SuggestionAdapter.VIEW_TYPE_INLINE_SUGGESTION -> spanCount
+                                SuggestionAdapter.VIEW_TYPE_INLINE_SUGGESTION,
+                                SuggestionAdapter.VIEW_TYPE_ZERO_QUERY_TOGGLE -> spanCount
                                 else -> 1
                             }
                         }
@@ -26066,15 +27499,15 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
 
     private fun resolveNormalKeyboardLayoutEditTargetView(mainView: MainLayoutBinding): View? {
         return if (KeyboardLayoutEditTarget.from(qwertyMode.value) in setOf(KeyboardLayoutEditTarget.QwertyFamily, KeyboardLayoutEditTarget.Romaji)) {
-            mainView.qwertyView.takeIf { it.isVisible } ?: mainView.qwertyView
+            mainView.qwertyViewOrNull?.takeIf { it.isVisible } ?: mainView.qwertyViewOrNull
         } else {
-            listOf(
-                mainView.keyboardView,
-                mainView.customLayoutDefault,
-                mainView.gojuonView,
-                mainView.morseView,
+            listOfNotNull(
+                mainView.keyboardViewOrNull,
+                mainView.customLayoutDefaultOrNull,
+                mainView.gojuonViewOrNull,
+                mainView.morseViewOrNull,
                 mainView.candidatesRowView,
-            ).firstOrNull { it.isVisible } ?: mainView.keyboardView
+            ).firstOrNull { it.isVisible } ?: mainView.keyboardViewOrNull
         }
     }
 
@@ -26493,15 +27926,21 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         )
     }
 
-    private fun applyCandidateTabSuggestionOffset(
+    private fun applyCandidateStripOffset(
         mainView: MainLayoutBinding,
-        showCandidateTab: Boolean
+        presentation: CandidateStripPresentation,
     ) {
         if (floatingCandidateSurfaceActive) return
-        val tabOffset = if (showCandidateTab) candidateTabHeightPx(mainView) else 0
+        // The WRAP_CONTENT strip must not measure into the independent toolbar above it.
+        val topOffset = when {
+            presentation.showCandidateTab -> candidateTabHeightPx(mainView)
+            presentation.showIndependentShortcutToolbar && isNormalZeroQueryCandidatesShown() ->
+                shortcutToolbarHeightPx()
+            else -> 0
+        }
         (mainView.suggestionViewParent.layoutParams as? FrameLayout.LayoutParams)?.let { params ->
-            if (params.topMargin != tabOffset) {
-                params.topMargin = tabOffset
+            if (params.topMargin != topOffset) {
+                params.topMargin = topOffset
                 mainView.suggestionViewParent.layoutParams = params
             }
         }
@@ -26560,7 +27999,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
 
     private fun applyCandidateStripPresentation(presentation: CandidateStripPresentation) {
         val mainView = mainLayoutBinding ?: return
-        applyCandidateTabSuggestionOffset(mainView, presentation.showCandidateTab)
+        applyCandidateStripOffset(mainView, presentation)
         mainView.candidateTabLayout.isVisible = presentation.showCandidateTab
         if (presentation.resetCandidateTabSelection) {
             val tab = mainView.candidateTabLayout.getTabAt(0)
@@ -26587,7 +28026,8 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
 
     private fun handleShortcutAction(type: ShortcutType, mainView: MainLayoutBinding) {
         invalidateSmallTsu()
-        clearZeroQueryAllState(refresh = false)
+        // Some actions only open a popup and never trigger another strip update.
+        clearZeroQueryAllState(refresh = true)
         when (type) {
             ShortcutType.SETTINGS -> {
                 launchSettingsActivity("setting_fragment_request")
@@ -26937,7 +28377,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             },
         ).also { controller ->
             gemmaHandwritingController = controller
-            mainLayoutBinding?.gemmaHandwritingKeyboard?.let(controller::bindView)
+            mainLayoutBinding?.gemmaHandwritingKeyboardOrNull?.let(controller::bindView)
         }
     }
 
@@ -26947,6 +28387,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         (mainView.root as? InkTouchDispatchFrameLayout)
             ?.suppressTouchEffectMotionEvents = visible
         if (visible) {
+            ensureMainGemmaHandwritingKeyboard(mainView)
             restoreFloatingModeAfterHandwriting = isKeyboardFloatingMode == true
             if (restoreFloatingModeAfterHandwriting) {
                 applyFloatingModeState(false)
@@ -27120,7 +28561,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
 
     private fun setSymbolKeyboard(
         mainView: MainLayoutBinding,
-        symbolView: CustomSymbolKeyboardView = mainView.keyboardSymbolView,
+        symbolView: CustomSymbolKeyboardView = ensureMainSymbolKeyboard(mainView),
     ) {
         symbolView.apply {
             setLifecycleOwner(this@IMEService)
@@ -27166,7 +28607,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                     activateSplitView(symbolView)
                     vibrate()
                     commitText(symbol.symbol, 1)
-                    CoroutineScope(Dispatchers.IO).launch {
+                    ioScope.launch {
                         clickedSymbolRepository.insert(
                             mode = symbol.mode, symbol = symbol.symbol
                         )
@@ -27178,7 +28619,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                 override fun onLongClick(symbol: ClickedSymbol, position: Int) {
                     activateSplitView(symbolView)
                     vibrate()
-                    CoroutineScope(Dispatchers.IO).launch {
+                    ioScope.launch {
                         clickedSymbolRepository.delete(
                             mode = symbol.mode, symbol = symbol.symbol
                         )
@@ -27204,11 +28645,19 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             }
         }
 
-        floatingKeyboardBinding?.floatingSymbolKeyboard?.apply {
+        floatingKeyboardBinding?.let { configureFloatingSymbolKeyboardView(it, mainView) }
+    }
+
+    private fun configureFloatingSymbolKeyboardView(
+        floatingView: FloatingKeyboardLayoutBinding,
+        mainView: MainLayoutBinding,
+    ) {
+        val floatingSymbol = floatingView.floatingSymbolKeyboard
+        floatingSymbol.apply {
             setLifecycleOwner(this@IMEService)
             setOnReturnToTenKeyButtonClickListener(object : ReturnToTenKeyButtonClickListener {
                 override fun onClick() {
-                    activateSplitView(symbolView)
+                    activateSplitView(floatingSymbol)
                     vibrate()
                     _keyboardSymbolViewState.value = SymbolKeyboardState(
                         isShown = !_keyboardSymbolViewState.value.isShown
@@ -27219,7 +28668,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             })
             setOnDeleteButtonSymbolViewClickListener(object : DeleteButtonSymbolViewClickListener {
                 override fun onClick() {
-                    activateSplitView(symbolView)
+                    activateSplitView(floatingSymbol)
                     if (!deleteKeyLongKeyPressed.get()) {
                         vibrate()
                         sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
@@ -27234,7 +28683,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             setOnDeleteButtonSymbolViewLongClickListener(object :
                 DeleteButtonSymbolViewLongClickListener {
                 override fun onLongClickListener() {
-                    activateSplitView(symbolView)
+                    activateSplitView(floatingSymbol)
                     onDeleteLongPressUp.set(true)
                     deleteLongPress()
                     _dakutenPressed.value = false
@@ -27245,10 +28694,10 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             /** ここで絵文字を追加 **/
             setOnSymbolRecyclerViewItemClickListener(object : SymbolRecyclerViewItemClickListener {
                 override fun onClick(symbol: ClickedSymbol) {
-                    activateSplitView(symbolView)
+                    activateSplitView(floatingSymbol)
                     vibrate()
                     commitText(symbol.symbol, 1)
-                    CoroutineScope(Dispatchers.IO).launch {
+                    ioScope.launch {
                         clickedSymbolRepository.insert(
                             mode = symbol.mode, symbol = symbol.symbol
                         )
@@ -27258,9 +28707,9 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             setOnSymbolRecyclerViewItemLongClickListener(object :
                 SymbolRecyclerViewItemLongClickListener {
                 override fun onLongClick(symbol: ClickedSymbol, position: Int) {
-                    activateSplitView(symbolView)
+                    activateSplitView(floatingSymbol)
                     vibrate()
-                    CoroutineScope(Dispatchers.IO).launch {
+                    ioScope.launch {
                         clickedSymbolRepository.delete(
                             mode = symbol.mode, symbol = symbol.symbol
                         )
@@ -27280,7 +28729,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             setOnDefaultEmojiSkinToneChangeListener { skinTone ->
                 defaultEmojiSkinTonePreference = skinTone
                 appPreference.default_emoji_skin_tone_preference = skinTone
-                mainView.keyboardSymbolView.setDefaultEmojiSkinTone(skinTone)
+                mainView.keyboardSymbolViewOrNull?.setDefaultEmojiSkinTone(skinTone)
                 splitInputs.values.forEach { it.binding.floatingSymbolKeyboard.setDefaultEmojiSkinTone(skinTone) }
             }
         }
@@ -27289,7 +28738,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
     private fun setQWERTYKeyboard(
         mainView: MainLayoutBinding
     ) {
-        configureQwertyView(mainView.qwertyView, mainView)
+        configureQwertyView(mainView.inflateQwertyView(), mainView)
     }
 
     private fun applyCurrentQwertyTheme(qwertyView: QWERTYKeyboardView) {
@@ -28177,7 +29626,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                 historyDeferred.await().sortedByDescending { it.timestamp }.distinctBy { it.symbol }
         }
         Timber.d("setSymbols: ${cachedEmoji?.size}")
-        mainView.keyboardSymbolView.setSymbolLists(
+        ensureMainSymbolKeyboard(mainView).setSymbolLists(
             emojiList = cachedEmoji ?: emptyList(),
             emoticons = cachedEmoticons ?: emptyList(),
             symbols = cachedSymbols ?: emptyList(),
@@ -28208,7 +29657,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                 historyDeferred.await().sortedByDescending { it.timestamp }.distinctBy { it.symbol }
         }
         Timber.d("setSymbols: ${cachedEmoji?.size}")
-        mainView.keyboardSymbolView.setSymbolLists(
+        ensureMainSymbolKeyboard(mainView).setSymbolLists(
             emojiList = cachedEmoji ?: emptyList(),
             emoticons = cachedEmoticons ?: emptyList(),
             symbols = cachedSymbols ?: emptyList(),
@@ -28494,6 +29943,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             originalReading = session.rawInput,
             segments = session.segments.take(focusedIndex + 1),
             complete = nextInput.isEmpty(),
+            explicitlySelectedIndex = focusedIndex,
         )
 
         if (nextInput.isEmpty()) {
@@ -28601,7 +30051,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         } else {
             com.kazumaproject.core.R.drawable.undo_24px
         }
-        mainLayoutBinding?.keyboardView?.setSideKeyPreviousDrawable(
+        mainLayoutBinding?.keyboardViewOrNull?.setSideKeyPreviousDrawable(
             ContextCompat.getDrawable(this, drawableRes)
         )
     }
@@ -29069,6 +30519,27 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         currentInputMode: InputMode,
         position: Int
     ) {
+        if (currentInputMode == InputMode.ModeJapanese && isLearningWriteEnabled() && position > 0) {
+            val displayed = suggestionAdapter?.suggestions.orEmpty()
+            val skipped = LearnedCandidateRejectionDetector.findSkippedTopLearnedCandidate(
+                reading = insertString,
+                selectedOutput = candidateString,
+                selectedIndex = position,
+                displayedCandidates = displayed,
+            )
+            if (skipped != null) {
+                val nowMs = System.currentTimeMillis()
+                ioScope.launch {
+                    runCatching {
+                        learnRepository.applyNegativeFeedback(
+                            input = skipped.first,
+                            output = skipped.second,
+                            nowMs = nowMs,
+                        )
+                    }
+                }
+            }
+        }
         recordCandidateLearning(
             currentInputMode = currentInputMode,
             originalReading = insertString + stringInTail.get(),
@@ -29077,6 +30548,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             candidate = candidate,
             candidateIndex = position,
             complete = stringInTail.get().isEmpty(),
+            explicitlySelected = true,
         )
         commitLearnedCandidate(insertString, candidateString)
     }
@@ -29169,10 +30641,16 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             requestedIndex = requestedIndex
         ) ?: return
         val candidate = suggestions[selectedIndex]
+        if (SpecialCandidateKind.fromType(candidate.type) != null) {
+            recordSpecialCandidate(
+                candidate, currentInput, currentInputModeForSession, selectedIndex, explicitlySelected = false,
+            )
+            return
+        }
         if (!isAutoCommitLearnableCandidate(candidate)) return
 
         val commitString = getCandidateCommitString(candidate)
-        val candidateLength = candidate.length.toInt()
+        val candidateLength = candidate.effectiveLength
         val currentMode = currentInputModeForSession
         when {
             currentInput.length == candidateLength -> {
@@ -29211,6 +30689,32 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         }
     }
 
+    private fun recordSpecialCandidate(
+        candidate: Candidate,
+        input: String,
+        mode: InputMode,
+        index: Int,
+        explicitlySelected: Boolean,
+    ) {
+        val reading = candidate.learningReading(input)
+        if (reading == null) {
+            conversionLearningSession.cancel()
+            clearBigramContextToken()
+            return
+        }
+        val tail = stringInTail.get()
+        recordCandidateLearning(
+            currentInputMode = mode,
+            originalReading = reading + tail,
+            segmentReading = reading,
+            output = candidate.commitText,
+            candidate = candidate,
+            candidateIndex = index,
+            complete = tail.isEmpty(),
+            explicitlySelected = explicitlySelected,
+        )
+    }
+
     private fun isAutoCommitLearnableCandidate(candidate: Candidate): Boolean =
         when (candidate.type.toInt()) {
             CANDIDATE_TYPE_TEXT_MACRO.toInt(),
@@ -29220,11 +30724,6 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             CANDIDATE_TYPE_FORMULA_UNICODE.toInt(),
             CANDIDATE_TYPE_FORMULA_TEX.toInt(),
             CANDIDATE_TYPE_KANA_TYPO_CORRECTION.toInt(),
-            11,
-            12,
-            13,
-            CANDIDATE_TYPE_FULL_WIDTH_SYMBOL.toInt(),
-            CANDIDATE_TYPE_HALF_WIDTH_SYMBOL.toInt(),
             14,
             15,
             28,
@@ -29268,7 +30767,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         currentInputMode: InputMode,
         position: Int,
     ) {
-        val candidateLength = candidate.length.toInt()
+        val candidateLength = candidate.effectiveLength
         val candidateString = candidate.commitText
         if (insertString.length > candidateLength) {
             recordCandidateLearning(
@@ -29314,13 +30813,18 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
     private fun processCandidate(
         candidate: Candidate, insertString: String, currentInputMode: InputMode, position: Int
     ) {
-        Timber.d("processCandidate ${candidate.type.toInt()} ${insertString.length == candidate.length.toInt()}")
+        Timber.d("processCandidate ${candidate.type.toInt()} ${insertString.length == candidate.effectiveLength}")
         val qwertyGlideDecision = QwertyGlideCommitPolicy.resolveTapCommitDecision(
             candidate = candidate,
             insertString = insertString
         )
         if (qwertyGlideDecision is QwertyGlideTapCommitDecision.CommitQwertyGlideCandidate) {
             commitQwertyGlideCandidate(candidate)
+            return
+        }
+        if (SpecialCandidateKind.fromType(candidate.type) != null) {
+            recordSpecialCandidate(candidate, insertString, currentInputMode, position, explicitlySelected = true)
+            commitAndClearInput(candidate.string)
             return
         }
         when (candidate.type.toInt()) {
@@ -29359,11 +30863,6 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                 commitAndClearInput(candidate.string)
             }
 
-            11,
-            12,
-            13,
-            CANDIDATE_TYPE_FULL_WIDTH_SYMBOL.toInt(),
-            CANDIDATE_TYPE_HALF_WIDTH_SYMBOL.toInt(),
             14,
             28,
             30,
@@ -29376,7 +30875,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             }
 
             else -> {
-                if (insertString.length == candidate.length.toInt()) {
+                if (insertString.length == candidate.effectiveLength) {
                     handleExactLengthMatch(
                         insertString = insertString,
                         candidateString = candidate.string,
@@ -29411,7 +30910,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
     }
 
     private fun isLearningWriteEnabled(): Boolean =
-        isLearnDictionaryMode == true && !isPrivateMode && !learningPausedForSession && dictionaryInputConnection == null
+        isLearnDictionaryMode == true && learningStrength.isEnabled && !isPrivateMode && !learningPausedForSession && dictionaryInputConnection == null
 
     private fun recordCandidateLearning(
         currentInputMode: InputMode,
@@ -29431,6 +30930,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         conversionLearningSession.record(
             LearningFragment(
                 reading = segmentReading,
+                candidateType = candidate.type,
                 output = output,
                 candidateScore = candidate.score,
                 candidateIndex = candidateIndex,
@@ -29446,26 +30946,50 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         originalReading: String,
         segments: List<BunsetsuSegmentState>,
         complete: Boolean,
+        explicitlySelectedIndex: Int? = null,
     ) {
         if (!isLearningWriteEnabled()) {
             conversionLearningSession.cancel()
             return
         }
+        val skippedTopLearned = mutableListOf<Pair<String, String>>()
         conversionLearningSession.beginIfNeeded(originalReading)
-        segments.forEach { segment ->
+        segments.forEachIndexed { index, segment ->
             val candidate = segment.overrideDisplayCandidate
-                ?: segment.candidates.getOrNull(segment.selectedIndex)
+                ?: segment.candidates.getOrNull(segment.selectedIndex)?.takeIf { it.string == segment.displayText }
+            if (segment.selectedIndex > 0) {
+                LearnedCandidateRejectionDetector.findSkippedTopLearnedCandidate(
+                    reading = segment.reading,
+                    selectedOutput = segment.displayText,
+                    selectedIndex = segment.selectedIndex,
+                    displayedCandidates = segment.candidates,
+                )?.let { skippedTopLearned += it }
+            }
+            val reading = if (candidate != null && SpecialCandidateKind.fromType(candidate.type) != null) {
+                candidate.learningReading(segment.reading).orEmpty()
+            } else {
+                segment.reading
+            }
             conversionLearningSession.record(
                 LearningFragment(
-                    reading = segment.reading,
+                    reading = reading,
+                    candidateType = candidate?.type,
                     output = segment.displayText,
                     candidateScore = candidate?.score ?: 3000,
                     candidateIndex = segment.selectedIndex,
                     leftId = candidate?.leftId,
                     rightId = candidate?.rightId,
-                    explicitlySelected = segment.overrideDisplayCandidate != null,
+                    explicitlySelected = segment.overrideDisplayCandidate != null || index == explicitlySelectedIndex,
                 )
             )
+        }
+        if (skippedTopLearned.isNotEmpty()) {
+            val nowMs = System.currentTimeMillis()
+            ioScope.launch {
+                runCatching {
+                    learnRepository.applyNegativeFeedbackBatch(skippedTopLearned, nowMs = nowMs)
+                }
+            }
         }
         if (complete) persistCompletedLearningSession()
     }
@@ -29473,8 +30997,19 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
     private fun persistCompletedLearningSession() {
         val completed = conversionLearningSession.finishWithContext(
             learnFirstCandidate = learnFirstCandidateDictionaryPreference == true,
-        ) ?: return
-        val allowMixedSymbolsAndNumbers = learnDictionaryAllowMixedSymbolsNumbersPreference
+            learningStrength = learningStrength,
+            policy = if (::kanaKanjiEngine.isInitialized) {
+                learningEligibilityPolicy.copy(
+                    emoticons = kanaKanjiEngine.emoticonSurfaces,
+                    symbolReadings = kanaKanjiEngine.symbolReadings,
+                )
+            } else {
+                learningEligibilityPolicy
+            },
+        ) ?: run {
+            clearBigramContextToken()
+            return
+        }
         val nowMs = System.currentTimeMillis()
         val rollbackPlan = synchronized(lastLearnedCommitGuard) {
             lastLearnedCommitGuard.consumeRollbackIfCorrected(
@@ -29500,7 +31035,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                             nextOut = firstPair.second,
                         )
                     )
-                    if (completed.segmentPairs.size > 1) {
+                    if (completed.segmentPairs.size > 1 && completed.canLearnPhraseContext) {
                         add(
                             LearnBigramRepository.Transition(
                                 prevOut = previousBigramToken,
@@ -29511,8 +31046,8 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                     }
                 }
                 for (index in 0 until completed.segmentPairs.lastIndex) {
-                    val prevSeg = completed.segmentPairs[index]
-                    val nextSeg = completed.segmentPairs[index + 1]
+                    val prevSeg = completed.segmentPairs[index] ?: continue
+                    val nextSeg = completed.segmentPairs[index + 1] ?: continue
                     add(
                         LearnBigramRepository.Transition(
                             prevOut = prevSeg.second,
@@ -29525,8 +31060,8 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         } else {
             emptyList()
         }
-        val nextBigramToken = completed.segmentPairs.lastOrNull()?.second ?: completed.completeOutput
-        if (allowBigramWrite && nextBigramToken.isNotBlank()) {
+        val nextBigramToken = completed.segmentPairs.lastOrNull()?.second
+        if (allowBigramWrite && !nextBigramToken.isNullOrBlank()) {
             lastCommittedTokenForBigram = nextBigramToken
             lastCommittedTokenForBigramAtMs = nowMs
             lastCommittedBigramConnectionIdentity = currentConnectionIdentity
@@ -29543,13 +31078,10 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                         }
                     }
                 }
-                val insertedKeys = learnRepository.upsertLearnedDataBatchWithResult(
-                    learnDataList = completed.entries,
-                    allowJapaneseWithSymbolsAndNumbers = allowMixedSymbolsAndNumbers,
-                    nowMs = nowMs,
-                )
+                val insertedKeys = learnRepository.upsertCompletedSession(completed, nowMs)
                 if (bigramTransitions.isNotEmpty() && ::learnBigramRepository.isInitialized) {
-                    learnBigramRepository.recordBigrams(bigramTransitions, nowMs = nowMs)
+                    // Only CONTEXT segments reach this list. Standalone and disabled ones are boundaries.
+                    learnBigramRepository.recordBigrams(bigramTransitions, nowMs = nowMs, allowSpecialTokens = true)
                 }
                 val recordedEntries = completed.entries.map { entry ->
                     LastLearnedCommitGuard.RecordedEntry(
@@ -29578,6 +31110,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         Timber.d("onUpdate resetAllFlags called")
         clearPhysicalCandidateCompositionSession("reset all flags")
         clearZeroQueryAllState(refresh = false)
+        deferredLiveComposingInput = null
         customKeyboardRenderJob?.cancel()
         customKeyboardRenderJob = null
         clearFunctionKeyConversionSource()
@@ -29726,13 +31259,8 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
     }
 
     private fun actionInDestroy() {
-        mainLayoutBinding?.suggestionRecyclerView?.apply {
-            layoutManager = null
-            adapter = null
-        }
-        lastSuggestionLayoutKey = null
-        mainSuggestionGridSpacingDecoration = null
-        releaseFloatingKeyboardBackgroundVideoPlayer()
+        cancelPrelaunchedCoreQuery()
+        teardownKeyboardViews(mainLayoutBinding, floatingKeyboardBinding)
         mainLayoutBinding = null
         floatingKeyboardBinding = null
         isFloatingQwertyConfigured = false
@@ -29740,6 +31268,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         closeConnection()
         scope.cancel()
         ioScope.cancel()
+        mainHandler.removeCallbacksAndMessages(null)
         kanaKanjiConversionDispatcher.close()
         kanaTypoDispatcher.close()
         keyFeedbackExecutor.shutdown()
@@ -30006,12 +31535,14 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
     }
 
     private fun setTenkeyIconsInHenkan(insertString: String, mainView: MainLayoutBinding) {
+        if (splitController != null) { scheduleSplitPresentation(); return }
+        val isComposing = insertString.isNotEmpty() || stringInTail.get().isNotEmpty() || isHenkan.get()
         if (isGojuonSurface()) {
-            mainView.gojuonView.apply {
+            mainView.gojuonViewOrNull?.apply {
                 when (currentInputMode.get()) {
                     is InputMode.ModeJapanese -> {
                         setSideKeySpaceDrawable(
-                            cachedSpaceDrawable
+                            if (isComposing) cachedHenkanDrawable else cachedSpaceDrawable
                         )
                         setSideKeyPreviousState(true)
                     }
@@ -30020,35 +31551,27 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                         setSideKeySpaceDrawable(
                             cachedSpaceDrawable
                         )
-                        setSideKeyPreviousState(false)
+                        setSideKeyPreviousState(true)
                     }
 
                     is InputMode.ModeNumber -> {
-                        setSideKeyPreviousState(true)
+                        setSideKeySpaceDrawable(
+                            cachedSpaceDrawable
+                        )
+                        setSideKeyPreviousState(false)
                     }
                 }
             }
         } else {
-            mainView.keyboardView.apply {
+            mainView.keyboardViewOrNull?.apply {
                 when (currentInputMode.value) {
                     is InputMode.ModeJapanese -> {
-                        setSideKeySpaceDrawable(
-                            cachedSpaceDrawable
-                        )
                         setSideKeyPreviousState(true)
-                        if (insertString.isNotEmpty()) {
-                            if (insertString.isNotEmpty() && insertString.last()
-                                    .isLatinAlphabet()
-                            ) {
-                                setBackgroundSmallLetterKey(
-                                    cachedEnglishDrawable
-                                )
-                            } else {
-                                setBackgroundSmallLetterKey(
-                                    isLanguageEnable = tenkeyShowIMEButtonPreference ?: true,
-                                    isEnglish = false
-                                )
-                            }
+                        setSideKeySpaceDrawable(
+                            if (isComposing) cachedHenkanDrawable else cachedSpaceDrawable
+                        )
+                        if (insertString.isNotEmpty() && insertString.last().isHiragana()) {
+                            setBackgroundSmallLetterKey(cachedKanaDrawable)
                         } else {
                             setBackgroundSmallLetterKey(
                                 isLanguageEnable = tenkeyShowIMEButtonPreference ?: true,
@@ -30058,40 +31581,22 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                     }
 
                     is InputMode.ModeEnglish -> {
-                        setSideKeySpaceDrawable(
-                            cachedSpaceDrawable
-                        )
-                        setBackgroundSmallLetterKey(
-                            cachedNumberDrawable
-                        )
-                        setSideKeyPreviousState(false)
+                        setSideKeyPreviousState(true)
+                        setSideKeySpaceDrawable(cachedSpaceDrawable)
+                        if (insertString.isNotEmpty() && insertString.last().isLatinAlphabet()) {
+                            setBackgroundSmallLetterKey(cachedEnglishDrawable)
+                        } else {
+                            setBackgroundSmallLetterKey(
+                                isLanguageEnable = tenkeyShowIMEButtonPreference ?: true,
+                                isEnglish = true
+                            )
+                        }
                     }
 
                     is InputMode.ModeNumber -> {
-                        setSideKeyPreviousState(true)
-                        if (insertString.isNotEmpty()) {
-                            setSideKeySpaceDrawable(
-                                cachedHenkanDrawable
-                            )
-                            if (insertString.last().isHiragana()) {
-                                setBackgroundSmallLetterKey(
-                                    cachedKanaDrawable
-                                )
-                            } else {
-                                setBackgroundSmallLetterKey(
-                                    isLanguageEnable = tenkeyShowIMEButtonPreference ?: true,
-                                    isEnglish = false
-                                )
-                            }
-                        } else {
-                            setSideKeySpaceDrawable(
-                                cachedSpaceDrawable
-                            )
-                            setBackgroundSmallLetterKey(
-                                isLanguageEnable = tenkeyShowIMEButtonPreference ?: true,
-                                isEnglish = false
-                            )
-                        }
+                        setSideKeyPreviousState(false)
+                        setSideKeySpaceDrawable(cachedSpaceDrawable)
+                        setNumberSmallKeyPresentation()
                     }
                 }
             }
@@ -30102,22 +31607,23 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         insertString: String, floatingKeyboardLayoutBinding: FloatingKeyboardLayoutBinding
     ) {
         if (splitController != null) { scheduleSplitPresentation(); return }
+        val isComposing = insertString.isNotEmpty() || stringInTail.get().isNotEmpty() || isHenkan.get()
         if (isGojuonSurface()) {
             floatingKeyboardLayoutBinding.gojuonViewFloating.apply {
                 when (currentInputMode.get()) {
                     InputMode.ModeJapanese -> {
-                        setSideKeySpaceDrawable(cachedSpaceDrawable)
+                        setSideKeySpaceDrawable(
+                            if (isComposing) cachedHenkanDrawable else cachedSpaceDrawable
+                        )
                         setSideKeyPreviousState(true)
                     }
                     InputMode.ModeEnglish -> {
                         setSideKeySpaceDrawable(cachedSpaceDrawable)
-                        setSideKeyPreviousState(false)
+                        setSideKeyPreviousState(true)
                     }
                     InputMode.ModeNumber -> {
-                        setSideKeyPreviousState(true)
-                        setSideKeySpaceDrawable(
-                            if (insertString.isNotEmpty()) cachedHenkanDrawable else cachedSpaceDrawable
-                        )
+                        setSideKeySpaceDrawable(cachedSpaceDrawable)
+                        setSideKeyPreviousState(false)
                     }
                 }
             }
@@ -30127,21 +31633,12 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             Timber.d("setTenkeyIconsInHenkanFloating: ${currentInputMode.value}")
             when (currentInputMode.value) {
                 is InputMode.ModeJapanese -> {
-                    setSideKeySpaceDrawable(
-                        cachedSpaceDrawable
-                    )
                     setSideKeyPreviousState(true)
-                    if (insertString.isNotEmpty()) {
-                        if (insertString.isNotEmpty() && insertString.last().isLatinAlphabet()) {
-                            setBackgroundSmallLetterKey(
-                                cachedEnglishDrawable
-                            )
-                        } else {
-                            setBackgroundSmallLetterKey(
-                                isLanguageEnable = tenkeyShowIMEButtonPreference ?: true,
-                                isEnglish = false
-                            )
-                        }
+                    setSideKeySpaceDrawable(
+                        if (isComposing) cachedHenkanDrawable else cachedSpaceDrawable
+                    )
+                    if (insertString.isNotEmpty() && insertString.last().isHiragana()) {
+                        setBackgroundSmallLetterKey(cachedKanaDrawable)
                     } else {
                         setBackgroundSmallLetterKey(
                             isLanguageEnable = tenkeyShowIMEButtonPreference ?: true,
@@ -30151,40 +31648,22 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                 }
 
                 is InputMode.ModeEnglish -> {
-                    setSideKeySpaceDrawable(
-                        cachedSpaceDrawable
-                    )
-                    setBackgroundSmallLetterKey(
-                        cachedNumberDrawable
-                    )
-                    setSideKeyPreviousState(false)
+                    setSideKeyPreviousState(true)
+                    setSideKeySpaceDrawable(cachedSpaceDrawable)
+                    if (insertString.isNotEmpty() && insertString.last().isLatinAlphabet()) {
+                        setBackgroundSmallLetterKey(cachedEnglishDrawable)
+                    } else {
+                        setBackgroundSmallLetterKey(
+                            isLanguageEnable = tenkeyShowIMEButtonPreference ?: true,
+                            isEnglish = true
+                        )
+                    }
                 }
 
                 is InputMode.ModeNumber -> {
-                    setSideKeyPreviousState(true)
-                    if (insertString.isNotEmpty()) {
-                        setSideKeySpaceDrawable(
-                            cachedHenkanDrawable
-                        )
-                        if (insertString.last().isHiragana()) {
-                            setBackgroundSmallLetterKey(
-                                cachedKanaDrawable
-                            )
-                        } else {
-                            setBackgroundSmallLetterKey(
-                                isLanguageEnable = tenkeyShowIMEButtonPreference ?: true,
-                                isEnglish = false
-                            )
-                        }
-                    } else {
-                        setSideKeySpaceDrawable(
-                            cachedSpaceDrawable
-                        )
-                        setBackgroundSmallLetterKey(
-                            isLanguageEnable = tenkeyShowIMEButtonPreference ?: true,
-                            isEnglish = false
-                        )
-                    }
+                    setSideKeyPreviousState(false)
+                    setSideKeySpaceDrawable(cachedSpaceDrawable)
+                    setNumberSmallKeyPresentation()
                 }
             }
         }
@@ -30192,7 +31671,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
 
     private fun updateUIinHenkan(mainView: MainLayoutBinding, insertString: String) {
         if (isGojuonSurface()) {
-            mainView.gojuonView.apply {
+            mainView.gojuonViewOrNull?.apply {
                 setSideKeyEnterDrawable(
                     cachedReturnDrawable
                 )
@@ -30217,7 +31696,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                 }
             }
         } else {
-            mainView.keyboardView.apply {
+            mainView.keyboardViewOrNull?.apply {
                 setSideKeyEnterDrawable(
                     cachedReturnDrawable
                 )
@@ -30332,7 +31811,9 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
     }
 
     private suspend fun setSuggestionOnView(
-        inputString: String, mainView: MainLayoutBinding
+        inputString: String,
+        mainView: MainLayoutBinding,
+        expectedRevision: Long = candidateRefreshCoordinator.requests.value.cancelRevision,
     ) {
         Timber.d("setSuggestionOnView: tabPosition first: $inputString $suggestionClickNum")
         if (inputString.isEmpty() || suppressSuggestions || suggestionClickNum > 0) return
@@ -30349,7 +31830,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             backend = conversionBackend,
             editorMutationRevision = editorMutationRevision.current(),
         )
-        setCandidatesForMode(inputString, mainView, mode, token)
+        setCandidatesForMode(inputString, mainView, mode, token, expectedRevision)
         Timber.d("setSuggestionOnView auto: $inputString $stringInTail $tabPosition $bunsetsuPositionList ${isHenkan.get()} $henkanPressedWithBunsetsuDetect $bunsetusMultipleDetect")
     }
 
@@ -30358,6 +31839,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         mainView: MainLayoutBinding,
         mode: CandidateQueryMode,
         token: CandidateRequestToken,
+        expectedRevision: Long = 0L,
     ) {
         val context = zenzCorrectionContextForQuery(mode)
         val pending = context?.takeIf { ZenzInputPolicy.enabledMask(it.options) != 0 }?.let {
@@ -30367,9 +31849,9 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         pendingZenzReading = pending
         try {
             when (mode) {
-                CandidateQueryMode.NO_TAB_DEFAULT -> setCandidatesOriginal(input, mainView, token)
-                CandidateQueryMode.PREDICTION -> setCandidates(input, mainView, token)
-                CandidateQueryMode.CONVERSION -> setCandidatesWithoutPrediction(input, mainView, token)
+                CandidateQueryMode.NO_TAB_DEFAULT -> setCandidatesOriginal(input, mainView, token, expectedRevision)
+                CandidateQueryMode.PREDICTION -> setCandidates(input, mainView, token, expectedRevision)
+                CandidateQueryMode.CONVERSION -> setCandidatesWithoutPrediction(input, mainView, token, expectedRevision)
                 CandidateQueryMode.EISUKANA -> setCandidatesEnglishKana(input, token)
             }
         } finally {
@@ -30403,27 +31885,64 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         }
     }
 
+    private sealed interface AppliedLivePreview {
+        data class CandidateCommit(val text: String) : AppliedLivePreview
+        data object RawFallback : AppliedLivePreview
+    }
+
+    private fun canApplyLiveConversionCandidate(candidate: Candidate?): Boolean =
+        candidate != null &&
+            candidate.type != CANDIDATE_TYPE_TEXT_MACRO &&
+            candidate.type != CANDIDATE_TYPE_FORMULA_UNICODE &&
+            candidate.type != CANDIDATE_TYPE_FORMULA_TEX &&
+            candidate.presentation == null
+
+    private fun isLivePreviewAlreadyApplied(
+        appliedPreview: AppliedLivePreview?,
+        topCandidate: Candidate?,
+    ): Boolean = when (appliedPreview) {
+        is AppliedLivePreview.CandidateCommit ->
+            canApplyLiveConversionCandidate(topCandidate) &&
+                getCandidateCommitString(topCandidate!!) == appliedPreview.text
+        AppliedLivePreview.RawFallback ->
+            !canApplyLiveConversionCandidate(topCandidate)
+        null -> false
+    }
+
+    private fun canRunBest1LivePreviewFastPath(
+        insertString: String,
+        mode: CandidateQueryMode,
+    ): Boolean {
+        if (mode == CandidateQueryMode.EISUKANA) return false
+        if (!shouldStartLiveConversion(insertString) || hasConvertedKatakana) return false
+        if (currentInputModeForSession != InputMode.ModeJapanese) return false
+        if (stringInTail.get().isNotEmpty()) return false
+        if (liveConversionApplyDelayMillis() != 0L) return false
+        val bridge = com.kazumaproject.markdownhelperkeyboard.converter.native_engine.ConverterNativeBridge
+        if (bridge.disableResidentSessionForTest || !bridge.isAvailable) return false
+        if (enableTypoCorrectionJapaneseFlickKeyboardPreference == true || enabledDictionaryCategories.isNotEmpty()) return false
+        if (SystemNgramRuntime.current().ruleCount != 0) return false
+        if (predictionConfig.japanesePredictionEnabled && insertString.length >= 3) return false
+        val jointRerankerMayReorder = CandidateRerankerProvider.isSupported &&
+            appPreference.enable_joint_ime_reranker_preference &&
+            candidateReranker.isReady &&
+            insertString.length >= 2
+        return !jointRerankerMayReorder
+    }
+
     /**
      * Phase 3 timer-free Live Conversion ON Step 1:
      * Runs C++ Resident Best1 (~27 us) and immediately applies the 1st live conversion candidate
-     * before Step 2 Exact K-Best runs with 0 ms wait. Returns applied commit string if applied,
+     * before Step 2 Exact K-Best runs with 0 ms wait. Returns applied preview result if applied,
      * or null when Live Conversion is OFF or ineligible (zero overhead when OFF).
      */
     private suspend fun tryApplyInstantLiveConversionPreview(
         insertString: String,
         mode: CandidateQueryMode,
         token: CandidateRequestToken,
-    ): String? {
-        if (mode == CandidateQueryMode.EISUKANA) return null
-        if (!shouldStartLiveConversion(insertString) || hasConvertedKatakana) return null
-        if (currentInputModeForSession != InputMode.ModeJapanese) return null
-        if (stringInTail.get().isNotEmpty()) return null
-        if (liveConversionApplyDelayMillis() != 0L) return null
-        val jointRerankerMayReorder = CandidateRerankerProvider.isSupported &&
-            appPreference.enable_joint_ime_reranker_preference &&
-            candidateReranker.isReady &&
-            insertString.length >= 2
-        if (jointRerankerMayReorder) return null
+        expectedRevision: Long = 0L,
+    ): AppliedLivePreview? {
+        if (!canRunBest1LivePreviewFastPath(insertString, mode)) return null
         val engine = awaitKanaKanjiEngineOrNull() ?: return null
         val session = getOrCreateKanaKanjiConversionSession(engine)
         val corrections = CandidateCorrectionPolicy.resolve(
@@ -30445,6 +31964,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                     enabledDictionaryCategories = enabledDictionaryCategories,
                     userDictionaryRepository = userDictionaryRepository,
                     learnRepository = learnedRepositoryForSuggestion(),
+                    learningStrength = learningStrength,
                     omissionSearchEnabled = corrections.omissionEnabled,
                     typoCorrectionJapaneseFlickEnabled = corrections.japaneseFlickEnabled,
                     typoCorrectionQwertyEnglishEnabled = corrections.englishQwertyEnabled,
@@ -30452,8 +31972,9 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                         enableTypoCorrectionJapaneseFlickKeyboardOffsetScorePreference ?: 3000,
                     omissionSearchOffsetScore = omissionSearchOffsetScorePreference ?: 1900,
                     beamWidth = conversionBeamWidth,
-                    predictionConfig = predictionConfig,
-                    expectedRevision = candidateRefreshCoordinator.requests.value.revision,
+                    predictionConfig = predictionConfig.copy(blockForEnglishGrammar = false),
+                    expectedRevision = expectedRevision.takeIf { it > 0L }
+                        ?: candidateRefreshCoordinator.requests.value.cancelRevision,
                 )
             )
             FlickLatencyTelemetry.lastBest1CoreNs = System.nanoTime() - t0
@@ -30461,126 +31982,75 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         } ?: return null
         FlickLatencyTelemetry.lastLivePreviewDoneNs = System.nanoTime()
         if (!shouldApplyCandidateResult(insertString, token)) return null
+        val automaticCandidate = candidateForAutomaticApplication(insertString, preview)
         val applied = applyFirstSuggestionOnMainIfCurrent(
             insertString = insertString,
-            candidate = candidateForAutomaticApplication(insertString, preview),
+            candidate = automaticCandidate,
             token = token,
         )
-        return if (applied) getCandidateCommitString(preview) else null
+        if (!applied) return null
+        return if (canApplyLiveConversionCandidate(automaticCandidate)) {
+            AppliedLivePreview.CandidateCommit(getCandidateCommitString(automaticCandidate!!))
+        } else {
+            AppliedLivePreview.RawFallback
+        }
+    }
+
+    private fun CoroutineScope.prefetchLayerBTopKIfEligible(
+        insertString: String,
+        expectedRevision: Long,
+    ): Deferred<KanaTypoTopKResult?>? {
+        if (
+            currentInputModeForSession != InputMode.ModeJapanese ||
+            currentInputType in passwordTypes ||
+            stringInTail.get().isNotEmpty() ||
+            isHenkan.get() ||
+            !CandidateRerankerProvider.isSupported ||
+            enableTypoCorrectionJapaneseFlickKeyboardPreference != true ||
+            insertString.length !in KanaTypoCorrector.MIN_INPUT_CHARS..KanaTypoCorrector.MAX_INPUT_CHARS ||
+            resolveKanaTypoMode() != KanaTypoMode.FLICK
+        ) {
+            return null
+        }
+        if (flickTypoCorrectorInstance?.isInitialized != true) {
+            ensureFlickTypoCorrectorPrewarmedAsync()
+            return null
+        }
+        val priors = spatialTouchBuffer.buildPriorsForReading(
+            normalizedReading = KanaInputNormalizer.normalize(insertString),
+            mode = KanaTypoMode.FLICK,
+        )
+        val omissionOn = appPreference.omission_search_preference == true
+        val sig = spatialTouchBuffer.spatialCacheSignature(priors) +
+            (if (omissionOn) "|O1" else "|O0") +
+            "|F1" +
+            "|U${userDictionaryRepository.conversionRevision}|L${learnRepository.conversionRevision}"
+        if (getCachedKanaTypoCorrections(KanaTypoMode.FLICK, insertString, sig) != null) {
+            return null
+        }
+        return async(kanaTypoDispatcher) {
+            try {
+                getOrCreateKanaTypoCorrector(KanaTypoMode.FLICK).correctTopK(
+                    rawReading = insertString,
+                    mode = KanaTypoMode.FLICK,
+                    spatialPriors = priors,
+                    maxPass2Candidates = 1,
+                    maxReturnedCandidates = 3,
+                    expectedRevision = expectedRevision,
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                null
+            }
+        }
     }
 
     private suspend fun setCandidates(
         insertString: String,
         mainView: MainLayoutBinding,
         token: CandidateRequestToken,
-    ) {
-        val requestToken = beginZenzRerankRequest()
-        if (
-            zenzEnableStatePreference == true &&
-            hasHardwareKeyboardConnected != true &&
-            zenzRerankPreference != true
-        ) {
-            emitZenzLiveRequest(insertString, token)
-        }
-        val appliedPreviewCommit = tryApplyInstantLiveConversionPreview(
-            insertString = insertString,
-            mode = CandidateQueryMode.PREDICTION,
-            token = token,
-        )
-        val candidates = getSuggestionList(insertString, mainView, token)
-        val filtered = if (stringInTail.get().isNotEmpty()) {
-            candidates.filter { it.length.toInt() == insertString.length }
-        } else {
-            candidates
-        }
-        val rerankPlan = prepareZenzRerankPlan(insertString, filtered)
-        val cachedReranked = rerankPlan?.let { getCachedZenzRerank(it.cacheKey) }
-        val displayedCandidates = cachedReranked ?: filtered
-        if (!shouldApplyCandidateResult(insertString, token)) {
-            return
-        }
-        val shouldApplyLiveConversion =
-            shouldStartLiveConversion(insertString) && !hasConvertedKatakana
-        val jointRerankerMayReorder = CandidateRerankerProvider.isSupported &&
-            appPreference.enable_joint_ime_reranker_preference &&
-            candidateReranker.isReady &&
-            insertString.length >= 2
-        val applyLiveConversionBeforeCandidateStrip =
-            shouldApplyLiveConversion && liveConversionApplyDelayMillis() == 0L && !jointRerankerMayReorder
-        if (applyLiveConversionBeforeCandidateStrip) {
-            val topCandidate = candidateForAutomaticApplication(insertString, displayedCandidates.firstOrNull())
-            val alreadyAppliedSame = appliedPreviewCommit != null &&
-                topCandidate != null &&
-                getCandidateCommitString(topCandidate) == appliedPreviewCommit
-            if (!alreadyAppliedSame) {
-                delayBeforeApplyingLiveConversion()
-                if (!shouldApplyCandidateResult(insertString, token)) return
-                if (!applyFirstSuggestionOnMainIfCurrent(
-                        insertString = insertString,
-                        candidate = topCandidate,
-                        token = token,
-                    )
-                ) return
-            }
-        }
-        val effectiveDisplayedCandidates = updateDisplayedCandidates(
-            insertString = insertString,
-            candidates = displayedCandidates,
-            token = token,
-        ) ?: return
-
-        if (shouldApplyLiveConversion && !applyLiveConversionBeforeCandidateStrip) {
-            delayBeforeApplyingLiveConversion()
-            if (!shouldApplyCandidateResult(insertString, token)) {
-                return
-            }
-            if (!applyFirstSuggestionOnMainIfCurrent(
-                    insertString = insertString,
-                    candidate = candidateForAutomaticApplication(
-                        insertString,
-                        effectiveDisplayedCandidates.firstOrNull(),
-                    ),
-                    token = token,
-                )
-            ) {
-                return
-            }
-        } else if (isLiveConversionEnable != true && !hasConvertedKatakana && henkanPressedWithBunsetsuDetect) {
-            if (!shouldApplyCandidateResult(insertString, token)) {
-                return
-            }
-            if (!applyFirstSuggestionOnMainIfCurrent(
-                    insertString = insertString,
-                    candidate = composeUtilityCandidates(
-                        insertString,
-                        effectiveDisplayedCandidates,
-                    ).firstOrNull(),
-                    token = token,
-                )
-            ) {
-                return
-            }
-        }
-        Timber.d("setCandidates called: $bunsetusMultipleDetect $bunsetsuPositionList i:[$insertString] s:[$stringInTail]")
-        updateBunsetsuSpaceKeyIfNeededOnMain(mainView, effectiveDisplayedCandidates, insertString)
-
-        if (rerankPlan != null && cachedReranked == null) {
-            maybeLaunchZenzRerank(
-                requestToken = requestToken,
-                insertString = insertString,
-                baseCandidates = filtered,
-                plan = rerankPlan,
-                mainView = mainView,
-                candidateToken = token,
-            )
-        }
-
-    }
-
-    private suspend fun setCandidatesOriginal(
-        insertString: String,
-        mainView: MainLayoutBinding,
-        token: CandidateRequestToken,
+        expectedRevision: Long = 0L,
     ) = coroutineScope {
         val requestToken = beginZenzRerankRequest()
         if (
@@ -30590,57 +32060,17 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         ) {
             emitZenzLiveRequest(insertString, token)
         }
-        // Overlap Layer B neural typo inference (1-5ms on dedicated KanaTypoInference thread)
-        // with Layer A conversion so Layer B neural latency is hidden behind Layer A.
-        val prefetchedLayerBTopK: Deferred<KanaTypoTopKResult?>? = if (
-            currentInputModeForSession == InputMode.ModeJapanese &&
-            currentInputType !in passwordTypes &&
-            stringInTail.get().isEmpty() &&
-            !isHenkan.get() &&
-            CandidateRerankerProvider.isSupported &&
-            enableTypoCorrectionJapaneseFlickKeyboardPreference == true &&
-            insertString.length in KanaTypoCorrector.MIN_INPUT_CHARS..KanaTypoCorrector.MAX_INPUT_CHARS &&
-            resolveKanaTypoMode() == KanaTypoMode.FLICK
-        ) {
-            val priors = spatialTouchBuffer.buildPriorsForReading(
-                normalizedReading = KanaInputNormalizer.normalize(insertString),
-                mode = KanaTypoMode.FLICK,
-            )
-            val omissionOn = appPreference.omission_search_preference == true
-            val sig = spatialTouchBuffer.spatialCacheSignature(priors) +
-                (if (omissionOn) "|O1" else "|O0") +
-                "|F1" +
-                "|U${userDictionaryRepository.conversionRevision}|L${learnRepository.conversionRevision}"
-            if (getCachedKanaTypoCorrections(KanaTypoMode.FLICK, insertString, sig) == null) {
-                async(kanaTypoDispatcher) {
-                    runCatching {
-                        getOrCreateKanaTypoCorrector(KanaTypoMode.FLICK).correctTopK(
-                            rawReading = insertString,
-                            mode = KanaTypoMode.FLICK,
-                            spatialPriors = priors,
-                            maxPass2Candidates = 1,
-                            maxReturnedCandidates = 3,
-                        )
-                    }.getOrNull()
-                }
-            } else {
-                null
-            }
-        } else {
-            null
-        }
+        val prefetchedLayerBTopK = prefetchLayerBTopKIfEligible(insertString, expectedRevision)
+        try {
         val appliedPreviewCommit = tryApplyInstantLiveConversionPreview(
             insertString = insertString,
-            mode = CandidateQueryMode.NO_TAB_DEFAULT,
+            mode = CandidateQueryMode.PREDICTION,
             token = token,
+            expectedRevision = expectedRevision,
         )
-        val candidates = if (currentInputModeForSession == InputMode.ModeEnglish) {
-            getSuggestionList(insertString, mainView, token)
-        } else {
-            getSuggestionListOriginal(insertString, mainView, token)
-        }
+        val candidates = getSuggestionList(insertString, mainView, token, expectedRevision)
         val filtered = if (stringInTail.get().isNotEmpty()) {
-            candidates.filter { it.length.toInt() == insertString.length }
+            candidates.filter { it.effectiveLength == insertString.length }
         } else {
             candidates
         }
@@ -30648,7 +32078,6 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         val cachedReranked = rerankPlan?.let { getCachedZenzRerank(it.cacheKey) }
         val displayedCandidates = cachedReranked ?: filtered
         if (!shouldApplyCandidateResult(insertString, token)) {
-            prefetchedLayerBTopK?.cancel()
             return@coroutineScope
         }
         val shouldApplyLiveConversion =
@@ -30661,13 +32090,10 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             shouldApplyLiveConversion && liveConversionApplyDelayMillis() == 0L && !jointRerankerMayReorder
         if (applyLiveConversionBeforeCandidateStrip) {
             val topCandidate = candidateForAutomaticApplication(insertString, displayedCandidates.firstOrNull())
-            val alreadyAppliedSame = appliedPreviewCommit != null &&
-                topCandidate != null &&
-                getCandidateCommitString(topCandidate) == appliedPreviewCommit
+            val alreadyAppliedSame = isLivePreviewAlreadyApplied(appliedPreviewCommit, topCandidate)
             if (!alreadyAppliedSame) {
                 delayBeforeApplyingLiveConversion()
                 if (!shouldApplyCandidateResult(insertString, token)) {
-                    prefetchedLayerBTopK?.cancel()
                     return@coroutineScope
                 }
                 if (!applyFirstSuggestionOnMainIfCurrent(
@@ -30676,7 +32102,6 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                         token = token,
                     )
                 ) {
-                    prefetchedLayerBTopK?.cancel()
                     return@coroutineScope
                 }
             }
@@ -30686,6 +32111,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             candidates = displayedCandidates,
             token = token,
             prefetchedKanaTypoTopK = prefetchedLayerBTopK,
+            expectedRevision = expectedRevision,
         ) ?: return@coroutineScope
 
         if (shouldApplyLiveConversion && !applyLiveConversionBeforeCandidateStrip) {
@@ -30733,12 +32159,141 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                 candidateToken = token,
             )
         }
+        } finally {
+            prefetchedLayerBTopK?.cancel()
+        }
+
+    }
+
+    private suspend fun setCandidatesOriginal(
+        insertString: String,
+        mainView: MainLayoutBinding,
+        token: CandidateRequestToken,
+        expectedRevision: Long = 0L,
+    ) = coroutineScope {
+        val requestToken = beginZenzRerankRequest()
+        if (
+            zenzEnableStatePreference == true &&
+            hasHardwareKeyboardConnected != true &&
+            zenzRerankPreference != true
+        ) {
+            emitZenzLiveRequest(insertString, token)
+        }
+        // Overlap Layer B neural typo inference (1-5ms on dedicated KanaTypoInference thread)
+        // with Layer A conversion so Layer B neural latency is hidden behind Layer A.
+        val prefetchedLayerBTopK = prefetchLayerBTopKIfEligible(insertString, expectedRevision)
+        try {
+        val appliedPreviewCommit = tryApplyInstantLiveConversionPreview(
+            insertString = insertString,
+            mode = CandidateQueryMode.NO_TAB_DEFAULT,
+            token = token,
+            expectedRevision = expectedRevision,
+        )
+        val candidates = if (currentInputModeForSession == InputMode.ModeEnglish) {
+            getSuggestionList(insertString, mainView, token, expectedRevision)
+        } else {
+            getSuggestionListOriginal(insertString, mainView, token, expectedRevision)
+        }
+        val filtered = if (stringInTail.get().isNotEmpty()) {
+            candidates.filter { it.effectiveLength == insertString.length }
+        } else {
+            candidates
+        }
+        val rerankPlan = prepareZenzRerankPlan(insertString, filtered)
+        val cachedReranked = rerankPlan?.let { getCachedZenzRerank(it.cacheKey) }
+        val displayedCandidates = cachedReranked ?: filtered
+        if (!shouldApplyCandidateResult(insertString, token)) {
+            return@coroutineScope
+        }
+        val shouldApplyLiveConversion =
+            shouldStartLiveConversion(insertString) && !hasConvertedKatakana
+        val jointRerankerMayReorder = CandidateRerankerProvider.isSupported &&
+            appPreference.enable_joint_ime_reranker_preference &&
+            candidateReranker.isReady &&
+            insertString.length >= 2
+        val applyLiveConversionBeforeCandidateStrip =
+            shouldApplyLiveConversion && liveConversionApplyDelayMillis() == 0L && !jointRerankerMayReorder
+        if (applyLiveConversionBeforeCandidateStrip) {
+            val topCandidate = candidateForAutomaticApplication(insertString, displayedCandidates.firstOrNull())
+            val alreadyAppliedSame = isLivePreviewAlreadyApplied(appliedPreviewCommit, topCandidate)
+            if (!alreadyAppliedSame) {
+                delayBeforeApplyingLiveConversion()
+                if (!shouldApplyCandidateResult(insertString, token)) {
+                    return@coroutineScope
+                }
+                if (!applyFirstSuggestionOnMainIfCurrent(
+                        insertString = insertString,
+                        candidate = topCandidate,
+                        token = token,
+                    )
+                ) {
+                    return@coroutineScope
+                }
+            }
+        }
+        val effectiveDisplayedCandidates = updateDisplayedCandidates(
+            insertString = insertString,
+            candidates = displayedCandidates,
+            token = token,
+            prefetchedKanaTypoTopK = prefetchedLayerBTopK,
+            expectedRevision = expectedRevision,
+        ) ?: return@coroutineScope
+
+        if (shouldApplyLiveConversion && !applyLiveConversionBeforeCandidateStrip) {
+            delayBeforeApplyingLiveConversion()
+            if (!shouldApplyCandidateResult(insertString, token)) {
+                return@coroutineScope
+            }
+            if (!applyFirstSuggestionOnMainIfCurrent(
+                    insertString = insertString,
+                    candidate = candidateForAutomaticApplication(
+                        insertString,
+                        effectiveDisplayedCandidates.firstOrNull(),
+                    ),
+                    token = token,
+                )
+            ) {
+                return@coroutineScope
+            }
+        } else if (isLiveConversionEnable != true && !hasConvertedKatakana && henkanPressedWithBunsetsuDetect) {
+            if (!shouldApplyCandidateResult(insertString, token)) {
+                return@coroutineScope
+            }
+            if (!applyFirstSuggestionOnMainIfCurrent(
+                    insertString = insertString,
+                    candidate = composeUtilityCandidates(
+                        insertString,
+                        effectiveDisplayedCandidates,
+                    ).firstOrNull(),
+                    token = token,
+                )
+            ) {
+                return@coroutineScope
+            }
+        }
+        Timber.d("setCandidates called: $bunsetusMultipleDetect $bunsetsuPositionList i:[$insertString] s:[$stringInTail]")
+        updateBunsetsuSpaceKeyIfNeededOnMain(mainView, effectiveDisplayedCandidates, insertString)
+
+        if (rerankPlan != null && cachedReranked == null) {
+            maybeLaunchZenzRerank(
+                requestToken = requestToken,
+                insertString = insertString,
+                baseCandidates = filtered,
+                plan = rerankPlan,
+                mainView = mainView,
+                candidateToken = token,
+            )
+        }
+        } finally {
+            prefetchedLayerBTopK?.cancel()
+        }
     }
 
     private suspend fun setCandidatesWithoutPrediction(
         insertString: String,
         mainView: MainLayoutBinding,
         token: CandidateRequestToken,
+        expectedRevision: Long = 0L,
     ) {
         beginZenzRerankRequest()
         clearZenzLiveSlot("candidate tab without Zenz live")
@@ -30746,10 +32301,11 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             insertString = insertString,
             mode = CandidateQueryMode.CONVERSION,
             token = token,
+            expectedRevision = expectedRevision,
         )
-        val candidates = getSuggestionListWithoutPrediction(insertString, token)
+        val candidates = getSuggestionListWithoutPrediction(insertString, token, expectedRevision)
         val filtered = if (stringInTail.get().isNotEmpty()) {
-            candidates.filter { it.length.toInt() == insertString.length }
+            candidates.filter { it.effectiveLength == insertString.length }
         } else {
             candidates
         }
@@ -30760,12 +32316,11 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             insertString = insertString,
             candidates = filtered,
             token = token,
+            expectedRevision = expectedRevision,
         ) ?: return
         if (shouldStartLiveConversion(insertString) && !hasConvertedKatakana) {
             val topCandidate = candidateForAutomaticApplication(insertString, effectiveDisplayedCandidates.firstOrNull())
-            val alreadyAppliedSame = appliedPreviewCommit != null &&
-                topCandidate != null &&
-                getCandidateCommitString(topCandidate) == appliedPreviewCommit
+            val alreadyAppliedSame = isLivePreviewAlreadyApplied(appliedPreviewCommit, topCandidate)
             if (!alreadyAppliedSame) {
                 delayBeforeApplyingLiveConversion()
                 if (!shouldApplyCandidateResult(insertString, token)) {
@@ -30816,7 +32371,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         clearZenzLiveSlot("eisukana tab")
         val candidates = getSuggestionListEnglishKana(insertString)
         val filtered = if (stringInTail.get().isNotEmpty()) {
-            candidates.filter { it.length.toInt() == insertString.length }
+            candidates.filter { it.effectiveLength == insertString.length }
         } else {
             candidates
         }
@@ -30867,15 +32422,18 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         insertString: String,
         mainView: MainLayoutBinding,
         token: CandidateRequestToken,
+        expectedRevision: Long = 0L,
     ): List<Candidate> = coroutineScope {
-        // Run Room / template lookups concurrently with KanaKanjiEngine conversion (matching
-        // getSuggestionList) instead of paying serial IO latency before conversion starts.
-        val userDictionaryDeferred = async(Dispatchers.IO) {
-            if (isUserDictionaryEnable == true) {
-                val prefixMatchNumber = (userDictionaryPrefixMatchNumber ?: 2) - 1
-                if (insertString.length <= prefixMatchNumber) {
-                    emptyList()
-                } else {
+        // Avoid spawning Dispatchers.IO coroutines on every keystroke when in-memory personal
+        // dictionary/template/macro snapshots are already warm and have no matching rows.
+        val userDictionaryDeferred = if (isUserDictionaryEnable == true) {
+            val prefixMatchNumber = (userDictionaryPrefixMatchNumber ?: 2) - 1
+            if (insertString.length <= prefixMatchNumber ||
+                userDictionaryRepository.isPrefixGuaranteedEmptyIfCached(insertString)
+            ) {
+                null
+            } else {
+                async(Dispatchers.IO) {
                     userDictionaryRepository.searchByReadingPrefixSuspend(
                         prefix = insertString, limit = userDictionaryPredictionCandidateLimit
                     ).map {
@@ -30887,67 +32445,83 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                         )
                     }.sortedBy { it.score }
                 }
-            } else {
-                emptyList()
             }
+        } else {
+            null
         }
 
-        val userTemplateDeferred = async { getUserTemplateCandidates(insertString) }
+        val cachedUserTemplates = getUserTemplateCandidatesIfCached(insertString)
+        val userTemplateDeferred = if (cachedUserTemplates != null) {
+            null
+        } else {
+            async { getUserTemplateCandidates(insertString) }
+        }
 
         val suggestionLearnRepository = learnedRepositoryForSuggestion()
-        val learnDictionaryDeferred = async(Dispatchers.IO) {
-            if (enablePredictionSearchLearnDictionaryPreference == true &&
-                suggestionLearnRepository != null
-            ) {
-                val prefixMatchNumber = (learnPredictionPreference ?: 4) - 1
-                if (insertString.length <= prefixMatchNumber) {
-                    emptyList()
-                } else {
-                    PersonalCandidateMerger.filterLearnedPredictions(
-                        input = insertString,
-                        entries = suggestionLearnRepository.predictiveSearchByInput(
-                            prefix = insertString, limit = learnDictionaryPredictionCandidateLimit
-                        ),
-                    ).map {
-                        Candidate(
-                            string = it.out,
-                            type = CANDIDATE_TYPE_LEARNED_DICTIONARY,
-                            length = (it.input.length).coerceAtMost(UByte.MAX_VALUE.toInt()).toUByte(),
-                            score = it.score,
-                            yomi = it.input,
-                            leftId = it.leftId,
-                            rightId = it.rightId,
-                        )
-                    }
+        val activeLearningStrength = learningStrength
+        val learnEffectiveLimit = PersonalCandidateMerger.effectivePredictionLimit(
+            configuredLimit = learnDictionaryPredictionCandidateLimit,
+            strength = activeLearningStrength,
+        )
+        val learnDictionaryDeferred = if (
+            enablePredictionSearchLearnDictionaryPreference == true &&
+            suggestionLearnRepository != null &&
+            insertString.length >= learnPredictionPreference &&
+            learnEffectiveLimit > 0 &&
+            !suggestionLearnRepository.isPredictionGuaranteedEmptyIfCached(
+                prefix = insertString,
+                limit = learnDictionaryPredictionCandidateLimit,
+                strength = activeLearningStrength,
+            )
+        ) {
+            async(Dispatchers.IO) {
+                val nowMs = System.currentTimeMillis()
+                PersonalCandidateMerger.filterLearnedPredictions(
+                    input = insertString,
+                    entries = suggestionLearnRepository.predictiveSearchByInput(
+                        prefix = insertString,
+                        limit = learnDictionaryPredictionCandidateLimit,
+                        nowMs = nowMs,
+                        strength = activeLearningStrength,
+                    ),
+                    strength = activeLearningStrength,
+                ).map {
+                    Candidate(
+                        string = it.out,
+                        type = CANDIDATE_TYPE_LEARNED_DICTIONARY,
+                        length = (it.input.length).coerceAtMost(UByte.MAX_VALUE.toInt()).toUByte(),
+                        score = LearningScorePolicy.effectiveCost(it, nowMs, activeLearningStrength, suggestionLearnRepository.currentEventSeq),
+                        yomi = it.input,
+                        leftId = it.leftId,
+                        rightId = it.rightId,
+                        isManualLearnedScore = it.isManualScore,
+                    )
                 }
-            } else {
-                emptyList()
             }
+        } else {
+            null
         }
 
         val ngWords: List<NgWord> =
             if (isNgWordEnable == true) ngWordsList.value else emptyList()
 
         val zenzContext = zenzCorrectionContextForQuery(token.mode)
-        val coreResult = withContext(kanaKanjiConversionDispatcher) {
-            queryKanaKanjiCore(
-                input = insertString,
-                mode = CandidateQueryMode.NO_TAB_DEFAULT,
-                learnRepository = suggestionLearnRepository,
-            )
-        }
+        val coreResult = awaitPrelaunchedOrQueryKanaKanjiCore(
+            input = insertString,
+            mode = CandidateQueryMode.NO_TAB_DEFAULT,
+            learnRepository = suggestionLearnRepository,
+            expectedRevision = expectedRevision,
+        )
         recordZenzReading(insertString, token, zenzContext, coreResult)
         val engineResult = coreResult.bunsetsuResult
         val engineCandidates = coreResult.candidates
-        val resultFromUserDictionary = userDictionaryDeferred.await()
-        val resultFromUserTemplate = userTemplateDeferred.await()
-        val resultFromLearnDictionary = learnDictionaryDeferred.await()
+        val resultFromUserDictionary = userDictionaryDeferred?.await().orEmpty()
+        val resultFromUserTemplate = cachedUserTemplates ?: userTemplateDeferred!!.await()
+        val resultFromLearnDictionary = learnDictionaryDeferred?.await().orEmpty()
 
         val romajiConversionResultList: List<Candidate> =
             if (conversionCandidatesRomajiEnablePreference == true) {
-                withContext(Dispatchers.Default) {
-                    getRomajiCandidates(insertString = insertString)
-                }
+                getRomajiCandidates(insertString = insertString)
             } else {
                 emptyList()
             }
@@ -30987,16 +32561,19 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         insertString: String,
         mainView: MainLayoutBinding,
         token: CandidateRequestToken? = null,
+        expectedRevision: Long = 0L,
     ): List<Candidate> = measureDebugStage("IMEService.getSuggestionList") { coroutineScope {
-        // These lookups do not depend on one another. Starting them together moves Room and
-        // template latency under the converter's CPU time instead of paying it serially first.
-        val userDictionaryDeferred = async(Dispatchers.IO) {
-            if (isUserDictionaryEnable == true) {
-                measureDebugStage("IMEService.getSuggestionList.userDictionary") {
-                    val prefixMatchNumber = (userDictionaryPrefixMatchNumber ?: 2) - 1
-                    if (insertString.length <= prefixMatchNumber) {
-                        emptyList()
-                    } else {
+        // Avoid spawning Dispatchers.IO coroutines on every keystroke when in-memory personal
+        // dictionary/template/macro snapshots are already warm and have no matching rows.
+        val userDictionaryDeferred = if (isUserDictionaryEnable == true) {
+            val prefixMatchNumber = (userDictionaryPrefixMatchNumber ?: 2) - 1
+            if (insertString.length <= prefixMatchNumber ||
+                userDictionaryRepository.isPrefixGuaranteedEmptyIfCached(insertString)
+            ) {
+                null
+            } else {
+                async(Dispatchers.IO) {
+                    measureDebugStage("IMEService.getSuggestionList.userDictionary") {
                         userDictionaryRepository.searchByReadingPrefixSuspend(
                             prefix = insertString,
                             limit = userDictionaryPredictionCandidateLimit,
@@ -31010,49 +32587,67 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                         }.sortedBy { it.score }
                     }
                 }
-            } else {
-                emptyList()
             }
+        } else {
+            null
         }
 
-        val userTemplateDeferred = async {
-            measureDebugStage("IMEService.getSuggestionList.userTemplate") {
-                getUserTemplateCandidates(insertString)
+        val cachedUserTemplates = getUserTemplateCandidatesIfCached(insertString)
+        val userTemplateDeferred = if (cachedUserTemplates != null) {
+            null
+        } else {
+            async {
+                measureDebugStage("IMEService.getSuggestionList.userTemplate") {
+                    getUserTemplateCandidates(insertString)
+                }
             }
         }
 
         val suggestionLearnRepository = learnedRepositoryForSuggestion()
-        val learnDictionaryDeferred = async(Dispatchers.IO) {
-            if (enablePredictionSearchLearnDictionaryPreference == true &&
-                suggestionLearnRepository != null
-            ) {
+        val activeLearningStrength = learningStrength
+        val learnEffectiveLimit = PersonalCandidateMerger.effectivePredictionLimit(
+            configuredLimit = learnDictionaryPredictionCandidateLimit,
+            strength = activeLearningStrength,
+        )
+        val learnDictionaryDeferred = if (
+            enablePredictionSearchLearnDictionaryPreference == true &&
+            suggestionLearnRepository != null &&
+            insertString.length >= learnPredictionPreference &&
+            learnEffectiveLimit > 0 &&
+            !suggestionLearnRepository.isPredictionGuaranteedEmptyIfCached(
+                prefix = insertString,
+                limit = learnDictionaryPredictionCandidateLimit,
+                strength = activeLearningStrength,
+            )
+        ) {
+            async(Dispatchers.IO) {
                 measureDebugStage("IMEService.getSuggestionList.learnDictionary") {
-                    val prefixMatchNumber = (learnPredictionPreference ?: 4) - 1
-                    if (insertString.length <= prefixMatchNumber) {
-                        emptyList()
-                    } else {
-                        PersonalCandidateMerger.filterLearnedPredictions(
-                            input = insertString,
-                            entries = suggestionLearnRepository.predictiveSearchByInput(
-                                prefix = insertString,
-                                limit = learnDictionaryPredictionCandidateLimit,
-                            ),
-                        ).map {
-                            Candidate(
-                                string = it.out,
-                                type = CANDIDATE_TYPE_LEARNED_DICTIONARY,
-                                length = (it.input.length).coerceAtMost(UByte.MAX_VALUE.toInt()).toUByte(),
-                                score = it.score,
-                                yomi = it.input,
-                                leftId = it.leftId,
-                                rightId = it.rightId,
-                            )
-                        }
+                    val nowMs = System.currentTimeMillis()
+                    PersonalCandidateMerger.filterLearnedPredictions(
+                        input = insertString,
+                        entries = suggestionLearnRepository.predictiveSearchByInput(
+                            prefix = insertString,
+                            limit = learnDictionaryPredictionCandidateLimit,
+                            nowMs = nowMs,
+                            strength = activeLearningStrength,
+                        ),
+                        strength = activeLearningStrength,
+                    ).map {
+                        Candidate(
+                            string = it.out,
+                            type = CANDIDATE_TYPE_LEARNED_DICTIONARY,
+                            length = (it.input.length).coerceAtMost(UByte.MAX_VALUE.toInt()).toUByte(),
+                            score = LearningScorePolicy.effectiveCost(it, nowMs, activeLearningStrength, suggestionLearnRepository.currentEventSeq),
+                            yomi = it.input,
+                            leftId = it.leftId,
+                            rightId = it.rightId,
+                            isManualLearnedScore = it.isManualScore,
+                        )
                     }
                 }
-            } else {
-                emptyList()
             }
+        } else {
+            null
         }
 
         val ngWords: List<NgWord> = measureDebugStage("IMEService.getSuggestionList.ngWordSnapshot") {
@@ -31061,19 +32656,17 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
 
         val mode = token?.mode ?: CandidateQueryMode.PREDICTION
         val zenzContext = zenzCorrectionContextForQuery(mode)
-        val coreResultDeferred = async(kanaKanjiConversionDispatcher) {
-            measureDebugStage("IMEService.getSuggestionList.kanaKanjiEngine") {
-                queryKanaKanjiCore(
-                    input = insertString,
-                    mode = mode,
-                    learnRepository = suggestionLearnRepository,
-                )
-            }
+        val coreResult = measureDebugStage("IMEService.getSuggestionList.kanaKanjiEngine") {
+            awaitPrelaunchedOrQueryKanaKanjiCore(
+                input = insertString,
+                mode = mode,
+                learnRepository = suggestionLearnRepository,
+                expectedRevision = expectedRevision,
+            )
         }
-        val coreResult = coreResultDeferred.await()
-        val resultFromUserDictionary = userDictionaryDeferred.await()
-        val resultFromUserTemplate = userTemplateDeferred.await()
-        val resultFromLearnDictionary = learnDictionaryDeferred.await()
+        val resultFromUserDictionary = userDictionaryDeferred?.await().orEmpty()
+        val resultFromUserTemplate = cachedUserTemplates ?: userTemplateDeferred!!.await()
+        val resultFromLearnDictionary = learnDictionaryDeferred?.await().orEmpty()
         recordZenzReading(insertString, token, zenzContext, coreResult)
         val engineResult = coreResult.bunsetsuResult
         val engineCandidates = coreResult.candidates
@@ -31083,9 +32676,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         val romajiConversionResultList: List<Candidate> =
             if (conversionCandidatesRomajiEnablePreference == true) {
                 measureDebugStage("IMEService.getSuggestionList.romajiCandidates") {
-                    withContext(Dispatchers.Default) {
-                        getRomajiCandidates(insertString = insertString)
-                    }
+                    getRomajiCandidates(insertString = insertString)
                 }
             } else {
                 emptyList()
@@ -31158,6 +32749,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
     private suspend fun getSuggestionListWithoutPrediction(
         insertString: String,
         token: CandidateRequestToken,
+        expectedRevision: Long = 0L,
     ): List<Candidate> {
         val resultFromUserDictionary = if (isUserDictionaryEnable == true) {
             withContext(Dispatchers.IO) {
@@ -31181,25 +32773,30 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         val resultFromUserTemplate = getUserTemplateCandidates(insertString)
 
         val suggestionLearnRepository = learnedRepositoryForSuggestion()
+        val activeLearningStrength = learningStrength
         val resultFromLearnDictionary =
             if (enablePredictionSearchLearnDictionaryPreference == true &&
                 suggestionLearnRepository != null
             ) {
                 withContext(Dispatchers.IO) {
+                    val nowMs = System.currentTimeMillis()
                     suggestionLearnRepository.findExactMatchesForConversion(insertString)
+                        .filter { PersonalCandidateMerger.shouldPinExactLearned(it, activeLearningStrength) }
+                        .map { it to LearningScorePolicy.effectiveCost(it, nowMs, activeLearningStrength, suggestionLearnRepository.currentEventSeq) }
                         .sortedWith(
-                            compareBy<com.kazumaproject.markdownhelperkeyboard.learning.database.LearnEntity> { it.score }
-                                .thenByDescending { it.lastUsedAt }
+                            compareBy<Pair<com.kazumaproject.markdownhelperkeyboard.learning.database.LearnEntity, Int>> { it.second }
+                                .thenByDescending { it.first.lastUsedAt }
                         )
-                        .map {
+                        .map { (entity, effectiveScore) ->
                             Candidate(
-                                string = it.out,
+                                string = entity.out,
                                 type = CANDIDATE_TYPE_LEARNED_DICTIONARY,
-                                length = (it.input.length).coerceAtMost(UByte.MAX_VALUE.toInt()).toUByte(),
-                                score = it.score,
-                                yomi = it.input,
-                                leftId = it.leftId,
-                                rightId = it.rightId,
+                                length = (entity.input.length).coerceAtMost(UByte.MAX_VALUE.toInt()).toUByte(),
+                                score = effectiveScore,
+                                yomi = entity.input,
+                                leftId = entity.leftId,
+                                rightId = entity.rightId,
+                                isManualLearnedScore = entity.isManualScore,
                             )
                         }
                 }
@@ -31210,13 +32807,12 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         val ngWords: List<NgWord> =
             if (isNgWordEnable == true) ngWordsList.value else emptyList()
         val zenzContext = zenzCorrectionContextForQuery(token.mode)
-        val coreResult = withContext(kanaKanjiConversionDispatcher) {
-            queryKanaKanjiCore(
-                input = insertString,
-                mode = CandidateQueryMode.CONVERSION,
-                learnRepository = suggestionLearnRepository,
-            )
-        }
+        val coreResult = awaitPrelaunchedOrQueryKanaKanjiCore(
+            input = insertString,
+            mode = CandidateQueryMode.CONVERSION,
+            learnRepository = suggestionLearnRepository,
+            expectedRevision = expectedRevision,
+        )
         recordZenzReading(insertString, token, zenzContext, coreResult)
         val engineResult = coreResult.bunsetsuResult
         val engineCandidates = coreResult.candidates
@@ -31271,9 +32867,10 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         beginZenzRerankRequest()
         synchronized(zenzRerankCache) { zenzRerankCache.clear() }
         candidateRequestTracker.invalidate()
-        candidateRefreshCoordinator.invalidate()
         if (isInputViewActive && inputString.value.isNotEmpty()) {
             requestCandidateRefresh(CandidateShowFlag.Updating)
+        } else {
+            candidateRefreshCoordinator.invalidate { propagateCancelRevision(it.cancelRevision) }
         }
     }
 
@@ -31356,10 +32953,17 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         if (learnedRepositoryForSuggestion() == null) return emptyMap()
         if (isCurrentInputTypePasswordOrEmailForZeroQuery()) return emptyMap()
         val prevToken = resolveActiveBigramPrevToken() ?: return emptyMap()
+        val activeLearningStrength = learningStrength
+        learnBigramRepository.lookupContextBonusesIfCached(
+            prevOut = prevToken,
+            nextInput = input,
+            strength = activeLearningStrength,
+        )?.let { return it }
         return withContext(Dispatchers.IO) {
             learnBigramRepository.lookupContextBonuses(
                 prevOut = prevToken,
                 nextInput = input,
+                strength = activeLearningStrength,
             )
         }
     }
@@ -31403,13 +33007,85 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         )
     }
 
+    private fun queryEnglishEngineWhileCoreStarting(
+        input: String,
+        mode: CandidateQueryMode,
+    ): KanaKanjiQueryResult {
+        if (!::englishEngine.isInitialized) return KanaKanjiQueryResult(candidates = emptyList())
+        val corrections = CandidateCorrectionPolicy.resolve(
+            queryMode = mode,
+            keyboardMode = qwertyMode.value,
+            omissionEnabled = isOmissionSearchEnable == true,
+            japaneseFlickEnabled = enableTypoCorrectionJapaneseFlickKeyboardPreference == true,
+            englishQwertyEnabled = enableTypoCorrectionQwertyEnglishKeyboardPreference == true,
+            qwertyRomajiMode = currentQwertyRomajiModeForSession,
+        )
+        val legacyInput = if (input.isAllEnglishLetters()) input else null
+        val fallback = if (legacyInput == null) {
+            listOf(input, input.replaceFirstChar { it.uppercaseChar() }, input.uppercase())
+                .mapIndexed { index, text ->
+                    Candidate(
+                        string = text,
+                        type = 29,
+                        length = input.length.toUByte(),
+                        score = 10000 + index,
+                        fullLength = input.length,
+                    )
+                }.distinctBy { it.string }
+        } else {
+            emptyList()
+        }
+        val englishCandidates = englishEngine.getConversionCandidates(
+            input = legacyInput ?: input.toHankakuAlphabet(),
+            legacyInput = legacyInput,
+            enableTypoCorrection = corrections.englishQwertyEnabled,
+            enablePrediction = predictionConfig.englishPredictionEnabled,
+            prefixMode = mode != CandidateQueryMode.CONVERSION,
+            fallback = fallback,
+            blockForGrammar = false,
+        ).ifEmpty { fallback }
+        val fullWidthInput = input.toFullWidth()
+        val fullWidthCandidates = listOf(
+            Candidate(
+                string = fullWidthInput.lowercase(),
+                type = 30.toByte(),
+                length = input.length.toUByte(),
+                score = 30000,
+                fullLength = input.length,
+            ),
+            Candidate(
+                string = fullWidthInput.uppercase(),
+                type = 30.toByte(),
+                length = input.length.toUByte(),
+                score = 30000,
+                fullLength = input.length,
+            ),
+        )
+        return KanaKanjiQueryResult(
+            candidates = (englishCandidates + fullWidthCandidates).sortedBy { it.score },
+        )
+    }
+
     private suspend fun queryKanaKanjiCore(
         input: String,
         mode: CandidateQueryMode,
         learnRepository: LearnRepository?,
         minNBestOverride: Int = 0,
         collectChunkLatticeOverride: Boolean = false,
+        expectedRevision: Long = 0L,
     ): KanaKanjiQueryResult {
+        val coreEngineReady = kanaKanjiEngineReady.isCompleted &&
+            systemUserDictionaryLoadJob?.isActive != true
+        if (!coreEngineReady &&
+            currentInputModeForSession == InputMode.ModeEnglish &&
+            mode != CandidateQueryMode.EISUKANA &&
+            !collectChunkLatticeOverride &&
+            input.isNotEmpty() &&
+            input.isAllHalfWidthAscii() &&
+            input.any(Char::isLetter)
+        ) {
+            return queryEnglishEngineWhileCoreStarting(input, mode)
+        }
         val engine = awaitKanaKanjiEngineOrNull()
             ?: return KanaKanjiQueryResult(candidates = emptyList())
         awaitSystemUserDictionaryLoad()
@@ -31453,6 +33129,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                 enabledDictionaryCategories = enabledDictionaryCategories,
                 userDictionaryRepository = userDictionaryRepository,
                 learnRepository = learnRepository,
+                learningStrength = learningStrength,
                 omissionSearchEnabled = corrections.omissionEnabled,
                 typoCorrectionJapaneseFlickEnabled = corrections.japaneseFlickEnabled,
                 typoCorrectionQwertyEnglishEnabled = corrections.englishQwertyEnabled,
@@ -31460,14 +33137,15 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                     enableTypoCorrectionJapaneseFlickKeyboardOffsetScorePreference ?: 3000,
                 omissionSearchOffsetScore = omissionSearchOffsetScorePreference ?: 1900,
                 beamWidth = conversionBeamWidth,
-                predictionConfig = predictionConfig,
+                predictionConfig = predictionConfig.copy(blockForEnglishGrammar = false),
                 collectCandidateSegments =
                     appPreference.candidate_order_override_enable_preference == true ||
                         shouldUseBunsetsuCursorMoveSession() || attachCandidateSegments,
                 collectChunkLattice = collectChunkLatticeOverride,
                 dateCandidateConfig = dateCandidateConfig,
                 spatialPriors = flickSpatialPriors,
-                expectedRevision = candidateRefreshCoordinator.requests.value.revision,
+                expectedRevision = expectedRevision.takeIf { it > 0L }
+                    ?: candidateRefreshCoordinator.requests.value.cancelRevision,
             )
         )
         val sessionQueryDoneNs = System.nanoTime()
@@ -31505,6 +33183,56 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         return filterNot { it.string.containsHentaigana() }
     }
 
+    private fun mapMacrosToCandidates(
+        insertString: String,
+        macros: List<com.kazumaproject.markdownhelperkeyboard.text_macro.database.TextMacro>,
+        contextualMacrosAllowed: Boolean,
+    ): List<Candidate> = macros.mapNotNull { macro ->
+        val compiled = runCatching { TextMacroCompiler.compile(macro.body) }
+            .getOrNull() ?: return@mapNotNull null
+        if (TextMacroContextRequirement.SELECTION in compiled.requirements) {
+            return@mapNotNull null
+        }
+        if (!contextualMacrosAllowed && compiled.requirements.isNotEmpty()) {
+            return@mapNotNull null
+        }
+        Candidate(
+            string = macro.name,
+            type = CANDIDATE_TYPE_TEXT_MACRO,
+            length = insertString.length.coerceAtMost(UByte.MAX_VALUE.toInt()).toUByte(),
+            score = Int.MIN_VALUE + 52,
+            yomi = macro.reading,
+            sourceId = macro.id,
+        )
+    }
+
+    private fun getUserTemplateCandidatesIfCached(insertString: String): List<Candidate>? {
+        val legacyTemplates = if (isUserTemplateEnable == true) {
+            val cached = userTemplateRepository.searchByReadingIfCached(reading = insertString, limit = 8)
+                ?: return null
+            if (cached.isEmpty()) emptyList() else cached.toUserTemplateCandidates()
+        } else {
+            emptyList()
+        }
+        val macros = if (isTextMacroCandidateEnable) {
+            val cached = textMacroRepository.getEnabledByReadingIfCached(insertString, limit = 8)
+                ?: return null
+            if (cached.isEmpty()) {
+                emptyList()
+            } else {
+                val contextualMacrosAllowed = !isPrivateMode && currentInputType !in passwordTypes
+                mapMacrosToCandidates(insertString, cached, contextualMacrosAllowed)
+            }
+        } else {
+            emptyList()
+        }
+        return when {
+            legacyTemplates.isEmpty() -> macros
+            macros.isEmpty() -> legacyTemplates
+            else -> legacyTemplates + macros
+        }
+    }
+
     private suspend fun getLegacyUserTemplateCandidates(input: String): List<Candidate> {
         if (isUserTemplateEnable != true) return emptyList()
         return withContext(Dispatchers.IO) {
@@ -31515,28 +33243,19 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
 
     private suspend fun getUserTemplateCandidates(insertString: String): List<Candidate> {
         return withContext(Dispatchers.IO) {
-            val legacyTemplates = getLegacyUserTemplateCandidates(insertString)
+            val legacyTemplates = if (isUserTemplateEnable == true) {
+                userTemplateRepository.searchByReading(reading = insertString, limit = 8)
+                    .toUserTemplateCandidates()
+            } else {
+                emptyList()
+            }
             val contextualMacrosAllowed = !isPrivateMode && currentInputType !in passwordTypes
             val macros = if (isTextMacroCandidateEnable) {
-                textMacroRepository.getEnabledByReading(insertString, limit = 8)
-                    .mapNotNull { macro ->
-                        val compiled = runCatching { TextMacroCompiler.compile(macro.body) }
-                            .getOrNull() ?: return@mapNotNull null
-                        if (TextMacroContextRequirement.SELECTION in compiled.requirements) {
-                            return@mapNotNull null
-                        }
-                        if (!contextualMacrosAllowed && compiled.requirements.isNotEmpty()) {
-                            return@mapNotNull null
-                        }
-                        Candidate(
-                            string = macro.name,
-                            type = CANDIDATE_TYPE_TEXT_MACRO,
-                            length = insertString.length.coerceAtMost(UByte.MAX_VALUE.toInt()).toUByte(),
-                            score = Int.MIN_VALUE + 52,
-                            yomi = macro.reading,
-                            sourceId = macro.id,
-                        )
-                    }
+                mapMacrosToCandidates(
+                    insertString = insertString,
+                    macros = textMacroRepository.getEnabledByReading(insertString, limit = 8),
+                    contextualMacrosAllowed = contextualMacrosAllowed,
+                )
             } else {
                 emptyList()
             }
@@ -31942,6 +33661,13 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
      * expose the temporary committed state to the display.
      */
     private fun clearStyledComposingTextAfterFinalDelete(previousInput: String) {
+        if (deferredLiveComposingInput == previousInput &&
+            !composingTextArbiter.hasCanonicalText() &&
+            !composingTextArbiter.isPreviewVisible()
+        ) {
+            deferredLiveComposingInput = null
+            return
+        }
         beginBatchEdit()
         try {
             finishComposingText()
@@ -32109,32 +33835,28 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         if (insertString.isNotBlank()) {
             mainView.apply {
                 if (isGojuonSurface()) {
-                    gojuonView.let { gojuonKey ->
-                        when (gojuonKey.currentInputMode.get()) {
-                            InputMode.ModeJapanese -> if (suggestions.isNotEmpty()) handleJapaneseModeSpaceKey(
-                                this, suggestions, insertString
-                            )
+                    when (currentTenkeyInputMode(this)) {
+                        InputMode.ModeJapanese -> if (suggestions.isNotEmpty()) handleJapaneseModeSpaceKey(
+                            this, suggestions, insertString
+                        )
 
-                            else -> setSpaceKeyActionEnglishAndNumberNotEmpty(insertString)
-                        }
+                        else -> setSpaceKeyActionEnglishAndNumberNotEmpty(insertString)
                     }
                 } else {
-                    keyboardView.let { tenkey ->
-                        when (tenkey.currentInputMode.value) {
-                            InputMode.ModeJapanese -> if (suggestions.isNotEmpty()) {
-                                if (bunsetsuSeparation == true) {
-                                    handleJapaneseModeSpaceKeyWithBunsetsu(
-                                        this, suggestions, insertString
-                                    )
-                                } else {
-                                    handleJapaneseModeSpaceKey(
-                                        this, suggestions, insertString
-                                    )
-                                }
+                    when (currentTenkeyInputMode(this)) {
+                        InputMode.ModeJapanese -> if (suggestions.isNotEmpty()) {
+                            if (bunsetsuSeparation == true) {
+                                handleJapaneseModeSpaceKeyWithBunsetsu(
+                                    this, suggestions, insertString
+                                )
+                            } else {
+                                handleJapaneseModeSpaceKey(
+                                    this, suggestions, insertString
+                                )
                             }
-
-                            else -> setSpaceKeyActionEnglishAndNumberNotEmpty(insertString)
                         }
+
+                        else -> setSpaceKeyActionEnglishAndNumberNotEmpty(insertString)
                     }
                 }
             }
@@ -32373,34 +34095,30 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                     }
                 }
             } else if (isGojuonSurface()) {
-                mainView.gojuonView.let { gojuonKey ->
-                    when (gojuonKey.currentInputMode.get()) {
-                        InputMode.ModeJapanese -> {
-                            if (suggestions.isNotEmpty()) {
+                when (currentTenkeyInputMode(mainView)) {
+                    InputMode.ModeJapanese -> {
+                        if (suggestions.isNotEmpty()) {
+                            handleJapaneseModeSpaceKey(mainView, suggestions, insertString)
+                        }
+                    }
+
+                    else -> setSpaceKeyActionEnglishAndNumberNotEmpty(insertString)
+                }
+            } else {
+                when (currentTenkeyInputMode(mainView)) {
+                    InputMode.ModeJapanese -> {
+                        if (suggestions.isNotEmpty()) {
+                            if (bunsetsuSeparation == true) {
+                                handleJapaneseModeSpaceKeyWithBunsetsu(
+                                    mainView, suggestions, insertString
+                                )
+                            } else {
                                 handleJapaneseModeSpaceKey(mainView, suggestions, insertString)
                             }
                         }
-
-                        else -> setSpaceKeyActionEnglishAndNumberNotEmpty(insertString)
                     }
-                }
-            } else {
-                mainView.keyboardView.let { tenkey ->
-                    when (tenkey.currentInputMode.value) {
-                        InputMode.ModeJapanese -> {
-                            if (suggestions.isNotEmpty()) {
-                                if (bunsetsuSeparation == true) {
-                                    handleJapaneseModeSpaceKeyWithBunsetsu(
-                                        mainView, suggestions, insertString
-                                    )
-                                } else {
-                                    handleJapaneseModeSpaceKey(mainView, suggestions, insertString)
-                                }
-                            }
-                        }
 
-                        else -> setSpaceKeyActionEnglishAndNumberNotEmpty(insertString)
-                    }
+                    else -> setSpaceKeyActionEnglishAndNumberNotEmpty(insertString)
                 }
             }
         } else {
@@ -32583,41 +34301,20 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         if (commitBunsetsuConversionSession()) {
             return
         }
-        if (isGojuonSurface()) {
-            mainView.gojuonView.apply {
-                when (val inputMode = currentInputMode.get()) {
-                    InputMode.ModeJapanese -> {
-                        if (isHenkan.get()) {
-                            handleHenkanModeEnterKey(suggestions, inputMode, insertString)
-                        } else {
-                            finishInputEnterKey()
-                            setCursorLeftAfterCommitPair(insertString)
-                        }
-                    }
-
-                    else -> {
-                        finishInputEnterKey()
-                        setCursorLeftAfterCommitPair(insertString)
-                    }
+        val inputMode = currentTenkeyInputMode(mainView)
+        when (inputMode) {
+            InputMode.ModeJapanese -> {
+                if (isHenkan.get()) {
+                    handleHenkanModeEnterKey(suggestions, inputMode, insertString)
+                } else {
+                    finishInputEnterKey()
+                    setCursorLeftAfterCommitPair(insertString)
                 }
             }
-        } else {
-            mainView.keyboardView.apply {
-                when (val inputMode = currentInputMode.value) {
-                    InputMode.ModeJapanese -> {
-                        if (isHenkan.get()) {
-                            handleHenkanModeEnterKey(suggestions, inputMode, insertString)
-                        } else {
-                            finishInputEnterKey()
-                            setCursorLeftAfterCommitPair(insertString)
-                        }
-                    }
 
-                    else -> {
-                        finishInputEnterKey()
-                        setCursorLeftAfterCommitPair(insertString)
-                    }
-                }
+            else -> {
+                finishInputEnterKey()
+                setCursorLeftAfterCommitPair(insertString)
             }
         }
     }
@@ -32845,9 +34542,9 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
     private fun setDrawableToEnterKeyCorrespondingToImeOptions(mainView: MainLayoutBinding) {
         val currentDrawable = editorEnterDrawable()
         if (isGojuonSurface()) {
-            mainView.gojuonView.setSideKeyEnterDrawable(currentDrawable)
+            mainView.gojuonViewOrNull?.setSideKeyEnterDrawable(currentDrawable)
         } else {
-            mainView.keyboardView.setSideKeyEnterDrawable(currentDrawable)
+            mainView.keyboardViewOrNull?.setSideKeyEnterDrawable(currentDrawable)
         }
     }
 
@@ -32858,12 +34555,20 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
 
     private fun finishInputEnterKey() {
         val committedText = inputString.value
-        val hadTail = stringInTail.get().isNotEmpty()
+        val tail = stringInTail.get()
+        val hadTail = tail.isNotEmpty()
+        val pendingDeferred = deferredLiveComposingInput != null &&
+            deferredLiveComposingInput == committedText &&
+            committedText.isNotEmpty()
         val showEnglishContinuations = currentInputModeForSession == InputMode.ModeEnglish && !hadTail
         fever.noteConfirmation()
         clearZeroQueryAllState(refresh = false)
         _inputString.update { "" }
-        val finished = finishComposingText()
+        val finished = if (pendingDeferred) {
+            commitText(committedText + tail, 1)
+        } else {
+            finishComposingText()
+        }
         clearSuggestionStateAfterCommit()
         resetFlagsEnterKeyNotHenkan()
         clearEnglishCorrection()
@@ -33289,7 +34994,16 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
 
             else -> {
                 _inputString.update { "" }
-                if (stringInTail.get().isEmpty()) setComposingText("", 0)
+                if (stringInTail.get().isEmpty()) {
+                    if (deferredLiveComposingInput == insertString &&
+                        !composingTextArbiter.hasCanonicalText() &&
+                        !composingTextArbiter.isPreviewVisible()
+                    ) {
+                        deferredLiveComposingInput = null
+                    } else {
+                        setComposingText("", 0)
+                    }
+                }
             }
         }
     }
@@ -33790,28 +35504,25 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         gestureType: GestureType
     ) {
         if (isGojuonSurface()) {
-            mainView.gojuonView.let {
-                when (it.currentInputMode.get()) {
-                    InputMode.ModeJapanese -> {
-                        dakutenSmallLetter(
-                            sb, insertString, gestureType
-                        )
-                    }
+            when (currentTenkeyInputMode(mainView)) {
+                InputMode.ModeJapanese -> {
+                    dakutenSmallLetter(
+                        sb, insertString, gestureType
+                    )
+                }
 
-                    InputMode.ModeEnglish -> {
-                        smallBigLetterConversionEnglish(sb, insertString)
-                    }
+                InputMode.ModeEnglish -> {
+                    smallBigLetterConversionEnglish(sb, insertString)
+                }
 
-                    InputMode.ModeNumber -> {
-                        _tenKeyQWERTYMode.update {
-                            TenKeyQWERTYMode.TenKeyQWERTY
-                        }
+                InputMode.ModeNumber -> {
+                    _tenKeyQWERTYMode.update {
+                        TenKeyQWERTYMode.TenKeyQWERTY
                     }
                 }
             }
         } else {
-            mainView.keyboardView.let {
-                when (it.currentInputMode.value) {
+            when (currentTenkeyInputMode(mainView)) {
                     InputMode.ModeJapanese -> {
                         dakutenSmallLetter(
                             sb, insertString, gestureType
@@ -33840,7 +35551,6 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                         }
                     }
                 }
-            }
         }
     }
 
@@ -34102,7 +35812,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             return
         }
         val suggestionText = nextSuggestion.string
-        val suggestionLength = nextSuggestion.length.toInt()
+        val suggestionLength = nextSuggestion.effectiveLength
         if (candidateType == 5 || candidateType == 7 || candidateType == 8) {
             val tail = insertString.substring(suggestionLength)
             if (tailBeforeManualConversion.isEmpty()) stringInTail.set(tail)
@@ -34428,6 +36138,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                 _physicalKeyboardEnable.emit(true)
             }
             isKeyboardFloatingMode = false
+            lastAppliedStartInputPrefsKey = null
             updateShortcutActiveStates()
         } else {
             Timber.d("No physical keyboard is connected.")
@@ -34590,6 +36301,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         cancelCandidateTranslationIfPreEditMutates()
         val deleted = connection.deleteSurroundingText(p0, p1)
         if (deleted) {
+            invalidateRerankerAnchorContext()
             editorMutationRevision.advance()
             runOnMainThread { clearEnglishCorrection() }
             fever.noteCue(FeverCue.DELETE)
@@ -34605,6 +36317,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         cancelCandidateTranslationIfPreEditMutates()
         val deleted = connection.deleteSurroundingTextInCodePoints(p0, p1)
         if (deleted) {
+            invalidateRerankerAnchorContext()
             editorMutationRevision.advance()
             runOnMainThread { clearEnglishCorrection() }
             fever.noteCue(FeverCue.DELETE)
@@ -34622,6 +36335,9 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         // A reported composing range establishes the start. The last caret can lag an editor move.
         val start = cursorNativeComposingRange?.first ?: cursorWrittenComposing?.start
         val visible = text?.toString().orEmpty()
+        if (visible.isNotEmpty() && cursorWrittenComposing == null) {
+            captureRerankerAnchorIfIdle()
+        }
         val tail = stringInTail.get()
         val boundaryCaret = if (
             start != null && followPreeditBoundary && cursorPreviewGesture == null && !isHenkan.get() &&
@@ -34642,6 +36358,11 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                 ?.let { CursorComposingExpectation(start, it, caretOffset) }
             if (caretOffset == requestedOffset) smallTsuSelection.wrote(visible.length, cursorPosition)
             else invalidateSmallTsu()
+            if (visible.isNotEmpty()) {
+                recordRerankerComposingText(visible)
+            } else if (inputString.value.isEmpty()) {
+                invalidateRerankerAnchorContext()
+            }
             return true
         } finally {
             if (boundaryCaret != null) editor.endBatchEdit()
@@ -34650,6 +36371,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
 
     override fun setComposingText(p0: CharSequence?, p1: Int): Boolean {
         val connection = currentInputConnection ?: return false
+        deferredLiveComposingInput = null
         cancelCandidateTranslationIfComposingChanges(p0)
         if (!p0.isNullOrEmpty()) runOnMainThread { clearEnglishCorrection() }
         val applied = composingTextArbiter.setCanonical(p0, p1)
@@ -34677,14 +36399,17 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
     override fun setComposingRegion(p0: Int, p1: Int): Boolean {
         invalidateSmallTsu()
         val connection = currentInputConnection ?: return false
+        invalidateRerankerAnchorContext()
         flickInputPreviewCoordinator.cancel(restore = true)
         return connection.setComposingRegion(p0, p1)
     }
 
     override fun finishComposingText(): Boolean {
         invalidateSmallTsu()
+        deferredLiveComposingInput = null
         cursorNativeComposingRange = null
         liveConversionDisplay = null
+        invalidateRerankerAnchorContext()
         followPreeditBoundary = false
         pendingEditorBoundaryInputState = null
         staleCandidatesAwaitingEditorBoundaryRefresh = false
@@ -34705,6 +36430,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
 
     override fun commitText(p0: CharSequence?, p1: Int): Boolean {
         invalidateSmallTsu()
+        deferredLiveComposingInput = null
         cursorNativeComposingRange = null
         liveConversionDisplay = null
         followPreeditBoundary = false
@@ -34723,6 +36449,15 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         if (committed) {
             clearGemmaFloating()
             cursorWrittenComposing = null
+            val prevAnchor = rerankerAnchorContext
+            rerankerAnchorContext = if (p1 == 1 && prevAnchor != null) {
+                RerankerContextSanitizer.advanceAnchorAfterCommit(prevAnchor, p0)
+            } else {
+                null
+            }
+            synchronized(rerankerRecentComposingLock) {
+                rerankerRecentComposing.clear()
+            }
             editorMutationRevision.advance()
             composingTextArbiter.markCanonicalFinished()
             composingGuide?.update(null)
@@ -34743,6 +36478,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         val committed = connection.commitCompletion(p0)
         if (committed) {
             cursorWrittenComposing = null
+            invalidateRerankerAnchorContext()
             editorMutationRevision.advance()
         }
         return committed
@@ -34756,6 +36492,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         val committed = connection.commitCorrection(p0)
         if (committed) {
             cursorWrittenComposing = null
+            invalidateRerankerAnchorContext()
             editorMutationRevision.advance()
         }
         return committed
@@ -34767,6 +36504,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         flickInputPreviewCoordinator.cancel(restore = true)
         val changed = connection.setSelection(p0, p1)
         if (changed) {
+            invalidateRerankerAnchorContext()
             editorMutationRevision.advance()
             runOnMainThread { clearEnglishCorrection() }
         }
@@ -34851,7 +36589,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         isClipboardHistoryFeatureEnabled = isEnabled
         appPreference.clipboard_history_enable = isEnabled
         clipboardFloat?.updateHistoryEnabled(isEnabled)
-        mainLayoutBinding?.keyboardSymbolView?.setClipboardHistoryEnabled(isEnabled)
+        mainLayoutBinding?.keyboardSymbolViewOrNull?.setClipboardHistoryEnabled(isEnabled)
         floatingKeyboardBinding?.floatingSymbolKeyboard?.setClipboardHistoryEnabled(isEnabled)
         splitInputs.values.forEach { it.binding.floatingSymbolKeyboard.setClipboardHistoryEnabled(isEnabled) }
     }
@@ -34872,5 +36610,16 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
     override fun onInputDeviceRemoved(p0: Int) {
         Timber.d("Input device removed: ID $p0")
         refreshPhysicalKeyboardConnectionState()
+    }
+}
+
+internal fun shouldRefreshCandidatesAfterEnglishGrammarWarmup(
+    isInputViewActive: Boolean,
+    currentInput: String,
+): Boolean {
+    if (!isInputViewActive || currentInput.length < 2) return false
+    val normalized = currentInput.toHankakuAlphabet()
+    return normalized.any { char ->
+        char.isLetter() && Character.UnicodeScript.of(char.code) == Character.UnicodeScript.LATIN
     }
 }

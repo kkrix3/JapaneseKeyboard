@@ -553,9 +553,13 @@ object SettingDestinations {
         "candidate_column_preference",
         "candidate_tab_visibility_preference",
         "stabilize_candidate_strip_height_preference",
+        "candidate_fullscreen_button_visibility_preference",
         "candidate_tab_order_preference",
         "live_conversion_preference",
         "live_conversion_start_length_preference",
+        "zero_query_suggestion_preference",
+        "zero_query_display_as_normal_candidate_preference",
+        "zero_query_toggle_visibility_preference",
         "enable_typo_correction_japanese_flick_keyboard_preference",
         "enable_typo_correction_qwerty_english_keyboard_preference",
         "omission_search_preference",
@@ -609,7 +613,7 @@ object SettingDestinations {
         "n_gram_rule_preference",
         "candidate_order_override_preference",
         "ng_word_preference",
-        "learn_dictionary_preference",
+        "learn_dictionary_strength_preference",
         "incognito_mode_detection_preference",
         "show_learned_candidates_in_incognito_preference",
         "user_dictionary_preference",
@@ -626,7 +630,7 @@ object SettingDestinations {
         "gemma_prompt_template_management_preference",
     )
 
-    fun categories(context: Context): List<SettingDestination> = listOf(
+    fun categories(context: Context): List<SettingDestination> = listOfNotNull(
         destination(
             key = "setting_route_morse",
             title = context.getString(R.string.morse_title),
@@ -689,7 +693,7 @@ object SettingDestinations {
             keywords = listOf("nazuna", "なずな", "ナズナ", "rerank", "リランカー", "文脈変換", "表記スタイル"),
             destinationId = R.id.nazunaPreferenceFragment,
             iconRes = CoreR.drawable.lightbulb_24dp,
-        ),
+        ).takeIf { CandidateRerankerProvider.isSupported },
         destination(
             key = "setting_route_candidate_conversion",
             title = context.getString(R.string.setting_category_candidate_conversion_title),
@@ -779,9 +783,7 @@ object SettingDestinations {
             destination(key, context.getString(title), context.getString(summary), category, emptyList(), id, icon)
         return buildList {
             add(existing.getValue("setting_route_optimization"))
-            if (CandidateRerankerProvider.isSupported) {
-                add(existing.getValue("setting_route_nazuna_preferences"))
-            }
+            existing["setting_route_nazuna_preferences"]?.let(::add)
             add(route("settings_home_keyboard_list", R.string.settings_keyboard_list, R.string.settings_keyboard_list_summary,
                 R.id.keyboardSelectionFragment, CoreR.drawable.keyboard_24px, SettingCategory.INPUT_METHOD))
             add(existing.getValue("setting_route_keyboard_display").copy(title = context.getString(R.string.settings_appearance_title), summary = context.getString(R.string.settings_appearance_summary)))
