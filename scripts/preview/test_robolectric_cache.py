@@ -28,6 +28,7 @@ def error(code, after=""):
 
 class CacheTest(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch("builtins.print"))
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name) / "android-all-instrumented"

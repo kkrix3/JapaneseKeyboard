@@ -26,8 +26,10 @@ jobs:
     cache-mode: read
     name: Select Preview checks
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 15
     outputs:
+      bootstrap: ${{ steps.seed.outputs.name }}
+      bootstrap_sha: ${{ steps.seed.outputs.sha }}
       gradle_key: ${{ steps.keys.outputs.gradle }}
       robo_key: ${{ steps.keys.outputs.robo }}
       gradle_hit: ${{ steps.gradle.outputs.cache-hit }}
@@ -82,6 +84,35 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         run: echo 'Running APK verification and all three emulator configurations.' >> "$GITHUB_STEP_SUMMARY"
 
+      # A miss on a PR cannot be warmed via the trusted Preview cache.
+      # Transfer only the plugin resolution result within this run.
+      - name: Set up Java 17 for cold plugin resolution
+        if: steps.gradle.outputs.cache-hit != 'true'
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Resolve Gradle plugins once before launching emulators
+        id: seed
+        if: steps.gradle.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          python3 scripts/preview/gradle_bootstrap.py
+          cd "$HOME/.gradle"
+          tar --exclude='*.lock' --exclude='*.lck' --exclude=gc.properties \
+            -cf "$RUNNER_TEMP/plugins.tar" wrapper/dists caches/modules-2
+          echo "sha=$(sha256sum "$RUNNER_TEMP/plugins.tar" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "name=sumire-gradle-plugins-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - name: Share cold Gradle dependencies for this run
+        if: steps.seed.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ${{ steps.seed.outputs.name }}
+          path: ${{ runner.temp }}/plugins.tar
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+
   verify:
     needs: checks
     name: Full ${{ matrix.target }}
@@ -117,6 +148,26 @@ jobs:
         with: &gradle-cache
           key: ${{ needs.checks.outputs.gradle_key }}
           path: *gradle-paths
+      - &download-plugins
+        name: Get this run's cold Gradle dependencies
+        if: needs.checks.outputs.bootstrap != '' && steps.gradle.outputs.cache-hit != 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: ${{ needs.checks.outputs.bootstrap }}
+          path: ${{ runner.temp }}/gradle-bootstrap
+      - &unpack-plugins
+        name: Validate and install this run's Gradle dependencies
+        if: needs.checks.outputs.bootstrap != '' && steps.gradle.outputs.cache-hit != 'true'
+        env:
+          EXPECTED: ${{ needs.checks.outputs.bootstrap_sha }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/gradle-bootstrap"
+          [[ "$EXPECTED" =~ ^[0-9a-f]{64}$ ]]
+          echo "$EXPECTED  plugins.tar" | sha256sum -c -
+          mkdir -p "$HOME/.gradle"
+          tar -xf plugins.tar -C "$HOME/.gradle" wrapper/dists caches/modules-2
+          rm plugins.tar
       - name: Restore Robolectric SDK artifacts
         id: robo
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
@@ -332,6 +383,8 @@ jobs:
           distribution: temurin
           java-version: '17'
       - *restore-gradle
+      - *download-plugins
+      - *unpack-plugins
       - name: Install Full Android dependencies
         run: |
           echo "NAZUNA_MODEL_CACHE_DIR=$RUNNER_TEMP/nazuna-model-cache" >> "$GITHUB_ENV"
@@ -400,6 +453,8 @@ jobs:
           distribution: temurin
           java-version: '17'
       - *restore-gradle
+      - *download-plugins
+      - *unpack-plugins
       - name: Install Android dependencies
         run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0" "build-tools;36.0.0"'
       - name: Enable KVM
