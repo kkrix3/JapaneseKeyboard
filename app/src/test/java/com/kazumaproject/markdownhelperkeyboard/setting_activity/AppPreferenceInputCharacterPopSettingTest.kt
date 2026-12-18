@@ -22,7 +22,7 @@ class AppPreferenceInputCharacterPopSettingTest {
         AppPreference.init(context)
         assertEquals(InputCharacterPopSettings(), AppPreference.inputCharacterPopSettings)
         val custom = InputCharacterPopSettings(1500, 400, 10, 0, 100, 100,
-            PopEasing.EASE_IN_OUT, PopEasing.LINEAR, 0)
+            PopEasing.EASE_IN_OUT, PopEasing.LINEAR, 0, atCursor = true)
         AppPreference.inputCharacterPopSettings = custom
         AppPreference.init(context)
         assertEquals(custom, AppPreference.inputCharacterPopSettings)
@@ -33,11 +33,13 @@ class AppPreferenceInputCharacterPopSettingTest {
         prefs.edit().putInt("input_character_pop_duration_ms", -1)
             .putInt("input_character_pop_distance_dp", 999)
             .putString("input_character_pop_scale_easing", "bad")
+            .putString("input_character_pop_position", "unsupported")
             .putString("input_character_pop_start_scale", "wrong type").commit()
         val safe = AppPreference.inputCharacterPopSettings
         assertEquals(50, safe.durationMs); assertEquals(100, safe.distanceDp)
         assertEquals(PopEasing.EASE_OUT, safe.scaleEasing)
         assertEquals(100, safe.startScalePercent)
+        assertFalse(safe.atCursor)
         prefs.edit().clear().commit()
     }
 
@@ -56,6 +58,14 @@ class AppPreferenceInputCharacterPopSettingTest {
                 if (parser.eventType != org.xmlpull.v1.XmlPullParser.START_TAG) continue
                 val key = parser.getAttributeValue(android, "key") ?: continue
                 val suffix = key.removePrefix("input_character_pop_")
+                if (suffix == "position") {
+                    assertEquals("input_character_pop_animation_preference", parser.getAttributeValue(android, "dependency"))
+                    assertEquals("key", parser.getAttributeValue(android, "defaultValue"))
+                    val values = parser.getAttributeResourceValue(android, "entryValues", 0)
+                    assertEquals(listOf("key", "cursor"), context.resources.getStringArray(values).toList())
+                    found += suffix
+                    continue
+                }
                 val spec = expected[suffix] ?: continue
                 found += suffix
                 assertEquals("input_character_pop_animation_preference", parser.getAttributeValue(android, "dependency"))
@@ -65,7 +75,7 @@ class AppPreferenceInputCharacterPopSettingTest {
                 assertEquals(spec[3], parser.getAttributeIntValue(app, "seekBarIncrement", -1))
             }
         }
-        assertEquals(expected.keys, found)
+        assertEquals(expected.keys + "position", found)
     }
 
     @Test fun defaultsOffPersistsAndSurvivesBackupWithoutChangingTouchEffect() {

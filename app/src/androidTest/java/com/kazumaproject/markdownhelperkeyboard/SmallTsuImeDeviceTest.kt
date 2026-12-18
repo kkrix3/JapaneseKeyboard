@@ -320,9 +320,15 @@ class SmallTsuImeDeviceTest {
         SystemClock.sleep(250)
     }
 
+    private fun checkTestbench(packageName: String) {
+        check(packageName.endsWith(".feature.testbench") || packageName.endsWith(".preview.testbench")) {
+            "Use isolated disposable emulator testbench"
+        }
+    }
+
     @Test fun realIme_characterPopFollowsAcceptanceAndDoesNotBlockNextInput() {
         val context = ins.targetContext
-        check(context.packageName.endsWith(".preview.testbench"))
+        checkTestbench(context.packageName)
         val target = "${context.packageName}/com.kazumaproject.markdownhelperkeyboard.ime_service.IMEService"
         val oldIme = shell("settings get secure default_input_method").trim()
         val prefs = PreferenceManager.getDefaultSharedPreferences(context)
@@ -360,6 +366,7 @@ class SmallTsuImeDeviceTest {
                 .putBoolean("flick_editor_preview_preference", false)
                 .putBoolean("live_conversion_preference", false)
                 .putBoolean("double_tap_small_tsu_enabled", false)
+                .putString("input_character_pop_position", "key")
                 .putBoolean("input_character_pop_animation_preference", true).commit())
             shell("ime enable $target"); shell("ime set $target")
             launchEditor().use { editor ->
@@ -419,9 +426,72 @@ class SmallTsuImeDeviceTest {
         }
     }
 
+    @Test fun realIme_cursorPopAppearsInsideEditorOnFirstInput() {
+        val context = ins.targetContext
+        checkTestbench(context.packageName)
+        val target = "${context.packageName}/com.kazumaproject.markdownhelperkeyboard.ime_service.IMEService"
+        val oldIme = shell("settings get secure default_input_method").trim()
+        val prefs = PreferenceManager.getDefaultSharedPreferences(context)
+        automation.serviceInfo = automation.serviceInfo.apply {
+            flags = flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+        }
+        try {
+            check(prefs.edit()
+                .putString("keyboard_order_preference", "[\"SUMIRE\"]")
+                .putBoolean("save_last_used_keyboard", false)
+                .putBoolean("keyboard_floating_preference", false)
+                .putString("sumire_keyboard_style_preference", "sumire")
+                .putString("sumire_input_method_preference", "flick")
+                .putBoolean("flick_input_only_preference", true)
+                .putBoolean("flick_editor_preview_preference", false)
+                .putBoolean("live_conversion_preference", false)
+                .putBoolean("double_tap_small_tsu_enabled", false)
+                .putString("input_character_pop_position", "cursor")
+                .putInt("input_character_pop_duration_ms", 1500)
+                .putBoolean("input_character_pop_animation_preference", true).commit())
+            shell("ime enable $target"); shell("ime set $target")
+            launchEditor().use { editor ->
+                awaitStableKeyboard()
+                val rect = key("あ")
+                tap(rect)
+                awaitLiveText(editor, "あ", "cursor feedback must preserve the first input")
+                var drawnInEditor = false
+                val deadline = SystemClock.uptimeMillis() + 2000
+                while (!drawnInEditor && SystemClock.uptimeMillis() < deadline) {
+                    editor.onActivity { activity ->
+                        val pop = field(activeIme(), "cursorCharacterPop") ?: return@onActivity
+                        val renderer = checkNotNull(field(pop, "renderer"))
+                        val entries = field(renderer, "entries") as List<*>
+                        val entry = entries.firstOrNull() ?: return@onActivity
+                        val glyph = checkNotNull(field(entry, "glyph"))
+                        val root = field(renderer, "host") as View
+                        val origin = IntArray(2).also(root::getLocationOnScreen)
+                        val x = origin[0] + (field(glyph, "centerX") as Float).toInt()
+                        val y = origin[1] + (field(glyph, "centerY") as Float).toInt()
+                        val location = IntArray(2).also(activity.editText::getLocationOnScreen)
+                        val bounds = Rect(location[0], location[1], location[0] + activity.editText.width,
+                            location[1] + activity.editText.height)
+                        assertEquals("あ", field(glyph, "text"))
+                        assertTrue("Glyph must appear inside the editor", bounds.contains(x, y))
+                        assertFalse("Glyph must not be on the key", rect.contains(x, y))
+                        drawnInEditor = true
+                    }
+                    if (!drawnInEditor) SystemClock.sleep(20)
+                }
+                assertTrue("No cursor animation reached the editor", drawnInEditor)
+                tap(rect)
+                awaitLiveText(editor, "ああ", "an active cursor animation must allow the next input")
+            }
+        } finally {
+            prefs.edit().putBoolean("input_character_pop_animation_preference", false)
+                .remove("input_character_pop_position").remove("input_character_pop_duration_ms").commit()
+            if (oldIme.isNotEmpty() && oldIme != "null") shell("ime set $oldIme")
+        }
+    }
+
     @Test fun realIme_stageModesKeepInputAndSmallTsuWithIndependentRouting() {
         val context = ins.targetContext
-        check(context.packageName.endsWith(".preview.testbench"))
+        checkTestbench(context.packageName)
         val target = "${context.packageName}/com.kazumaproject.markdownhelperkeyboard.ime_service.IMEService"
         val oldIme = shell("settings get secure default_input_method").trim()
         val prefs = PreferenceManager.getDefaultSharedPreferences(context)
@@ -478,7 +548,7 @@ class SmallTsuImeDeviceTest {
 
     @Test fun realImeAndEditor_doubleTapAcrossKanaSurfaces() = runBlocking {
         val context=ins.targetContext
-        check(context.packageName.endsWith(".feature.testbench") || context.packageName.endsWith(".preview.testbench")) { "Use isolated disposable emulator testbench" }
+        checkTestbench(context.packageName)
         val target="${context.packageName}/com.kazumaproject.markdownhelperkeyboard.ime_service.IMEService"
         val oldIme=shell("settings get secure default_input_method").trim()
         val prefs=PreferenceManager.getDefaultSharedPreferences(context)

@@ -15,6 +15,27 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [24, 35])
 class FeverWindowTest {
+    @Test fun cursorEffectsFillTheHostWithoutChangingKeyboardHeightOrEnablingFever() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val controller = FeverController(context) { false }
+        val host = FeverWindowFrameLayout(context, controller)
+        val keyboard = FrameLayout(context)
+        host.addView(keyboard, FrameLayout.LayoutParams(500, 300, Gravity.BOTTOM))
+        val width = View.MeasureSpec.makeMeasureSpec(500, View.MeasureSpec.EXACTLY)
+        val height = View.MeasureSpec.makeMeasureSpec(1800, View.MeasureSpec.AT_MOST)
+        for (enabled in listOf(false, true, false)) {
+            host.cursorEffectActive = enabled
+            host.requestLayout()
+            host.measure(width, height)
+            host.layout(0, 0, host.measuredWidth, host.measuredHeight)
+            assertEquals(if (enabled) 1800 else 300, host.height)
+            assertEquals(300, keyboard.height)
+            assertEquals(host.height, keyboard.bottom)
+            assertFalse(controller.wantsFullScreen)
+        }
+        controller.release()
+    }
+
     @Test fun fullScreenFillsTheFrameworkAtMostBudgetAndKeepsContentAtTheBottom() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val prefs = PreferenceManager.getDefaultSharedPreferences(context)

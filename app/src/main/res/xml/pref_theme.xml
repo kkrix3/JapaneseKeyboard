@@ -212,6 +212,15 @@
             android:title="@string/input_character_pop_animation_title"
             android:summary="@string/input_character_pop_animation_summary" />
 
+        <ListPreference
+            android:key="input_character_pop_position"
+            android:dependency="input_character_pop_animation_preference"
+            android:title="@string/input_character_pop_position"
+            android:defaultValue="key"
+            android:entries="@array/input_character_pop_position_entries"
+            android:entryValues="@array/input_character_pop_position_values"
+            app:useSimpleSummaryProvider="true" />
+
         <SeekBarPreference
             android:key="input_character_pop_duration_ms"
             android:dependency="input_character_pop_animation_preference"

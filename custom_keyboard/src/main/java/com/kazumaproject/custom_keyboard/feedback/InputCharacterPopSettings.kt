@@ -13,6 +13,7 @@ data class InputCharacterPopSettings(
     val scaleEasing: PopEasing = PopEasing.EASE_OUT,
     val fadeEasing: PopEasing = PopEasing.EASE_OUT,
     val distanceDp: Int = 20,
+    val atCursor: Boolean = false,
 ) {
     fun normalized() = copy(
         durationMs = durationMs.coerceIn(50, 1500),
@@ -67,7 +68,8 @@ object InputCharacterPopPreferences {
         return InputCharacterPopSettings(
             int("duration_ms", 280), int("start_scale", 100), int("end_scale", 180),
             int("start_opacity", 100), int("end_opacity", 0), int("fade_start", 20),
-            easing("scale_easing"), easing("fade_easing"), int("distance_dp", 20)
+            easing("scale_easing"), easing("fade_easing"), int("distance_dp", 20),
+            values[PREFIX + "position"] == "cursor",
         ).normalized()
     }
 
@@ -81,6 +83,7 @@ object InputCharacterPopPreferences {
             .putInt(PREFIX + "fade_start", s.fadeStartPercent)
             .putString(PREFIX + "scale_easing", s.scaleEasing.preferenceValue)
             .putString(PREFIX + "fade_easing", s.fadeEasing.preferenceValue)
-            .putInt(PREFIX + "distance_dp", s.distanceDp).apply()
+            .putInt(PREFIX + "distance_dp", s.distanceDp)
+            .putString(PREFIX + "position", if (s.atCursor) "cursor" else "key").apply()
     }
 }
