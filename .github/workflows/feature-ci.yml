@@ -1,5 +1,9 @@
 name: Sumire Full Feature CI
 on:
+  push:
+    branches: ['verify/**']
+  pull_request:
+    branches: ['verify/**']
   workflow_dispatch:
     inputs:
       sign:
@@ -43,7 +47,7 @@ jobs:
         run: python3 scripts/feature/prepare_build.py
       - name: Install Full Android dependencies
         run: |
-          echo "ZENZ_MODEL_CACHE_DIR=$RUNNER_TEMP/zenz-model-cache" >> "$GITHUB_ENV"
+          echo "NAZUNA_MODEL_CACHE_DIR=$RUNNER_TEMP/nazuna-model-cache" >> "$GITHUB_ENV"
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0" "build-tools;36.0.0" "ndk;29.0.14206865" "cmake;3.22.1"
       - name: Unit and integration regression tests
         run: |
@@ -97,8 +101,10 @@ jobs:
         run: python3 scripts/feature/prepare_build.py
       - name: Install Full Android dependencies
         run: |
-          echo "ZENZ_MODEL_CACHE_DIR=$RUNNER_TEMP/zenz-model-cache" >> "$GITHUB_ENV"
+          echo "NAZUNA_MODEL_CACHE_DIR=$RUNNER_TEMP/nazuna-model-cache" >> "$GITHUB_ENV"
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0" "build-tools;36.0.0" "ndk;29.0.14206865" "cmake;3.22.1"
+      - name: Build IME and test APKs before starting the emulator
+        run: python3 scripts/feature/run_device_tests.py --assemble-only
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -192,7 +198,10 @@ jobs:
               assert not any(re.search(r'(?i)(keystore|\.(jks|p12|pfx|pem|key)$|local\.properties$)',n) for n in names)
               assert 'lib/arm64-v8a/libzenz.so' in names
               assert any('litert' in n.lower() and n.startswith('lib/arm64-v8a/') for n in names)
-              assert any('ggml-model' in n and n.endswith('.gguf') for n in names)
+              model='assets/nazuna/nazuna-xsmall-q4_k_m.gguf'
+              assert meta['nazunaModel'] == model and 'lib/arm64-v8a/libkeyboard_ai.so' in names
+              with z.open(model) as stream:
+                  assert hashlib.file_digest(stream,'sha256').hexdigest() == meta['nazunaModelSha256'] == '7d0402f19eb824539d49b915a85145c5940190323a38aeaacc0dbb13d440e74b'
           with open(os.environ['GITHUB_ENV'],'a') as f:
               f.write(f'FEATURE_UNSIGNED_APK={apk}\n')
               f.write('FEATURE_SIGNED_APK='+name.removesuffix('-unsigned.apk')+'-signed.apk\n')

@@ -1,0 +1,20 @@
+{
+  "baseSha": "8ad19395eba2ddc068ca5e494b0c06dd40a9080a",
+  "featureRef": "feature/cursor-character-pop",
+  "featureSha": "211b85d22e65aac1287f8332f818ffd864af5fcc",
+  "infrastructureRef": "build/feature-apk-v1.7.183",
+  "infrastructureSha": "7b49732072c732dc3cdef75e98cae3efb1e08a04",
+  "appTestFilters": [
+    "*AppPreferenceInputCharacterPopSettingTest",
+    "*CursorAnchorCompositionProbeTest",
+    "*CursorInputSynchronizationTest",
+    "*PhysicalKeyboardPopupPositionTrackerTest",
+    "*DockedCandidateInsetsTest",
+    "*FeverWindowTest",
+    "*SmallTsu*",
+    "*InputTypeExtensionTest"
+  ],
+  "deviceTestClasses": [
+    "com.kazumaproject.markdownhelperkeyboard.SmallTsuImeDeviceTest"
+  ]
+}
