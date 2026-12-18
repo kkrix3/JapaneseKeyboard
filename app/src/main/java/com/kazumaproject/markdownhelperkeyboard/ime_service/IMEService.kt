@@ -2733,6 +2733,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
     private var characterPopInputActive = false
     private var cursorCharacterPop: CursorCharacterPop? = null
     private var cursorPopEditor: InputConnection? = null
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     private val cursorPopRequests = Dispatchers.IO.limitedParallelism(1)
     private var keyboardSkinId = KeyboardSkinId.DEFAULT
     private var keyboardThemeMode: String? = "default"
