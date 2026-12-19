@@ -26,7 +26,9 @@ class CursorCharacterPop(
         val end: Int,
         val deadline: Long,
         val atKey: () -> Unit,
-    )
+    ) {
+        var expiresAt = deadline
+    }
 
     private val renderer = InputCharacterPop(host).apply { enabled = true }
     internal val activeGlyphs get() = renderer.activeGlyphs
@@ -115,13 +117,23 @@ class CursorCharacterPop(
     }
 
     private fun expirePending() {
+        val first = pending.peekFirst() ?: return
         val now = SystemClock.uptimeMillis()
-        while (pending.isNotEmpty() && pending.first.deadline <= now) pending.removeFirst().atKey()
+        // A slow first layout can block both the cursor callback and its timeout on the
+        // main thread. Let queued updates run on resume, once for the whole affected burst.
+        if (first.expiresAt == first.deadline && now - first.deadline >= STALL_MS) {
+            val until = now + RESUME_MS
+            for (entry in pending) {
+                if (entry.deadline >= until) break
+                entry.expiresAt = minOf(until, entry.deadline - WAIT_MS + MAX_WAIT_MS)
+            }
+        }
+        while (pending.isNotEmpty() && pending.first.expiresAt <= now) pending.removeFirst().atKey()
     }
 
     private fun scheduleTimeout() {
         handler.removeCallbacks(expire)
-        pending.peekFirst()?.let { handler.postAtTime(expire, it.deadline) }
+        pending.peekFirst()?.let { handler.postAtTime(expire, it.expiresAt) }
     }
 
     /** Subscription rejected in this editor. Already accepted keystrokes still get feedback. */
@@ -138,5 +150,8 @@ class CursorCharacterPop(
 
     private companion object {
         const val WAIT_MS = 120L
+        const val STALL_MS = 32L
+        const val RESUME_MS = 48L
+        const val MAX_WAIT_MS = 500L
     }
 }
