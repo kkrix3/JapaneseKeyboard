@@ -14,6 +14,7 @@ import android.view.ViewTreeObserver
 import android.view.inputmethod.BaseInputConnection
 import android.view.inspector.WindowInspector
 import android.view.MotionEvent
+import androidx.core.view.children
 import androidx.preference.PreferenceManager
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -21,6 +22,7 @@ import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
 import androidx.test.runner.lifecycle.Stage
 import com.kazumaproject.custom_keyboard.haptics.CustomHapticPreferences
 import com.kazumaproject.custom_keyboard.layout.KeyboardDefaultLayouts
+import com.kazumaproject.custom_keyboard.view.AutoSizeButton
 import com.kazumaproject.custom_keyboard.view.FlickKeyboardView
 import com.kazumaproject.tenkey.TenKey
 import com.kazumaproject.markdownhelperkeyboard.ime_service.IMEService
@@ -335,6 +337,40 @@ class SmallTsuImeDeviceTest {
         }
         return null
     }
+
+    // The cursor effect expands the IME window. Accessibility can return disconnected
+    // nodes for that window even after the keyboard is shown. Locate the visible key in
+    // the test process, then use the original system touch injection for both taps.
+    private fun awaitDockedKanaKey(): Pair<FlickKeyboardView, Rect> {
+        val deadline = SystemClock.uptimeMillis() + 15_000
+        var previous: Pair<FlickKeyboardView, Rect>? = null
+        var unchanged = 0
+        while (SystemClock.uptimeMillis() < deadline) {
+            var sample: Pair<FlickKeyboardView, Rect>? = null
+            ins.runOnMainSync {
+                sample = WindowInspector.getGlobalWindowViews().asSequence()
+                    .filter { it.isAttachedToWindow && it.windowVisibility == View.VISIBLE }
+                    .mapNotNull(::flickView)
+                    .mapNotNull { keyboard ->
+                        val key = keyboard.children.filterIsInstance<AutoSizeButton>().singleOrNull {
+                            it.isShown && it.isEnabled && it.text.toString().substringBefore('\n').trim() == "あ"
+                        } ?: return@mapNotNull null
+                        val bounds = Rect()
+                        if (!key.getGlobalVisibleRect(bounds) || bounds.isEmpty) return@mapNotNull null
+                        val origin = IntArray(2).also(key.rootView::getLocationOnScreen)
+                        bounds.offset(origin[0], origin[1])
+                        keyboard to bounds
+                    }.singleOrNull()
+            }
+            val current = sample
+            unchanged = if (current != null && current == previous) unchanged + 1 else 0
+            if (current != null && unchanged >= 3) return current
+            previous = current
+            SystemClock.sleep(100)
+        }
+        error("The docked IME did not expose a stable, visible あ key")
+    }
+
     // Inspect synchronously with the real input dispatch; waiting for UI idle could consume
     // the entire 280 ms animation and make a correct implementation look inactive.
     private fun glyphTexts(view: FlickKeyboardView): List<String> {
@@ -453,8 +489,7 @@ class SmallTsuImeDeviceTest {
                 .putBoolean("input_character_pop_animation_preference", true).commit())
             shell("ime enable $target"); shell("ime set $target")
             launchEditor().use { editor ->
-                awaitStableKeyboard()
-                val rect = key("あ")
+                val (keyboard, rect) = awaitDockedKanaKey()
                 // Observe before injecting the tap. A slow layout can keep the test thread
                 // waiting until after the first animation has already finished.
                 val drawn = CountDownLatch(1)
@@ -462,8 +497,8 @@ class SmallTsuImeDeviceTest {
                 lateinit var observer: ViewTreeObserver
                 lateinit var listener: ViewTreeObserver.OnDrawListener
                 editor.onActivity { activity ->
-                    val root = keyboardRootAt(rect)
-                    val keyboard = checkNotNull(flickView(root))
+                    val root = keyboard.rootView
+                    check(keyboard.isShown && keyboard.isAttachedToWindow)
                     val pop = checkNotNull(keyboard.cursorCharacterPop) { "Cursor feedback was not active before input" }
                     val renderer = checkNotNull(field(pop, "renderer"))
                     observer = root.viewTreeObserver
