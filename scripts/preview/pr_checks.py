@@ -8,6 +8,7 @@ from pathlib import PurePosixPath
 LIBRARY_SUITES = {"ai-runtime", "gojuon_keyboard", "morse_keyboard", "qwerty_keyboard", "symbol_keyboard", "tenkey", "zenz"}
 SHARED_BUILD = {
     ".github/workflows/preview-ci.yml", "scripts/preview/pr_checks.py",
+    "scripts/preview/robolectric_cache.py", "scripts/preview/gradle_bootstrap.py",
     ".gitmodules", "build.gradle", "settings.gradle", "gradle.properties", "gradlew",
 }
 
