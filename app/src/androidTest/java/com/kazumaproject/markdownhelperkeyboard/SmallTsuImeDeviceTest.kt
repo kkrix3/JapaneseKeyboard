@@ -10,6 +10,7 @@ import android.os.Looper
 import android.view.InputDevice
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewTreeObserver
 import android.view.inputmethod.BaseInputConnection
 import android.view.inspector.WindowInspector
 import android.view.MotionEvent
@@ -326,6 +327,27 @@ class SmallTsuImeDeviceTest {
         }
     }
 
+    private fun flickView(root: View): FlickKeyboardView? {
+        if (!root.isShown) return null
+        if (root is FlickKeyboardView) return root
+        if (root is ViewGroup) for (i in 0 until root.childCount) {
+            flickView(root.getChildAt(i))?.let { return it }
+        }
+        return null
+    }
+    // Inspect synchronously with the real input dispatch; waiting for UI idle could consume
+    // the entire 280 ms animation and make a correct implementation look inactive.
+    private fun glyphTexts(view: FlickKeyboardView): List<String> {
+        val effect = FlickKeyboardView::class.java.getDeclaredField("inputCharacterPop")
+            .apply { isAccessible = true }.get(view) ?: return emptyList()
+        val entries = effect.javaClass.getDeclaredField("entries").apply { isAccessible = true }
+            .get(effect) as List<*>
+        return entries.map { entry ->
+            val glyph = entry!!.javaClass.getDeclaredField("glyph").apply { isAccessible = true }.get(entry)
+            glyph.javaClass.getDeclaredField("text").apply { isAccessible = true }.get(glyph) as String
+        }
+    }
+
     @Test fun realIme_characterPopFollowsAcceptanceAndDoesNotBlockNextInput() {
         val context = ins.targetContext
         checkTestbench(context.packageName)
@@ -334,26 +356,6 @@ class SmallTsuImeDeviceTest {
         val prefs = PreferenceManager.getDefaultSharedPreferences(context)
         automation.serviceInfo = automation.serviceInfo.apply {
             flags = flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
-        }
-        fun flickView(root: View): FlickKeyboardView? {
-            if (!root.isShown) return null
-            if (root is FlickKeyboardView) return root
-            if (root is ViewGroup) for (i in 0 until root.childCount) {
-                flickView(root.getChildAt(i))?.let { return it }
-            }
-            return null
-        }
-        // Inspect synchronously with the real input dispatch; waiting for UI idle could consume
-        // the entire 280 ms animation and make a correct implementation look inactive.
-        fun glyphTexts(view: FlickKeyboardView): List<String> {
-            val effect = FlickKeyboardView::class.java.getDeclaredField("inputCharacterPop")
-                .apply { isAccessible = true }.get(view) ?: return emptyList()
-            val entries = effect.javaClass.getDeclaredField("entries").apply { isAccessible = true }
-                .get(effect) as List<*>
-            return entries.map { entry ->
-                val glyph = entry!!.javaClass.getDeclaredField("glyph").apply { isAccessible = true }.get(entry)
-                glyph.javaClass.getDeclaredField("text").apply { isAccessible = true }.get(glyph) as String
-            }
         }
         try {
             check(prefs.edit()
@@ -453,32 +455,51 @@ class SmallTsuImeDeviceTest {
             launchEditor().use { editor ->
                 awaitStableKeyboard()
                 val rect = key("あ")
-                tap(rect)
-                awaitLiveText(editor, "あ", "cursor feedback must preserve the first input")
-                var drawnInEditor = false
-                val deadline = SystemClock.uptimeMillis() + 2000
-                while (!drawnInEditor && SystemClock.uptimeMillis() < deadline) {
-                    editor.onActivity { activity ->
-                        val pop = field(activeIme(), "cursorCharacterPop") ?: return@onActivity
-                        val renderer = checkNotNull(field(pop, "renderer"))
-                        val entries = field(renderer, "entries") as List<*>
-                        val entry = entries.firstOrNull() ?: return@onActivity
-                        val glyph = checkNotNull(field(entry, "glyph"))
-                        val root = field(renderer, "host") as View
-                        val origin = IntArray(2).also(root::getLocationOnScreen)
-                        val x = origin[0] + (field(glyph, "centerX") as Float).toInt()
-                        val y = origin[1] + (field(glyph, "centerY") as Float).toInt()
-                        val location = IntArray(2).also(activity.editText::getLocationOnScreen)
-                        val bounds = Rect(location[0], location[1], location[0] + activity.editText.width,
-                            location[1] + activity.editText.height)
-                        assertEquals("あ", field(glyph, "text"))
-                        assertTrue("Glyph must appear inside the editor", bounds.contains(x, y))
-                        assertFalse("Glyph must not be on the key", rect.contains(x, y))
-                        drawnInEditor = true
+                // Observe before injecting the tap. A slow layout can keep the test thread
+                // waiting until after the first animation has already finished.
+                val drawn = CountDownLatch(1)
+                val failure = AtomicReference<Throwable?>()
+                lateinit var observer: ViewTreeObserver
+                lateinit var listener: ViewTreeObserver.OnDrawListener
+                editor.onActivity { activity ->
+                    val root = keyboardRootAt(rect)
+                    val keyboard = checkNotNull(flickView(root))
+                    val pop = checkNotNull(keyboard.cursorCharacterPop) { "Cursor feedback was not active before input" }
+                    val renderer = checkNotNull(field(pop, "renderer"))
+                    observer = root.viewTreeObserver
+                    listener = ViewTreeObserver.OnDrawListener {
+                        if (drawn.count == 0L) return@OnDrawListener
+                        try {
+                            check(keyboard.cursorCharacterPop === pop) { "Cursor session changed during input" }
+                            check(glyphTexts(keyboard).isEmpty()) { "First input fell back to the key" }
+                            val entries = field(renderer, "entries") as List<*>
+                            if (entries.isEmpty()) return@OnDrawListener
+                            val glyph = checkNotNull(field(checkNotNull(entries.single()), "glyph"))
+                            val host = field(renderer, "host") as View
+                            val origin = IntArray(2).also(host::getLocationOnScreen)
+                            val x = origin[0] + (field(glyph, "centerX") as Float).toInt()
+                            val y = origin[1] + (field(glyph, "centerY") as Float).toInt()
+                            val location = IntArray(2).also(activity.editText::getLocationOnScreen)
+                            val bounds = Rect(location[0], location[1], location[0] + activity.editText.width,
+                                location[1] + activity.editText.height)
+                            assertEquals("あ", field(glyph, "text"))
+                            assertTrue("Glyph must appear inside the editor", bounds.contains(x, y))
+                            assertFalse("Glyph must not be on the key", rect.contains(x, y))
+                        } catch (t: Throwable) {
+                            failure.set(t)
+                        }
+                        drawn.countDown()
                     }
-                    if (!drawnInEditor) SystemClock.sleep(20)
+                    observer.addOnDrawListener(listener)
                 }
-                assertTrue("No cursor animation reached the editor", drawnInEditor)
+                try {
+                    tap(rect)
+                    awaitLiveText(editor, "あ", "cursor feedback must preserve the first input")
+                    assertTrue("No cursor animation reached a draw", drawn.await(2, TimeUnit.SECONDS))
+                    failure.get()?.let { throw it }
+                } finally {
+                    ins.runOnMainSync { if (observer.isAlive) observer.removeOnDrawListener(listener) }
+                }
                 tap(rect)
                 awaitLiveText(editor, "ああ", "an active cursor animation must allow the next input")
             }

@@ -16,6 +16,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.LooperMode
 import org.robolectric.shadows.ShadowChoreographer
+import org.robolectric.shadows.ShadowSystemClock
 import java.time.Duration
 
 @RunWith(RobolectricTestRunner::class)
@@ -105,6 +106,61 @@ class CursorCharacterPopTest {
         idle(50)
         assertEquals(1, key.activeCount)
         cursor.update(anchor(1).build(), marker)
+        assertTrue(cursor.activeGlyphs.isEmpty())
+        assertEquals(1, key.activeCount)
+    }
+
+    @Test fun queuedFirstAnchorSurvivesASlowLayoutBeforeTheTimeoutRuns() = harness { key, cursor ->
+        accept(key, cursor)()
+        val info = anchor(1).setComposingText(0, "あ")
+            .addCharacterBounds(0, 2f, 10f, 22f, 40f, visible).build()
+        // Move the clock without processing the main queue, as during a slow first draw.
+        ShadowSystemClock.advanceBy(Duration.ofMillis(310))
+        cursor.update(info, marker)
+        idle(200)
+        assertEquals(52f, cursor.activeGlyphs.single().centerX, .01f)
+        assertEquals(0, key.activeCount)
+    }
+
+    @Test fun overdueTimeoutAllowsTheQueuedAnchorToRunFirst() = harness { key, cursor ->
+        accept(key, cursor)()
+        ShadowSystemClock.advanceBy(Duration.ofMillis(310))
+        shadowOf(Looper.getMainLooper()).idle()
+        idle(16)
+        cursor.update(anchor(1).build(), marker)
+        idle(200)
+        assertEquals(1, cursor.activeGlyphs.size)
+        assertEquals(0, key.activeCount)
+    }
+
+    @Test fun stalledMainQueueCannotKeepExtendingTheWait() = harness { key, cursor ->
+        accept(key, cursor)()
+        ShadowSystemClock.advanceBy(Duration.ofMillis(310))
+        shadowOf(Looper.getMainLooper()).idle()
+        ShadowSystemClock.advanceBy(Duration.ofMillis(100))
+        cursor.update(anchor(1).build(), marker)
+        idle(100)
+        assertTrue(cursor.activeGlyphs.isEmpty())
+        assertEquals(1, key.activeCount)
+    }
+
+    @Test fun oneStallDoesNotAddAnotherGracePeriodForEachQueuedLetter() = harness { key, cursor ->
+        accept(key, cursor)()
+        idle(20)
+        accept(key, cursor, "い")()
+        ShadowSystemClock.advanceBy(Duration.ofMillis(310))
+        shadowOf(Looper.getMainLooper()).idle()
+        idle(50)
+        assertEquals(listOf("あ", "い"), key.activeGlyphs.map { it.text })
+        cursor.update(anchor(2).build(), marker)
+        assertTrue(cursor.activeGlyphs.isEmpty())
+    }
+
+    @Test fun veryOldReplyIsDiscardedEvenWhenTheTimeoutCouldNotRun() = harness { key, cursor ->
+        accept(key, cursor)()
+        ShadowSystemClock.advanceBy(Duration.ofMillis(501))
+        cursor.update(anchor(1).build(), marker)
+        idle(100)
         assertTrue(cursor.activeGlyphs.isEmpty())
         assertEquals(1, key.activeCount)
     }

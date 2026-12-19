@@ -1,7 +1,7 @@
 {
   "baseSha": "8ad19395eba2ddc068ca5e494b0c06dd40a9080a",
   "featureRef": "feature/cursor-character-pop",
-  "featureSha": "849c21c83593143a3bfc1bd9b27e259b77f76d83",
+  "featureSha": "8fb300cf5241648673c4b51c146ae0f5d93c28bb",
   "infrastructureRef": "build/feature-apk-v1.7.183",
   "infrastructureSha": "7b49732072c732dc3cdef75e98cae3efb1e08a04",
   "appTestFilters": [
