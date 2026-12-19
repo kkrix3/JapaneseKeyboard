@@ -202,7 +202,10 @@ internal class InputCharacterPop(
     }
 
     /** Capture before the input callback can change labels/dismiss popups. Start only on acceptance. */
-    fun prepare(capture: (View) -> InputCharacterPopGlyph?): (() -> Unit)? {
+    fun prepare(
+        cursor: CursorCharacterPop? = null,
+        capture: (View) -> InputCharacterPopGlyph?,
+    ): (() -> Unit)? {
         if (!enabled || !owner.isAttachedToWindow || !owner.isShown) return null
         val target = owner.rootView
         val snapshot = settings.normalized()
@@ -214,10 +217,7 @@ internal class InputCharacterPop(
         val capturedWidth = owner.width
         val capturedHeight = owner.height
         val capturedGeneration = generation
-        var consumed = false
-        return accepted@{
-            if (consumed) return@accepted
-            consumed = true
+        val atKey: () -> Unit = accepted@{
             if (!enabled || generation != capturedGeneration || !owner.isAttachedToWindow ||
                 !owner.isShown || owner.rootView !== target) return@accepted
             owner.getLocationOnScreen(locationScratch)
@@ -245,6 +245,17 @@ internal class InputCharacterPop(
             entries.add(Entry(positionedGlyph, clockMillis(), snapshot))
             drawable.invalidateSelf()
             scheduleFrame()
+        }
+        var consumed = false
+        return {
+            if (!consumed && enabled && generation == capturedGeneration) {
+                consumed = true
+                if (snapshot.atCursor && cursor != null) {
+                    cursor.submit(glyph, snapshot, atKey)
+                } else {
+                    atKey()
+                }
+            }
         }
     }
 

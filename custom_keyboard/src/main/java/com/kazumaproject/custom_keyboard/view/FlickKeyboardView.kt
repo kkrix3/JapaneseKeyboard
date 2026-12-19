@@ -118,6 +118,7 @@ import com.kazumaproject.core.domain.flick.FlickTextPreviewEmitter
 import com.kazumaproject.core.domain.flick.FlickTextPreviewListener
 import com.kazumaproject.core.domain.flick.FlickTextSelection
 import com.kazumaproject.core.domain.small_tsu.KanaGestureObserver
+import com.kazumaproject.custom_keyboard.feedback.CursorCharacterPop
 import com.kazumaproject.custom_keyboard.feedback.InputCharacterPop
 import com.kazumaproject.custom_keyboard.feedback.InputCharacterPopSettings
 import com.kazumaproject.custom_keyboard.feedback.InputCharacterPopPlacement
@@ -199,6 +200,11 @@ class FlickKeyboardView @JvmOverloads constructor(
     private var inputCharacterPop: InputCharacterPop? = null
 
     private var inputCharacterPopSettings = InputCharacterPopSettings()
+    var cursorCharacterPop: CursorCharacterPop? = null
+
+    fun clearInputCharacterPop() {
+        inputCharacterPop?.clear()
+    }
 
     fun setInputCharacterPopSettings(settings: InputCharacterPopSettings) {
         inputCharacterPopSettings = settings.normalized()
@@ -223,7 +229,7 @@ class FlickKeyboardView @JvmOverloads constructor(
             is FlickLongPressInputController -> controller.inputCharacterPopPlacement()
             else -> InputCharacterPopPlacement.CENTER
         }
-        return effect.prepare { host ->
+        return effect.prepare(cursorCharacterPop) { host ->
             (info.view as? AutoSizeButton)?.captureInputCharacterPop(host, text)
                 ?.atKey(info.view, host, relative, inputCharacterPopSettings.distanceDp)
         }

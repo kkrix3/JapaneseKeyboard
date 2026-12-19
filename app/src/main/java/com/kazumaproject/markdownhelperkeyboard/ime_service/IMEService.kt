@@ -215,6 +215,7 @@ import com.kazumaproject.core.domain.state.TwoStateNumberReturnTarget
 import com.kazumaproject.core.domain.state.toInputMode
 import com.kazumaproject.core.domain.state.toTwoStateNumberReturnTargetOrNull
 import com.kazumaproject.core.domain.window.getScreenHeight
+import com.kazumaproject.custom_keyboard.feedback.CursorCharacterPop
 import com.kazumaproject.custom_keyboard.data.FlickDirection
 import com.kazumaproject.custom_keyboard.data.KeyAction
 import com.kazumaproject.custom_keyboard.data.KeyActionMapper
@@ -1224,15 +1225,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             imePreferenceChangeVersion.incrementAndGet()
             runOnMainThread { invalidateSmallTsu() }
             if (key == null || key.startsWith("input_character_pop_")) {
-                runOnMainThread {
-                    val enabled = appPreference.input_character_pop_animation_preference
-                    (listOfNotNull(mainLayoutBinding?.customLayoutDefaultOrNull,
-                        floatingKeyboardBinding?.customLayoutFloating) +
-                        splitInputs.values.map { it.binding.customLayoutFloating }).distinct().forEach {
-                        it.setInputCharacterPopSettings(appPreference.inputCharacterPopSettings)
-                        it.setInputCharacterPopEnabled(enabled)
-                    }
-                }
+                runOnMainThread { refreshCharacterPop() }
             }
             if (key == null || key in SmallTsuPreferences.keys) {
                 runOnMainThread { syncSmallTsuPreferences() }
@@ -2735,8 +2728,13 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
     private val fever by lazy { FeverController(this) {
         isVibration != false
     } }
-    private var feverExpandedWindow = false
-    private var feverWindowHost: FrameLayout? = null
+    private var effectsWindowExpanded = false
+    private var feverWindowHost: FeverWindowFrameLayout? = null
+    private var characterPopInputActive = false
+    private var cursorCharacterPop: CursorCharacterPop? = null
+    private var cursorPopEditor: InputConnection? = null
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private val cursorPopRequests = Dispatchers.IO.limitedParallelism(1)
     private var keyboardSkinId = KeyboardSkinId.DEFAULT
     private var keyboardThemeMode: String? = "default"
     private var customThemeBgColor: Int? = Color.WHITE
@@ -4532,7 +4530,13 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
     private var cursorUpdateRequestMode = 0
     private val cursorAnchorProbe by lazy {
         CursorAnchorCompositionProbe({ currentInputConnection }, { cursorSnapshotRevision.get() },
-            { if (cursorUpdateRequestEditor === currentInputConnection) cursorUpdateRequestMode else 0 })
+            {
+                when {
+                    cursorCharacterPop != null && cursorPopEditor === currentInputConnection -> InputConnection.CURSOR_UPDATE_MONITOR
+                    cursorUpdateRequestEditor === currentInputConnection -> cursorUpdateRequestMode
+                    else -> 0
+                }
+            })
     }
     private val cursorSynchronization by lazy {
         CursorInputSynchronization(scope, { currentInputConnection }, { cursorSnapshotRevision.get() },
@@ -4752,7 +4756,10 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             setCurrentInputModeForSession(defaultInputModeFor(currentInputType))
         }
         resetRuntimeInputBehaviorForCurrentInput()
-        if (targetChanged) refreshEditHistoryUi()
+        if (targetChanged) {
+            refreshCharacterPop()
+            refreshEditHistoryUi()
+        }
     }
 
     private fun onDictionaryEditorSelectionChanged(editor: EditText, start: Int, end: Int) {
@@ -5065,7 +5072,8 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         if (!restarting) resetSoftwareModifiers()
         cancelMorseInputs(clearPattern = true)
         fever.stop()
-        restoreFeverWindow()
+        stopCharacterPop()
+        restoreEffectsWindow()
         floatingCursor?.stop()
         resetCursorInputSession()
         invalidateRerankerAnchorContext()
@@ -7495,6 +7503,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
     }
 
     override fun onStartInputView(editorInfo: EditorInfo?, restarting: Boolean) {
+        if (characterPopInputActive) stopCharacterPop()
         invalidateSmallTsu()
         lastAppliedUpdatingLayoutKey = null
         beginKeyboardTrial(editorInfo)
@@ -7849,6 +7858,8 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             floatingDockView.setText("あ")
             ensurePhysicalKeyboardPopupWindows()
         }
+        characterPopInputActive = true
+        refreshCharacterPop()
         refreshFever()
         refreshBaselineInputBehaviorForCurrentKeyboard("start input keyboard layout settled")
         mainHandler.post { consumeMushroomResult() }
@@ -7880,7 +7891,8 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         cancelMorseInputs(clearPattern = true)
         clearGemmaFloating()
         fever.stop()
-        restoreFeverWindow()
+        stopCharacterPop()
+        restoreEffectsWindow()
         floatingCursor?.stop()
         resetCursorInputSession()
         invalidateRerankerAnchorContext()
@@ -7916,7 +7928,8 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         cancelMorseInputs(clearPattern = true)
         clearGemmaFloating()
         fever.stop()
-        restoreFeverWindow()
+        stopCharacterPop()
+        restoreEffectsWindow()
         floatingCursor?.stop()
         resetCursorInputSession()
         invalidateRerankerAnchorContext()
@@ -7981,7 +7994,8 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         cancelMorseInputs(clearPattern = true)
         clearGemmaFloating()
         fever.stop()
-        restoreFeverWindow()
+        stopCharacterPop()
+        restoreEffectsWindow()
         floatingCursor?.stop()
         resetCursorInputSession()
         invalidateRerankerAnchorContext()
@@ -8128,6 +8142,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
     }
 
     override fun onDestroy() {
+        stopCharacterPop()
         com.kazumaproject.markdownhelperkeyboard.keyboard_presentation.KeyboardPreviewSelection.publish(null)
         com.kazumaproject.markdownhelperkeyboard.keyboard_presentation.KeyboardLayoutInflation.clear(this)
         idleMemoryReleaseJob?.cancel()
@@ -8533,6 +8548,74 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         return try { block() } finally { fever.end() }
     }
 
+    private fun characterPopViews() = (listOfNotNull(
+        mainLayoutBinding?.customLayoutDefaultOrNull, floatingKeyboardBinding?.customLayoutFloating
+    ) + splitInputs.values.map { it.binding.customLayoutFloating }).distinct()
+
+    private fun canShowCharacterPop() = characterPopInputActive && isInputViewActive &&
+        !currentInputType.isPassword() && !getCurrentInputTypeForIME2(currentInputEditorInfo).isPassword()
+
+    private fun refreshCharacterPop() {
+        if (!characterPopInputActive) return
+        val enabled = appPreference.input_character_pop_animation_preference && canShowCharacterPop()
+        val settings = appPreference.inputCharacterPopSettings
+        val physical = physicalKeyboardEnable.replayCache.firstOrNull() == true
+        val editor = currentInputConnection.takeIf {
+            enabled && settings.atCursor && !physical && !isFullscreenMode &&
+                !isKeyboardLayoutEditModeActive() && dictionaryInputConnection == null
+        }
+        if (cursorPopEditor !== editor) {
+            closeCursorPop()
+            val decor = window.window?.decorView
+            if (editor != null && decor != null) {
+                val pop = CursorCharacterPop(decor) { minOf(cursorNativeSelectionStart, cursorNativeSelectionEnd) }
+                cursorCharacterPop = pop
+                cursorPopEditor = editor
+                // Some editors block this IPC. Subscribe once per session, outside the typing path.
+                scope.launch(cursorPopRequests) {
+                    val accepted = runCatching {
+                        editor.requestCursorUpdates(InputConnection.CURSOR_UPDATE_IMMEDIATE or
+                            InputConnection.CURSOR_UPDATE_MONITOR)
+                    }.getOrDefault(false)
+                    if (!accepted) withContext(Dispatchers.Main) {
+                        if (pop === cursorCharacterPop) {
+                            pop.unavailable()
+                            cursorCharacterPop = null
+                            characterPopViews().forEach { it.cursorCharacterPop = null }
+                            updateEffectsWindow()
+                        }
+                    }
+                }
+            }
+        }
+        characterPopViews().forEach {
+            it.cursorCharacterPop = cursorCharacterPop
+            it.setInputCharacterPopSettings(settings)
+            it.setInputCharacterPopEnabled(enabled)
+        }
+        updateEffectsWindow()
+    }
+
+    private fun closeCursorPop() {
+        val subscribed = cursorCharacterPop != null
+        cursorCharacterPop?.close()
+        cursorCharacterPop = null
+        val editor = cursorPopEditor ?: return
+        cursorPopEditor = null
+        if (subscribed && physicalKeyboardEnable.replayCache.firstOrNull() != true) {
+            scope.launch(cursorPopRequests) { runCatching { editor.requestCursorUpdates(0) } }
+        }
+    }
+
+    private fun stopCharacterPop() {
+        characterPopInputActive = false
+        closeCursorPop()
+        characterPopViews().forEach {
+            it.cursorCharacterPop = null
+            it.clearInputCharacterPop()
+        }
+    }
+
     private fun refreshFever() {
         val enabled = keyboardSkinId == KeyboardSkinId.FEVER && isInputViewActive &&
             !currentInputType.isPassword() && !isKeyboardLayoutEditModeActive() && !isFullscreenMode &&
@@ -8543,9 +8626,15 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             floating.takeIf { isKeyboardFloatingMode == true }, feverWindowHost) {
             if (isKeyboardFloatingMode == true) floatingKeyboardBinding?.root else mainLayoutBinding?.root
         }
-        val expanded = fever.wantsFullScreen && isKeyboardFloatingMode != true
-        if (expanded != feverExpandedWindow) {
-            feverExpandedWindow = expanded
+        updateEffectsWindow()
+    }
+
+    private fun updateEffectsWindow() {
+        val cursor = cursorCharacterPop != null && isKeyboardFloatingMode != true
+        feverWindowHost?.cursorEffectActive = cursor
+        val expanded = (fever.wantsFullScreen || cursor) && isKeyboardFloatingMode != true
+        if (expanded != effectsWindowExpanded) {
+            effectsWindowExpanded = expanded
             window.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT,
                 if (expanded) ViewGroup.LayoutParams.MATCH_PARENT else ViewGroup.LayoutParams.WRAP_CONTENT)
             feverWindowHost?.layoutParams?.height = if (expanded) ViewGroup.LayoutParams.MATCH_PARENT else ViewGroup.LayoutParams.WRAP_CONTENT
@@ -8553,9 +8642,10 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         }
     }
 
-    private fun restoreFeverWindow() {
-        if (!feverExpandedWindow) return
-        feverExpandedWindow = false
+    private fun restoreEffectsWindow() {
+        feverWindowHost?.cursorEffectActive = false
+        if (!effectsWindowExpanded) return
+        effectsWindowExpanded = false
         window.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         feverWindowHost?.layoutParams?.height = ViewGroup.LayoutParams.WRAP_CONTENT
         feverWindowHost?.requestLayout()
@@ -8568,8 +8658,11 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             outInsets?.contentTopInsets = inputHeight
             outInsets?.visibleTopInsets = inputHeight
             outInsets?.touchableInsets = Insets.TOUCHABLE_INSETS_CONTENT
-        } else if (feverExpandedWindow && outInsets != null) {
-            keyboardContainer?.let { applyDockedCandidateInsets(it, false, outInsets) }
+        } else if (effectsWindowExpanded && outInsets != null) {
+            keyboardContainer?.let {
+                applyDockedCandidateInsets(it, cursorCharacterPop != null && dockedCandidateContainerActive &&
+                    dockedCandidateHeightStabilized, outInsets)
+            }
         } else if (dockedCandidateContainerActive && !isFullscreenMode && outInsets != null) {
             val container = keyboardContainer ?: return
             applyDockedCandidateInsets(container, dockedCandidateHeightStabilized, outInsets)
@@ -8630,7 +8723,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
 
     override fun onConfigureWindow(win: Window?, isFullscreen: Boolean, isCandidatesOnly: Boolean) {
         super.onConfigureWindow(win, isFullscreen, isCandidatesOnly)
-        if (feverExpandedWindow) win?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        if (effectsWindowExpanded) win?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         updateImeWindowBlurForCurrentMode(win)
     }
 
@@ -8641,7 +8734,11 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         val positions = physicalKeyboardPopupPositions.update(
             anchorInfo = cursorAnchorInfo,
             hasComposingText = inputString.value.isNotEmpty(),
-        ) ?: return
+        )
+        cursorCharacterPop?.update(cursorAnchorInfo, positions?.cursor?.let {
+            CursorCharacterPop.Marker(it.x, it.top, it.bottom, it.isRtl)
+        })
+        if (positions == null) return
         val modeWindow = floatingModeSwitchWindow
         if (modeWindow?.isShowing == true) {
             positionPhysicalKeyboardPopup(modeWindow, positions.cursor, "onUpdateCursorAnchorInfo mode switch")
@@ -8664,6 +8761,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
+        stopCharacterPop()
         lastAppliedUpdatingLayoutKey = null
         lastAppliedStartInputPrefsKey = null
         lastAppliedInputViewSetupKey = null
@@ -8727,6 +8825,8 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             }
             if (isInputViewActive) {
                 startComposingGuide()
+                characterPopInputActive = true
+                refreshCharacterPop()
                 refreshFever()
             }
         }
@@ -17493,7 +17593,8 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         flickView.kanaGestureObserver = kanaGestureObserver
         flickView.setOnFlickTextPreviewListener(sumireFlickTextPreviewListener)
         flickView.setInputCharacterPopSettings(appPreference.inputCharacterPopSettings)
-        flickView.setInputCharacterPopEnabled(appPreference.input_character_pop_animation_preference)
+        flickView.cursorCharacterPop = cursorCharacterPop
+        flickView.setInputCharacterPopEnabled(appPreference.input_character_pop_animation_preference && canShowCharacterPop())
         flickView.bindRuntimeGestureSettings(runtimeGestureSettingsSource)
         val tfbiPopupPresentationMode = appPreference.flick_tfbi_popup_presentation
         val tfbiFlickStartPositionMode = appPreference.flick_tfbi_flick_start_position
@@ -18541,7 +18642,9 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                         val canPlay = currentInputConnection != null
                         performCommittedAction(action, isFlick, caseResolved) && canPlay
                     }
-                    if (accepted && onAccepted != null && !isSoftwareSpecialAction(action)) onAccepted()
+                    if (accepted && onAccepted != null && !isSoftwareSpecialAction(action) && canShowCharacterPop()) {
+                        onAccepted()
+                    }
                 } finally {
                     fever.end()
                 }
@@ -22159,7 +22262,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                     modeSwitchAwaitingCursorPosition = false
                     floatingModeSwitchWindow?.dismiss()
                     clearPhysicalCandidateCompositionSession("physical keyboard disabled")
-                    requestCursorUpdates(0)
+                    if (cursorPopEditor == null) requestCursorUpdates(0)
                     floatingCandidateWindow?.dismiss()
                     floatingDockWindow?.dismiss()
                     floatingPhysicalToolbarWindow?.dismiss()
@@ -22175,6 +22278,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
                     }
                     setupSuminagashiInkEffect(mainView, floatingKeyboardBinding)
                 }
+                refreshCharacterPop()
                 updateShortcutActiveStates()
                 Timber.d("isPhysicalKeyboardEnable: $isPhysicalKeyboardEnable")
             }
@@ -27303,7 +27407,8 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         }
 
         fever.stop()
-        restoreFeverWindow()
+        stopCharacterPop()
+        restoreEffectsWindow()
         _keyboardLayoutEditState.value = state
         composingGuide?.refresh()
         refreshZenzFloatingCandidates()
@@ -27352,7 +27457,13 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
         }
         keyboardLayoutEditController?.stop()
         _keyboardLayoutEditState.value = KeyboardLayoutEditState.Disabled
-        keyboardContainer?.post { refreshFever() }
+        keyboardContainer?.post {
+            if (isInputViewActive && isInputViewShown) {
+                characterPopInputActive = true
+                refreshCharacterPop()
+            }
+            refreshFever()
+        }
         updateShortcutActiveStates()
         if (updateSurface) {
             reloadKeyboardLayoutEditCachesFromPreferences()

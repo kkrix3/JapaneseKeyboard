@@ -10,9 +10,11 @@ import android.os.Looper
 import android.view.InputDevice
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewTreeObserver
 import android.view.inputmethod.BaseInputConnection
 import android.view.inspector.WindowInspector
 import android.view.MotionEvent
+import androidx.core.view.children
 import androidx.preference.PreferenceManager
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -20,6 +22,7 @@ import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
 import androidx.test.runner.lifecycle.Stage
 import com.kazumaproject.custom_keyboard.haptics.CustomHapticPreferences
 import com.kazumaproject.custom_keyboard.layout.KeyboardDefaultLayouts
+import com.kazumaproject.custom_keyboard.view.AutoSizeButton
 import com.kazumaproject.custom_keyboard.view.FlickKeyboardView
 import com.kazumaproject.tenkey.TenKey
 import com.kazumaproject.markdownhelperkeyboard.ime_service.IMEService
@@ -320,34 +323,75 @@ class SmallTsuImeDeviceTest {
         SystemClock.sleep(250)
     }
 
+    private fun checkTestbench(packageName: String) {
+        check(packageName.endsWith(".feature.testbench") || packageName.endsWith(".preview.testbench")) {
+            "Use isolated disposable emulator testbench"
+        }
+    }
+
+    private fun flickView(root: View): FlickKeyboardView? {
+        if (!root.isShown) return null
+        if (root is FlickKeyboardView) return root
+        if (root is ViewGroup) for (i in 0 until root.childCount) {
+            flickView(root.getChildAt(i))?.let { return it }
+        }
+        return null
+    }
+
+    // The cursor effect expands the IME window. Accessibility can return disconnected
+    // nodes for that window even after the keyboard is shown. Locate the visible key in
+    // the test process, then use the original system touch injection for both taps.
+    private fun awaitDockedKanaKey(): Pair<FlickKeyboardView, Rect> {
+        val deadline = SystemClock.uptimeMillis() + 15_000
+        var previous: Pair<FlickKeyboardView, Rect>? = null
+        var unchanged = 0
+        while (SystemClock.uptimeMillis() < deadline) {
+            var sample: Pair<FlickKeyboardView, Rect>? = null
+            ins.runOnMainSync {
+                sample = WindowInspector.getGlobalWindowViews().asSequence()
+                    .filter { it.isAttachedToWindow && it.windowVisibility == View.VISIBLE }
+                    .mapNotNull(::flickView)
+                    .mapNotNull { keyboard ->
+                        val key = keyboard.children.filterIsInstance<AutoSizeButton>().singleOrNull {
+                            it.isShown && it.isEnabled && it.text.toString().substringBefore('\n').trim() == "あ"
+                        } ?: return@mapNotNull null
+                        val bounds = Rect()
+                        if (!key.getGlobalVisibleRect(bounds) || bounds.isEmpty) return@mapNotNull null
+                        val origin = IntArray(2).also(key.rootView::getLocationOnScreen)
+                        bounds.offset(origin[0], origin[1])
+                        keyboard to bounds
+                    }.singleOrNull()
+            }
+            val current = sample
+            unchanged = if (current != null && current == previous) unchanged + 1 else 0
+            if (current != null && unchanged >= 3) return current
+            previous = current
+            SystemClock.sleep(100)
+        }
+        error("The docked IME did not expose a stable, visible あ key")
+    }
+
+    // Inspect synchronously with the real input dispatch; waiting for UI idle could consume
+    // the entire 280 ms animation and make a correct implementation look inactive.
+    private fun glyphTexts(view: FlickKeyboardView): List<String> {
+        val effect = FlickKeyboardView::class.java.getDeclaredField("inputCharacterPop")
+            .apply { isAccessible = true }.get(view) ?: return emptyList()
+        val entries = effect.javaClass.getDeclaredField("entries").apply { isAccessible = true }
+            .get(effect) as List<*>
+        return entries.map { entry ->
+            val glyph = entry!!.javaClass.getDeclaredField("glyph").apply { isAccessible = true }.get(entry)
+            glyph.javaClass.getDeclaredField("text").apply { isAccessible = true }.get(glyph) as String
+        }
+    }
+
     @Test fun realIme_characterPopFollowsAcceptanceAndDoesNotBlockNextInput() {
         val context = ins.targetContext
-        check(context.packageName.endsWith(".preview.testbench"))
+        checkTestbench(context.packageName)
         val target = "${context.packageName}/com.kazumaproject.markdownhelperkeyboard.ime_service.IMEService"
         val oldIme = shell("settings get secure default_input_method").trim()
         val prefs = PreferenceManager.getDefaultSharedPreferences(context)
         automation.serviceInfo = automation.serviceInfo.apply {
             flags = flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
-        }
-        fun flickView(root: View): FlickKeyboardView? {
-            if (!root.isShown) return null
-            if (root is FlickKeyboardView) return root
-            if (root is ViewGroup) for (i in 0 until root.childCount) {
-                flickView(root.getChildAt(i))?.let { return it }
-            }
-            return null
-        }
-        // Inspect synchronously with the real input dispatch; waiting for UI idle could consume
-        // the entire 280 ms animation and make a correct implementation look inactive.
-        fun glyphTexts(view: FlickKeyboardView): List<String> {
-            val effect = FlickKeyboardView::class.java.getDeclaredField("inputCharacterPop")
-                .apply { isAccessible = true }.get(view) ?: return emptyList()
-            val entries = effect.javaClass.getDeclaredField("entries").apply { isAccessible = true }
-                .get(effect) as List<*>
-            return entries.map { entry ->
-                val glyph = entry!!.javaClass.getDeclaredField("glyph").apply { isAccessible = true }.get(entry)
-                glyph.javaClass.getDeclaredField("text").apply { isAccessible = true }.get(glyph) as String
-            }
         }
         try {
             check(prefs.edit()
@@ -360,6 +404,7 @@ class SmallTsuImeDeviceTest {
                 .putBoolean("flick_editor_preview_preference", false)
                 .putBoolean("live_conversion_preference", false)
                 .putBoolean("double_tap_small_tsu_enabled", false)
+                .putString("input_character_pop_position", "key")
                 .putBoolean("input_character_pop_animation_preference", true).commit())
             shell("ime enable $target"); shell("ime set $target")
             launchEditor().use { editor ->
@@ -419,9 +464,90 @@ class SmallTsuImeDeviceTest {
         }
     }
 
+    @Test fun realIme_cursorPopAppearsInsideEditorOnFirstInput() {
+        val context = ins.targetContext
+        checkTestbench(context.packageName)
+        val target = "${context.packageName}/com.kazumaproject.markdownhelperkeyboard.ime_service.IMEService"
+        val oldIme = shell("settings get secure default_input_method").trim()
+        val prefs = PreferenceManager.getDefaultSharedPreferences(context)
+        automation.serviceInfo = automation.serviceInfo.apply {
+            flags = flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+        }
+        try {
+            check(prefs.edit()
+                .putString("keyboard_order_preference", "[\"SUMIRE\"]")
+                .putBoolean("save_last_used_keyboard", false)
+                .putBoolean("keyboard_floating_preference", false)
+                .putString("sumire_keyboard_style_preference", "sumire")
+                .putString("sumire_input_method_preference", "flick")
+                .putBoolean("flick_input_only_preference", true)
+                .putBoolean("flick_editor_preview_preference", false)
+                .putBoolean("live_conversion_preference", false)
+                .putBoolean("double_tap_small_tsu_enabled", false)
+                .putString("input_character_pop_position", "cursor")
+                .putInt("input_character_pop_duration_ms", 1500)
+                .putBoolean("input_character_pop_animation_preference", true).commit())
+            shell("ime enable $target"); shell("ime set $target")
+            launchEditor().use { editor ->
+                val (keyboard, rect) = awaitDockedKanaKey()
+                // Observe before injecting the tap. A slow layout can keep the test thread
+                // waiting until after the first animation has already finished.
+                val drawn = CountDownLatch(1)
+                val failure = AtomicReference<Throwable?>()
+                lateinit var observer: ViewTreeObserver
+                lateinit var listener: ViewTreeObserver.OnDrawListener
+                editor.onActivity { activity ->
+                    val root = keyboard.rootView
+                    check(keyboard.isShown && keyboard.isAttachedToWindow)
+                    val pop = checkNotNull(keyboard.cursorCharacterPop) { "Cursor feedback was not active before input" }
+                    val renderer = checkNotNull(field(pop, "renderer"))
+                    observer = root.viewTreeObserver
+                    listener = ViewTreeObserver.OnDrawListener {
+                        if (drawn.count == 0L) return@OnDrawListener
+                        try {
+                            check(keyboard.cursorCharacterPop === pop) { "Cursor session changed during input" }
+                            check(glyphTexts(keyboard).isEmpty()) { "First input fell back to the key" }
+                            val entries = field(renderer, "entries") as List<*>
+                            if (entries.isEmpty()) return@OnDrawListener
+                            val glyph = checkNotNull(field(checkNotNull(entries.single()), "glyph"))
+                            val host = field(renderer, "host") as View
+                            val origin = IntArray(2).also(host::getLocationOnScreen)
+                            val x = origin[0] + (field(glyph, "centerX") as Float).toInt()
+                            val y = origin[1] + (field(glyph, "centerY") as Float).toInt()
+                            val location = IntArray(2).also(activity.editText::getLocationOnScreen)
+                            val bounds = Rect(location[0], location[1], location[0] + activity.editText.width,
+                                location[1] + activity.editText.height)
+                            assertEquals("あ", field(glyph, "text"))
+                            assertTrue("Glyph must appear inside the editor", bounds.contains(x, y))
+                            assertFalse("Glyph must not be on the key", rect.contains(x, y))
+                        } catch (t: Throwable) {
+                            failure.set(t)
+                        }
+                        drawn.countDown()
+                    }
+                    observer.addOnDrawListener(listener)
+                }
+                try {
+                    tap(rect)
+                    awaitLiveText(editor, "あ", "cursor feedback must preserve the first input")
+                    assertTrue("No cursor animation reached a draw", drawn.await(2, TimeUnit.SECONDS))
+                    failure.get()?.let { throw it }
+                } finally {
+                    ins.runOnMainSync { if (observer.isAlive) observer.removeOnDrawListener(listener) }
+                }
+                tap(rect)
+                awaitLiveText(editor, "ああ", "an active cursor animation must allow the next input")
+            }
+        } finally {
+            prefs.edit().putBoolean("input_character_pop_animation_preference", false)
+                .remove("input_character_pop_position").remove("input_character_pop_duration_ms").commit()
+            if (oldIme.isNotEmpty() && oldIme != "null") shell("ime set $oldIme")
+        }
+    }
+
     @Test fun realIme_stageModesKeepInputAndSmallTsuWithIndependentRouting() {
         val context = ins.targetContext
-        check(context.packageName.endsWith(".preview.testbench"))
+        checkTestbench(context.packageName)
         val target = "${context.packageName}/com.kazumaproject.markdownhelperkeyboard.ime_service.IMEService"
         val oldIme = shell("settings get secure default_input_method").trim()
         val prefs = PreferenceManager.getDefaultSharedPreferences(context)
@@ -478,7 +604,7 @@ class SmallTsuImeDeviceTest {
 
     @Test fun realImeAndEditor_doubleTapAcrossKanaSurfaces() = runBlocking {
         val context=ins.targetContext
-        check(context.packageName.endsWith(".feature.testbench") || context.packageName.endsWith(".preview.testbench")) { "Use isolated disposable emulator testbench" }
+        checkTestbench(context.packageName)
         val target="${context.packageName}/com.kazumaproject.markdownhelperkeyboard.ime_service.IMEService"
         val oldIme=shell("settings get secure default_input_method").trim()
         val prefs=PreferenceManager.getDefaultSharedPreferences(context)
