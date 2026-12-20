@@ -342,17 +342,13 @@ class SmallTsuImeDeviceTest {
     // The cursor effect expands the IME window. Accessibility can return disconnected
     // nodes for that window even after the keyboard is shown. Locate the visible key in
     // the test process, then use the original system touch injection for both taps.
-    private fun awaitDockedKanaKey(editor: EditorSession, editorColor: Int): Pair<FlickKeyboardView, Rect> {
+    private fun awaitDockedKanaKey(): Pair<FlickKeyboardView, Rect> {
         val deadline = SystemClock.uptimeMillis() + 15_000
         var previous: Pair<FlickKeyboardView, Rect>? = null
         var unchanged = 0
         while (SystemClock.uptimeMillis() < deadline) {
             var sample: Pair<FlickKeyboardView, Rect>? = null
-            editor.onActivity { activity ->
-                // A stable key alone does not mean the editor has drawn or finished resizing.
-                val edit = activity.editText
-                if (!edit.hasWindowFocus() || !edit.hasFocus() || edit.isLayoutRequested ||
-                    edit.width == 0 || edit.height == 0 || edit.paint.color != editorColor) return@onActivity
+            ins.runOnMainSync {
                 sample = WindowInspector.getGlobalWindowViews().asSequence()
                     .filter { it.isAttachedToWindow && it.windowVisibility == View.VISIBLE }
                     .mapNotNull(::flickView)
@@ -497,12 +493,12 @@ class SmallTsuImeDeviceTest {
             shell("ime enable $target"); shell("ime set $target")
             launchEditor().use { editor ->
                 editor.onActivity {
-                    // Before the first character is drawn, Android can report the hint paint
-                    // as the current text color. Use a plain field to isolate the body color.
-                    it.editText.hint = null
+                    // The first anchor can still reflect the hint paint before the body is drawn.
+                    // Give both states a distinctive color, independent of the keyboard theme.
+                    it.editText.setHintTextColor(editorColor)
                     it.editText.setTextColor(editorColor)
                 }
-                val (keyboard, rect) = awaitDockedKanaKey(editor, editorColor)
+                val (keyboard, rect) = awaitDockedKanaKey()
                 // Observe before injecting the tap. A slow layout can keep the test thread
                 // waiting until after the first animation has already finished.
                 val drawn = CountDownLatch(1)
