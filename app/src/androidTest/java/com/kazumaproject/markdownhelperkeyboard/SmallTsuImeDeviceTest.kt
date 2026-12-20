@@ -342,8 +342,10 @@ class SmallTsuImeDeviceTest {
     // The cursor effect expands the IME window. Accessibility can return disconnected
     // nodes for that window even after the keyboard is shown. Locate the visible key in
     // the test process, then use the original system touch injection for both taps.
-    private fun awaitDockedKanaKey(): Pair<FlickKeyboardView, Rect> {
-        val deadline = SystemClock.uptimeMillis() + 15_000
+    private fun awaitDockedKanaKey(editor: EditorSession): Pair<FlickKeyboardView, Rect> {
+        val start = SystemClock.uptimeMillis()
+        val deadline = start + 15_000
+        var reconnected = false
         var previous: Pair<FlickKeyboardView, Rect>? = null
         var unchanged = 0
         while (SystemClock.uptimeMillis() < deadline) {
@@ -351,10 +353,12 @@ class SmallTsuImeDeviceTest {
             ins.runOnMainSync {
                 sample = WindowInspector.getGlobalWindowViews().asSequence()
                     .filter { it.isAttachedToWindow && it.windowVisibility == View.VISIBLE }
-                    .mapNotNull(::flickView)
+                    .mapNotNull { it.findViewById<FlickKeyboardView>(R.id.custom_layout_default) }
+                    .filter { it.isShown && it.cursorCharacterPop != null }
                     .mapNotNull { keyboard ->
                         val key = keyboard.children.filterIsInstance<AutoSizeButton>().singleOrNull {
-                            it.isShown && it.isEnabled && it.text.toString().substringBefore('\n').trim() == "あ"
+                            it.isShown && it.isEnabled &&
+                                (it.text.toString().substringBefore('\n').trim() == "あ" || it.contentDescription == "あ")
                         } ?: return@mapNotNull null
                         val bounds = Rect()
                         if (!key.getGlobalVisibleRect(bounds) || bounds.isEmpty) return@mapNotNull null
@@ -366,6 +370,12 @@ class SmallTsuImeDeviceTest {
             val current = sample
             unchanged = if (current != null && current == previous) unchanged + 1 else 0
             if (current != null && unchanged >= 3) return current
+            // A preceding IME switch can leave this test Activity without a usable input
+            // connection. Reconnect once during setup, never after injecting a gesture.
+            if (current == null && !reconnected && SystemClock.uptimeMillis() - start >= 3000) {
+                editor.onActivity { it.restartEditorInput(clearText = false) }
+                reconnected = true
+            }
             previous = current
             SystemClock.sleep(100)
         }
@@ -498,7 +508,7 @@ class SmallTsuImeDeviceTest {
                     it.editText.setHintTextColor(editorColor)
                     it.editText.setTextColor(editorColor)
                 }
-                val (keyboard, rect) = awaitDockedKanaKey()
+                val (keyboard, rect) = awaitDockedKanaKey(editor)
                 // Observe before injecting the tap. A slow layout can keep the test thread
                 // waiting until after the first animation has already finished.
                 val drawn = CountDownLatch(1)
