@@ -221,6 +221,13 @@
             android:entryValues="@array/input_character_pop_position_values"
             app:useSimpleSummaryProvider="true" />
 
+        <SwitchPreferenceCompat
+            android:key="input_character_pop_follow_editor_color"
+            android:dependency="input_character_pop_animation_preference"
+            android:title="@string/input_character_pop_follow_editor_color"
+            android:summary="@string/input_character_pop_follow_editor_color_summary"
+            android:defaultValue="true" />
+
         <SeekBarPreference
             android:key="input_character_pop_duration_ms"
             android:dependency="input_character_pop_animation_preference"

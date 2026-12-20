@@ -2156,6 +2156,8 @@ ABC abc 0123456789　ＡＢＣ　１２３４５
     <string name="input_character_pop_animation_title">入力文字の浮き上がりアニメーション</string>
     <string name="input_character_pop_animation_summary">スミレ・カスタムフリックキーボードで、入力した文字をその場で拡大しながらふわっと消します。</string>
     <string name="input_character_pop_position">文字アニメーションの表示位置</string>
+    <string name="input_character_pop_follow_editor_color">カーソル位置で入力欄の文字色を使う</string>
+    <string name="input_character_pop_follow_editor_color_summary">入力先アプリから文字色を取得できない場合は、キーの文字色を使います。</string>
     <string name="input_character_pop_at_key">キー位置</string>
     <string name="input_character_pop_at_cursor">カーソル位置（取得できないときはキー位置）</string>
     <string name="input_character_pop_duration">文字アニメーションの再生時間（ms）</string>

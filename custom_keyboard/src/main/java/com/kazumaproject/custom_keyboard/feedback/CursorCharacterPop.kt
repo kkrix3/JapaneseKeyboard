@@ -1,7 +1,10 @@
 package com.kazumaproject.custom_keyboard.feedback
 
+import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.PointF
 import android.graphics.RectF
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -63,7 +66,7 @@ class CursorCharacterPop(
                 val entry = pending.removeFirst()
                 // A coalesced update may have bounds for several glyphs, but only one caret.
                 val center = resolve(info, entry, marker.takeIf { entry.end == end })
-                if (center == null || !show(entry, center)) entry.atKey()
+                if (center == null || !show(entry, center, info)) entry.atKey()
             }
         }
         scheduleTimeout()
@@ -104,14 +107,27 @@ class CursorCharacterPop(
             (marker.top + marker.bottom) / 2f)
     }
 
-    private fun show(entry: Pending, center: PointF): Boolean {
+    private fun show(entry: Pending, center: PointF, info: CursorAnchorInfo): Boolean {
         val root = host.rootView
         val origin = IntArray(2).also(root::getLocationOnScreen)
         val x = (center.x - origin[0]) / root.scaleX
         val y = (center.y - origin[1]) / root.scaleY
         if (!x.isFinite() || !y.isFinite() || x < 0 || y < 0 || x >= root.width || y >= root.height) return false
         renderer.settings = entry.settings
-        val play = renderer.prepare { entry.glyph.copy(centerX = x, centerY = y) } ?: return false
+        val play = renderer.prepare {
+            val keyPaint = entry.glyph.paint
+            val editorColor = if (entry.settings.followEditorColor && Build.VERSION.SDK_INT >= 34) {
+                info.textAppearanceInfo?.textColor
+            } else null
+            // Only tint this cursor glyph. Key fallback and other in-flight glyphs keep their paint.
+            val paint = if (editorColor != null && Color.alpha(editorColor) != 0) {
+                Paint(keyPaint).apply {
+                    shader = null
+                    color = editorColor
+                }
+            } else keyPaint
+            entry.glyph.copy(paint = paint, centerX = x, centerY = y)
+        } ?: return false
         play()
         return true
     }

@@ -2,6 +2,7 @@ package com.kazumaproject.markdownhelperkeyboard
 
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.content.ContextWrapper
+import android.graphics.Paint
 import android.graphics.Rect
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
@@ -465,6 +466,7 @@ class SmallTsuImeDeviceTest {
     }
 
     @Test fun realIme_cursorPopAppearsInsideEditorOnFirstInput() {
+        val editorColor = 0xff1565c0.toInt()
         val context = ins.targetContext
         checkTestbench(context.packageName)
         val target = "${context.packageName}/com.kazumaproject.markdownhelperkeyboard.ime_service.IMEService"
@@ -485,10 +487,12 @@ class SmallTsuImeDeviceTest {
                 .putBoolean("live_conversion_preference", false)
                 .putBoolean("double_tap_small_tsu_enabled", false)
                 .putString("input_character_pop_position", "cursor")
+                .putBoolean("input_character_pop_follow_editor_color", true)
                 .putInt("input_character_pop_duration_ms", 1500)
                 .putBoolean("input_character_pop_animation_preference", true).commit())
             shell("ime enable $target"); shell("ime set $target")
             launchEditor().use { editor ->
+                editor.onActivity { it.editText.setTextColor(editorColor) }
                 val (keyboard, rect) = awaitDockedKanaKey()
                 // Observe before injecting the tap. A slow layout can keep the test thread
                 // waiting until after the first animation has already finished.
@@ -518,6 +522,10 @@ class SmallTsuImeDeviceTest {
                             val bounds = Rect(location[0], location[1], location[0] + activity.editText.width,
                                 location[1] + activity.editText.height)
                             assertEquals("あ", field(glyph, "text"))
+                            if (android.os.Build.VERSION.SDK_INT >= 34) {
+                                assertEquals("Cursor glyph must use the editor text color", editorColor,
+                                    (field(glyph, "paint") as Paint).color)
+                            }
                             assertTrue("Glyph must appear inside the editor", bounds.contains(x, y))
                             assertFalse("Glyph must not be on the key", rect.contains(x, y))
                         } catch (t: Throwable) {
@@ -540,6 +548,7 @@ class SmallTsuImeDeviceTest {
             }
         } finally {
             prefs.edit().putBoolean("input_character_pop_animation_preference", false)
+                .remove("input_character_pop_follow_editor_color")
                 .remove("input_character_pop_position").remove("input_character_pop_duration_ms").commit()
             if (oldIme.isNotEmpty() && oldIme != "null") shell("ime set $oldIme")
         }

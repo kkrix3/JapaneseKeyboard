@@ -14,6 +14,7 @@ data class InputCharacterPopSettings(
     val fadeEasing: PopEasing = PopEasing.EASE_OUT,
     val distanceDp: Int = 20,
     val atCursor: Boolean = false,
+    val followEditorColor: Boolean = true,
 ) {
     fun normalized() = copy(
         durationMs = durationMs.coerceIn(50, 1500),
@@ -69,7 +70,8 @@ object InputCharacterPopPreferences {
             int("duration_ms", 280), int("start_scale", 100), int("end_scale", 180),
             int("start_opacity", 100), int("end_opacity", 0), int("fade_start", 20),
             easing("scale_easing"), easing("fade_easing"), int("distance_dp", 20),
-            values[PREFIX + "position"] == "cursor",
+            atCursor = values[PREFIX + "position"] == "cursor",
+            followEditorColor = values[PREFIX + "follow_editor_color"] as? Boolean ?: true,
         ).normalized()
     }
 
@@ -84,6 +86,7 @@ object InputCharacterPopPreferences {
             .putString(PREFIX + "scale_easing", s.scaleEasing.preferenceValue)
             .putString(PREFIX + "fade_easing", s.fadeEasing.preferenceValue)
             .putInt(PREFIX + "distance_dp", s.distanceDp)
-            .putString(PREFIX + "position", if (s.atCursor) "cursor" else "key").apply()
+            .putString(PREFIX + "position", if (s.atCursor) "cursor" else "key")
+            .putBoolean(PREFIX + "follow_editor_color", s.followEditorColor).apply()
     }
 }
