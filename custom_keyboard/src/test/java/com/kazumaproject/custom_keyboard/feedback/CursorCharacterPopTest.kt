@@ -1,10 +1,12 @@
 package com.kazumaproject.custom_keyboard.feedback
 
 import android.app.Activity
+import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.os.Looper
 import android.view.inputmethod.CursorAnchorInfo
+import android.view.inputmethod.TextAppearanceInfo
 import android.widget.TextView
 import org.junit.Assert.*
 import org.junit.Test
@@ -35,6 +37,33 @@ class CursorCharacterPopTest {
         key.prepare(cursor) {
             InputCharacterPopGlyph(text, Paint().apply { textSize = 30f }, 12f, 24f, 0f, 0f, 1f, 1f)
         }!!
+
+    @Test
+    @Config(sdk = [34, 35])
+    fun editorColorIsCapturedPerGlyphWithoutRecoloringTheKey() = harness { key, cursor ->
+        val source = Paint().apply { textSize = 30f; color = Color.WHITE }
+        fun input(color: Int?, caret: CursorCharacterPop.Marker? = marker) {
+            key.prepare(cursor) {
+                InputCharacterPopGlyph("あ", source, 12f, 24f, 0f, 0f, 1f, 1f)
+            }!!.invoke()
+            val info = anchor(++selection)
+            if (color != null) {
+                info.setTextAppearanceInfo(TextAppearanceInfo.Builder().setTextColor(color).build())
+            }
+            cursor.update(info.build(), caret)
+        }
+        input(Color.BLACK)
+        input(Color.BLUE)
+        input(null)
+        input(Color.TRANSPARENT)
+        input(Color.RED, caret = null)
+        key.settings = key.settings.copy(followEditorColor = false)
+        input(Color.RED)
+        assertEquals(listOf(Color.BLACK, Color.BLUE, Color.WHITE, Color.WHITE, Color.WHITE),
+            cursor.activeGlyphs.map { it.paint.color })
+        assertEquals(Color.WHITE, source.color)
+        assertEquals(Color.WHITE, key.activeGlyphs.single().paint.color)
+    }
 
     @Test fun onlyAcceptedInputPlaysOnceAtMappedBoundsAndStaysThere() = harness { key, cursor ->
         val play = accept(key, cursor)

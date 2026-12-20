@@ -2158,6 +2158,8 @@ ABC abc 0123456789　ＡＢＣ　１２３４５
     <string name="input_character_pop_animation_title">Input character pop animation</string>
     <string name="input_character_pop_animation_summary">In Sumire and custom flick keyboards, make the selected character expand and fade after input.</string>
     <string name="input_character_pop_position">Character animation position</string>
+    <string name="input_character_pop_follow_editor_color">Use the text field color at the cursor</string>
+    <string name="input_character_pop_follow_editor_color_summary">Uses the key label color when the app does not provide a text color.</string>
     <string name="input_character_pop_at_key">Key</string>
     <string name="input_character_pop_at_cursor">Cursor (falls back to the key if unavailable)</string>
     <string name="input_character_pop_duration">Pop duration (ms)</string>

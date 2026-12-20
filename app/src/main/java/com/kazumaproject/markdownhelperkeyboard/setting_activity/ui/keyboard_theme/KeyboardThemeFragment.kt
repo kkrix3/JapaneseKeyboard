@@ -2,6 +2,7 @@ package com.kazumaproject.markdownhelperkeyboard.setting_activity.ui.keyboard_th
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.StringRes
@@ -528,7 +529,10 @@ class KeyboardThemeFragment : CommonPreferenceFragment() {
         if (key == KeyboardSkinId.PREFERENCE_KEY) {
             findPreference<Preference>("fever_settings")?.conditionVisible = appPreference.keyboardSkin == KeyboardSkinId.FEVER
         }
-        if (key == "composing_guide_text_enabled") syncCrossScreenDependencies()
+        if (key == "composing_guide_text_enabled" || key == "input_character_pop_position") {
+            syncCrossScreenDependencies()
+            syncSearchAvailability()
+        }
         if (key != null && (key.startsWith("keyboard_touch_effect_") || key.startsWith("theme_") || key.startsWith("liquid_glass_") || key.startsWith("key_popup_") || key == "input_character_pop_animation_preference")) syncSearchAvailability()
     }
 
@@ -544,6 +548,10 @@ class KeyboardThemeFragment : CommonPreferenceFragment() {
 
     private fun syncCrossScreenDependencies() {
         val prefs = androidx.preference.PreferenceManager.getDefaultSharedPreferences(requireContext())
+        findPreference<Preference>("input_character_pop_follow_editor_color")?.apply {
+            conditionVisible = Build.VERSION.SDK_INT >= 34
+            isEnabled = prefs.all["input_character_pop_position"] == "cursor"
+        }
         val composingEnabled = prefs.getBoolean("composing_guide_text_enabled", false)
         findPreference<Preference>("composing_guide_show_live_reading")?.isEnabled = composingEnabled
         findPreference<Preference>("composing_guide_text_size_setting")?.isEnabled = composingEnabled
@@ -569,6 +577,9 @@ class KeyboardThemeFragment : CommonPreferenceFragment() {
         val popDependency = target.dependency == "input_character_pop_animation_preference"
         val incompatibleSkin = !target.isEnabled && !popDependency && appPreference.keyboardSkin != KeyboardSkinId.DEFAULT
         val parentKey = when {
+            key == "input_character_pop_follow_editor_color" &&
+                findPreference<Preference>("input_character_pop_position")?.isEnabled == true ->
+                "input_character_pop_position"
             popDependency -> target.dependency
             incompatibleSkin -> null
             !target.conditionVisible && group.key != "settings_theme_effects" -> PREF_KEY_CUSTOM
