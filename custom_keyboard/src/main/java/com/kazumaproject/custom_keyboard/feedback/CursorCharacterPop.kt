@@ -126,13 +126,30 @@ class CursorCharacterPop(
             val paint = Paint(entry.glyph.paint).apply {
                 shader = null
                 colorFilter = null
+                style = Paint.Style.FILL
                 clearShadowLayer()
                 color = colors.fill
             }
-            entry.glyph.copy(paint = paint, centerX = x, centerY = y)
+            val density = root.resources.displayMetrics.density
+            val outline = entry.settings.outlinePaint(paint, colors.outline, density)
+            entry.glyph.copy(paint = paint, outline = outline, centerX = x, centerY = y,
+                outlineBlurPx = entry.settings.outlineBlurTenthsDp * density / 10f)
         } ?: return false
         play()
         return true
+    }
+
+    private fun InputCharacterPopSettings.outlinePaint(fill: Paint, tint: Int, density: Float): Paint? {
+        if (outlineWidthTenthsDp == 0 || outlineOpacityPercent == 0) return null
+        return Paint(fill).apply {
+            color = tint
+            isAntiAlias = true
+            style = Paint.Style.STROKE
+            strokeJoin = Paint.Join.ROUND
+            // Half of a centered stroke is covered by the fill.
+            strokeWidth = 2f * outlineWidthTenthsDp * density / 10f
+            alpha = (outlineOpacityPercent * 255 + 50) / 100
+        }
     }
 
     private fun expirePending() {
