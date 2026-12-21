@@ -6,6 +6,7 @@
   "infrastructureSha": "7b49732072c732dc3cdef75e98cae3efb1e08a04",
   "appTestFilters": [
     "*AppPreferenceInputCharacterPopSettingTest",
+    "*SettingReclassificationTest.categoryOrderAndOwnershipAreStable",
     "*CursorAnchorCompositionProbeTest",
     "*CursorInputSynchronizationTest",
     "*PhysicalKeyboardPopupPositionTrackerTest",
