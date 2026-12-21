@@ -1,6 +1,6 @@
 package com.kazumaproject.custom_keyboard.feedback
 
-import android.graphics.Color
+import android.content.res.Configuration
 import android.graphics.Paint
 import android.graphics.PointF
 import android.graphics.RectF
@@ -115,17 +115,20 @@ class CursorCharacterPop(
         if (!x.isFinite() || !y.isFinite() || x < 0 || y < 0 || x >= root.width || y >= root.height) return false
         renderer.settings = entry.settings
         val play = renderer.prepare {
-            val keyPaint = entry.glyph.paint
-            val editorColor = if (entry.settings.followEditorColor && Build.VERSION.SDK_INT >= 34) {
+            val mode = entry.settings.colorMode
+            val editorColor = if (mode == PopColorMode.EDITOR && Build.VERSION.SDK_INT >= 34) {
                 info.textAppearanceInfo?.textColor
             } else null
-            // Only tint this cursor glyph. Key fallback and other in-flight glyphs keep their paint.
-            val paint = if (editorColor != null && Color.alpha(editorColor) != 0) {
-                Paint(keyPaint).apply {
-                    shader = null
-                    color = editorColor
-                }
-            } else keyPaint
+            val night = root.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK ==
+                Configuration.UI_MODE_NIGHT_YES
+            val colors = CursorPopColors.resolve(mode, night, editorColor, entry.glyph.paint.color,
+                entry.glyph.keyboardBackground)
+            val paint = Paint(entry.glyph.paint).apply {
+                shader = null
+                colorFilter = null
+                clearShadowLayer()
+                color = colors.fill
+            }
             entry.glyph.copy(paint = paint, centerX = x, centerY = y)
         } ?: return false
         play()

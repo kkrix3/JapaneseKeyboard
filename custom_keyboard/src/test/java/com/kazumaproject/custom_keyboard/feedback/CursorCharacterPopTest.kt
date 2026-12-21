@@ -57,9 +57,9 @@ class CursorCharacterPopTest {
         input(null)
         input(Color.TRANSPARENT)
         input(Color.RED, caret = null)
-        key.settings = key.settings.copy(followEditorColor = false)
+        key.settings = key.settings.copy(colorMode = PopColorMode.KEYBOARD)
         input(Color.RED)
-        assertEquals(listOf(Color.BLACK, Color.BLUE, Color.WHITE, Color.WHITE, Color.WHITE),
+        assertEquals(listOf(Color.BLACK, Color.BLUE, Color.BLACK, Color.BLACK, Color.WHITE),
             cursor.activeGlyphs.map { it.paint.color })
         assertEquals(Color.WHITE, source.color)
         assertEquals(Color.WHITE, key.activeGlyphs.single().paint.color)

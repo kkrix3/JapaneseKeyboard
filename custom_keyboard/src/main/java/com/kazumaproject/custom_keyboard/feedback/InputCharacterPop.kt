@@ -35,15 +35,20 @@ internal data class InputCharacterPopGlyph(
     val baseline: Float,
     val scaleX: Float,
     val scaleY: Float,
+    val keyboardBackground: Int? = null,
 ) {
     /** Key geometry sets the origin; popup font size/position never affect this coordinate. */
-    fun atKey(key: View, host: View, placement: InputCharacterPopPlacement, distanceDp: Int): InputCharacterPopGlyph {
+    fun atKey(
+        key: View, host: View, placement: InputCharacterPopPlacement, distanceDp: Int,
+        background: Int? = null,
+    ): InputCharacterPopGlyph {
         val keyLocation = IntArray(2).also(key::getLocationOnScreen)
         val hostLocation = IntArray(2).also(host::getLocationOnScreen)
         val keyScale = accumulatedScale(key)
         val hostScale = accumulatedScale(host)
         val (dx, dy) = placement.offset(distanceDp * key.resources.displayMetrics.density)
         return copy(
+            keyboardBackground = background,
             centerX = (keyLocation[0] - hostLocation[0] + key.width / 2f * keyScale.first + dx) / hostScale.first,
             centerY = (keyLocation[1] - hostLocation[1] + key.height / 2f * keyScale.second + dy) / hostScale.second,
         )

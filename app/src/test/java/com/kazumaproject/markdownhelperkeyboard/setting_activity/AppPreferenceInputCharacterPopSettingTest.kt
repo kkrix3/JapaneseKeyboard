@@ -1,6 +1,8 @@
 package com.kazumaproject.markdownhelperkeyboard.setting_activity
 
+import com.kazumaproject.custom_keyboard.feedback.InputCharacterPopPreferences
 import com.kazumaproject.custom_keyboard.feedback.InputCharacterPopSettings
+import com.kazumaproject.custom_keyboard.feedback.PopColorMode
 import com.kazumaproject.custom_keyboard.feedback.PopEasing
 import com.kazumaproject.markdownhelperkeyboard.R
 import android.content.Context
@@ -22,7 +24,9 @@ class AppPreferenceInputCharacterPopSettingTest {
         AppPreference.init(context)
         assertEquals(InputCharacterPopSettings(), AppPreference.inputCharacterPopSettings)
         val custom = InputCharacterPopSettings(1500, 400, 10, 0, 100, 100,
-            PopEasing.EASE_IN_OUT, PopEasing.LINEAR, 0, atCursor = true, followEditorColor = false)
+            PopEasing.EASE_IN_OUT, PopEasing.LINEAR, 0, atCursor = true, cursorRight = true,
+            cursorGapDp = 19, colorMode = PopColorMode.INVERTED, outlineWidthTenthsDp = 13,
+            outlineOpacityPercent = 52, outlineBlurTenthsDp = 7)
         AppPreference.inputCharacterPopSettings = custom
         AppPreference.init(context)
         assertEquals(custom, AppPreference.inputCharacterPopSettings)
@@ -34,14 +38,47 @@ class AppPreferenceInputCharacterPopSettingTest {
             .putInt("input_character_pop_distance_dp", 999)
             .putString("input_character_pop_scale_easing", "bad")
             .putString("input_character_pop_position", "unsupported")
-            .putString("input_character_pop_follow_editor_color", "wrong type")
+            .putBoolean("input_character_pop_color_mode", false)
+            .putString("input_character_pop_cursor_gap_dp", "wrong type")
+            .putInt("input_character_pop_outline_opacity", 121)
             .putString("input_character_pop_start_scale", "wrong type").commit()
         val safe = AppPreference.inputCharacterPopSettings
         assertEquals(50, safe.durationMs); assertEquals(100, safe.distanceDp)
         assertEquals(PopEasing.EASE_OUT, safe.scaleEasing)
         assertEquals(100, safe.startScalePercent)
         assertFalse(safe.atCursor)
-        assertTrue(safe.followEditorColor)
+        assertFalse(safe.cursorRight)
+        assertEquals(PopColorMode.EDITOR, safe.colorMode)
+        assertEquals(6, safe.cursorGapDp)
+        assertEquals(100, safe.outlineOpacityPercent)
+        InputCharacterPopPreferences.prepareForThemeScreen(prefs)
+        assertEquals(6, prefs.getInt("input_character_pop_cursor_gap_dp", -1))
+        assertEquals("editor", prefs.getString("input_character_pop_color_mode", null))
+        assertEquals(safe, AppPreference.inputCharacterPopSettings)
+        prefs.edit().clear().commit()
+    }
+
+    @Test fun oldBackupsKeepThePreviousColorChoiceBeforeAndAfterOpeningSettings() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val prefs = PreferenceManager.getDefaultSharedPreferences(context)
+        val old = "input_character_pop_follow_editor_color"
+        val mode = "input_character_pop_color_mode"
+        AppPreference.init(context)
+        for ((follow, expected) in listOf(false to PopColorMode.KEYBOARD, true to PopColorMode.EDITOR)) {
+            prefs.edit().clear().putString("input_character_pop_position", "cursor").putBoolean(old, follow).commit()
+            val backup = AppPreference.exportAllToJson()
+            AppPreference.inputCharacterPopSettings = InputCharacterPopSettings(colorMode = PopColorMode.AUTO)
+            AppPreference.importAllFromJson(backup)
+            val settings = AppPreference.inputCharacterPopSettings
+            assertEquals(InputCharacterPopSettings(atCursor = true, colorMode = expected), settings)
+            InputCharacterPopPreferences.prepareForThemeScreen(prefs)
+            assertFalse(prefs.contains(old))
+            assertEquals(expected.preferenceValue, prefs.getString(mode, null))
+            assertEquals(settings, AppPreference.inputCharacterPopSettings)
+        }
+        prefs.edit().putString(mode, "system").putBoolean(old, false).commit()
+        InputCharacterPopPreferences.prepareForThemeScreen(prefs)
+        assertEquals(PopColorMode.SYSTEM, AppPreference.inputCharacterPopSettings.colorMode)
         prefs.edit().clear().commit()
     }
 

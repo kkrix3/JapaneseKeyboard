@@ -60,6 +60,7 @@ import com.kazumaproject.core.data.popup.TfbiPopupPresentationMode
 import com.kazumaproject.core.domain.extensions.isDarkThemeOn
 import com.kazumaproject.core.domain.extensions.setBorder
 import com.kazumaproject.core.domain.extensions.setDrawableAlpha
+import com.kazumaproject.core.domain.extensions.getThemeColorOrFallback
 import com.kazumaproject.core.domain.extensions.setDrawableSolidColor
 import com.kazumaproject.core.domain.flick.DelegatingRuntimeGestureSettingsSource
 import com.kazumaproject.core.domain.flick.FlickGestureMath
@@ -231,8 +232,18 @@ class FlickKeyboardView @JvmOverloads constructor(
         }
         return effect.prepare(cursorCharacterPop) { host ->
             (info.view as? AutoSizeButton)?.captureInputCharacterPop(host, text)
-                ?.atKey(info.view, host, relative, inputCharacterPopSettings.distanceDp)
+                ?.atKey(info.view, host, relative, inputCharacterPopSettings.distanceDp,
+                    if (inputCharacterPopSettings.atCursor) popKeyboardBackground() else null)
         }
+    }
+
+    // Use the keyboard container palette before any glass/blur treatment, not the keycap.
+    private fun popKeyboardBackground(): Int {
+        if (themeMode == "custom") return customBgColor
+        val fallback = ContextCompat.getColor(context, com.kazumaproject.core.R.color.keyboard_bg)
+        return if (isDynamicColorEnabled) {
+            context.getThemeColorOrFallback(R.attr.colorSurfaceContainer, fallback)
+        } else fallback
     }
 
     private fun dispatchWithInputCharacterPop(
