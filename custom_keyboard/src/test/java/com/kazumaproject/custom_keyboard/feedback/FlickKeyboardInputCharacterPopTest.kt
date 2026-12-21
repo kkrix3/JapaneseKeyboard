@@ -1,6 +1,8 @@
 package com.kazumaproject.custom_keyboard.feedback
 
 import android.app.Activity
+import android.content.res.Configuration
+import android.graphics.Color
 import android.os.Looper
 import android.os.SystemClock
 import android.view.ContextThemeWrapper
@@ -92,6 +94,25 @@ class FlickKeyboardInputCharacterPopTest {
         assertEquals(listOf(KeyAction.Text("あ")), h.actions)
         assertEquals("あ", h.effect!!.activeGlyphs.single().text)
         assertTrue(h.previews.any { it is FlickTextPreviewEvent.Finished })
+    }
+
+    @Test fun glassThemeKeepsItsUncompositedBackgroundForTheCursorOnly() = Harness().use { h ->
+        val glass = 0x37152937
+        h.view.applyKeyboardTheme(
+            themeMode = "custom", currentNightMode = Configuration.UI_MODE_NIGHT_NO,
+            isDynamicColorEnabled = false, customBgColor = glass, customKeyColor = Color.GRAY,
+            customSpecialKeyColor = Color.GRAY, customKeyTextColor = Color.WHITE,
+            customSpecialKeyTextColor = Color.WHITE, liquidGlassEnable = true,
+            customBorderEnable = false, customBorderColor = Color.BLACK,
+            liquidGlassKeyAlphaEnable = 90, borderWidth = 0,
+        )
+        h.view.setInputCharacterPopSettings(InputCharacterPopSettings(atCursor = true))
+        h.tap()
+        // No cursor session is attached, so this glyph plays at the key without a rim.
+        val fallback = h.effect!!.activeGlyphs.single()
+        assertEquals(glass, fallback.keyboardBackground)
+        assertNull(fallback.outline)
+        assertEquals("あ", fallback.text)
     }
 
     @Test fun unchangedKeyboardReapplicationDuringFirstInputDoesNotInvalidateAcceptance() = Harness().use { h ->
