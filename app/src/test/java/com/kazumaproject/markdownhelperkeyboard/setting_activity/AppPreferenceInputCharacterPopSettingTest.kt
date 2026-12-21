@@ -90,24 +90,26 @@ class AppPreferenceInputCharacterPopSettingTest {
             "duration_ms" to listOf(280, 50, 1500, 10),
             "start_scale" to listOf(100, 10, 400, 5), "end_scale" to listOf(180, 10, 400, 5),
             "start_opacity" to listOf(100, 0, 100, 1), "end_opacity" to listOf(0, 0, 100, 1),
-            "fade_start" to listOf(20, 0, 100, 1), "distance_dp" to listOf(20, 0, 100, 1))
+            "fade_start" to listOf(20, 0, 100, 1), "distance_dp" to listOf(20, 0, 100, 1),
+            "cursor_gap_dp" to listOf(6, 0, 48, 1),
+            "outline_width_tenths_dp" to listOf(8, 0, 30, 1),
+            "outline_opacity" to listOf(75, 0, 100, 1),
+            "outline_blur_tenths_dp" to listOf(4, 0, 40, 1))
         val found = mutableSetOf<String>()
         context.resources.getXml(R.xml.pref_theme).use { parser ->
             while (parser.next() != org.xmlpull.v1.XmlPullParser.END_DOCUMENT) {
                 if (parser.eventType != org.xmlpull.v1.XmlPullParser.START_TAG) continue
                 val key = parser.getAttributeValue(android, "key") ?: continue
                 val suffix = key.removePrefix("input_character_pop_")
-                if (suffix == "follow_editor_color") {
+                if (suffix == "color_mode" || suffix == "position") {
+                    val choices = if (suffix == "color_mode") PopColorMode.entries.map { it.preferenceValue }
+                        else listOf("key", "cursor", "cursor_right")
                     assertEquals("input_character_pop_animation_preference", parser.getAttributeValue(android, "dependency"))
-                    assertTrue(parser.getAttributeBooleanValue(android, "defaultValue", false))
-                    found += suffix
-                    continue
-                }
-                if (suffix == "position") {
-                    assertEquals("input_character_pop_animation_preference", parser.getAttributeValue(android, "dependency"))
-                    assertEquals("key", parser.getAttributeValue(android, "defaultValue"))
+                    assertEquals(choices.first(), parser.getAttributeValue(android, "defaultValue"))
                     val values = parser.getAttributeResourceValue(android, "entryValues", 0)
-                    assertEquals(listOf("key", "cursor"), context.resources.getStringArray(values).toList())
+                    val entries = parser.getAttributeResourceValue(android, "entries", 0)
+                    assertEquals(choices, context.resources.getStringArray(values).toList())
+                    assertEquals(choices.size, context.resources.getStringArray(entries).size)
                     found += suffix
                     continue
                 }
@@ -120,7 +122,7 @@ class AppPreferenceInputCharacterPopSettingTest {
                 assertEquals(spec[3], parser.getAttributeIntValue(app, "seekBarIncrement", -1))
             }
         }
-        assertEquals(expected.keys + "position" + "follow_editor_color", found)
+        assertEquals(expected.keys + "position" + "color_mode", found)
     }
 
     @Test fun defaultsOffPersistsAndSurvivesBackupWithoutChangingTouchEffect() {

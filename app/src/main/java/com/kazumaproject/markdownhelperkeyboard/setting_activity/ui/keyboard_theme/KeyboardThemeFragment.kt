@@ -2,7 +2,6 @@ package com.kazumaproject.markdownhelperkeyboard.setting_activity.ui.keyboard_th
 
 import android.content.Context
 import android.content.SharedPreferences
-import android.os.Build
 import android.os.Bundle
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.StringRes
@@ -23,6 +22,7 @@ import androidx.preference.SeekBarPreference
 import androidx.preference.SwitchPreferenceCompat
 import com.google.android.material.color.DynamicColors
 import com.kazumaproject.core.domain.skin.KeyboardSkinId
+import com.kazumaproject.custom_keyboard.feedback.InputCharacterPopPreferences
 import com.kazumaproject.markdownhelperkeyboard.R
 import com.kazumaproject.markdownhelperkeyboard.setting_activity.AppPreference
 import dagger.hilt.android.AndroidEntryPoint
@@ -76,6 +76,13 @@ class KeyboardThemeFragment : CommonPreferenceFragment() {
         private const val PREF_KEY_LOCAL_FONT = "local_font_settings_preference"
         private const val PREF_KEY_EXPORT_THEME = "custom_theme_export"
         private const val PREF_KEY_IMPORT_THEME = "custom_theme_import"
+
+        private const val POP_POSITION = "input_character_pop_position"
+        private const val POP_GAP = "input_character_pop_cursor_gap_dp"
+        private const val POP_COLORS = "input_character_pop_color_mode"
+        private const val POP_WIDTH = "input_character_pop_outline_width_tenths_dp"
+        private const val POP_OPACITY = "input_character_pop_outline_opacity"
+        private const val POP_BLUR = "input_character_pop_outline_blur_tenths_dp"
 
         // Modes
         private const val MODE_DEFAULT = "default"
@@ -456,6 +463,9 @@ class KeyboardThemeFragment : CommonPreferenceFragment() {
         // The XML is the search catalog as well as the canonical category structure.
         // Replace its metadata entries with the existing programmatic controls so their
         // color pickers, defaults and callbacks retain their original behavior.
+        InputCharacterPopPreferences.prepareForThemeScreen(
+            androidx.preference.PreferenceManager.getDefaultSharedPreferences(context)
+        )
         val canonical = preferenceManager.inflateFromResource(context, R.xml.pref_theme, null)
         fun transfer(preference: Preference) {
             val placeholder = canonical.findPreference<Preference>(preference.key) ?: return
@@ -529,7 +539,7 @@ class KeyboardThemeFragment : CommonPreferenceFragment() {
         if (key == KeyboardSkinId.PREFERENCE_KEY) {
             findPreference<Preference>("fever_settings")?.conditionVisible = appPreference.keyboardSkin == KeyboardSkinId.FEVER
         }
-        if (key == "composing_guide_text_enabled" || key == "input_character_pop_position") {
+        if (key == "composing_guide_text_enabled" || key == POP_POSITION || key == POP_WIDTH) {
             syncCrossScreenDependencies()
             syncSearchAvailability()
         }
@@ -548,10 +558,13 @@ class KeyboardThemeFragment : CommonPreferenceFragment() {
 
     private fun syncCrossScreenDependencies() {
         val prefs = androidx.preference.PreferenceManager.getDefaultSharedPreferences(requireContext())
-        findPreference<Preference>("input_character_pop_follow_editor_color")?.apply {
-            conditionVisible = Build.VERSION.SDK_INT >= 34
-            isEnabled = prefs.all["input_character_pop_position"] == "cursor"
-        }
+        val pop = InputCharacterPopPreferences.read(prefs)
+        findPreference<Preference>(POP_GAP)?.isEnabled = pop.cursorRight
+        findPreference<Preference>(POP_COLORS)?.isEnabled = pop.atCursor
+        findPreference<Preference>(POP_WIDTH)?.isEnabled = pop.atCursor
+        val outline = pop.atCursor && pop.outlineWidthTenthsDp > 0
+        findPreference<Preference>(POP_OPACITY)?.isEnabled = outline
+        findPreference<Preference>(POP_BLUR)?.isEnabled = outline
         val composingEnabled = prefs.getBoolean("composing_guide_text_enabled", false)
         findPreference<Preference>("composing_guide_show_live_reading")?.isEnabled = composingEnabled
         findPreference<Preference>("composing_guide_text_size_setting")?.isEnabled = composingEnabled
@@ -577,9 +590,10 @@ class KeyboardThemeFragment : CommonPreferenceFragment() {
         val popDependency = target.dependency == "input_character_pop_animation_preference"
         val incompatibleSkin = !target.isEnabled && !popDependency && appPreference.keyboardSkin != KeyboardSkinId.DEFAULT
         val parentKey = when {
-            key == "input_character_pop_follow_editor_color" &&
-                findPreference<Preference>("input_character_pop_position")?.isEnabled == true ->
-                "input_character_pop_position"
+            (key == POP_OPACITY || key == POP_BLUR) &&
+                findPreference<Preference>(POP_WIDTH)?.isEnabled == true -> POP_WIDTH
+            popDependency && key != POP_POSITION &&
+                findPreference<Preference>(POP_POSITION)?.isEnabled == true -> POP_POSITION
             popDependency -> target.dependency
             incompatibleSkin -> null
             !target.conditionVisible && group.key != "settings_theme_effects" -> PREF_KEY_CUSTOM
