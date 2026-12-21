@@ -1,6 +1,8 @@
 package com.kazumaproject.custom_keyboard.feedback
 
 import android.app.Activity
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
@@ -57,12 +59,128 @@ class CursorCharacterPopTest {
         input(null)
         input(Color.TRANSPARENT)
         input(Color.RED, caret = null)
-        key.settings = key.settings.copy(followEditorColor = false)
+        key.settings = key.settings.copy(colorMode = PopColorMode.KEYBOARD)
         input(Color.RED)
-        assertEquals(listOf(Color.BLACK, Color.BLUE, Color.WHITE, Color.WHITE, Color.WHITE),
+        assertEquals(listOf(Color.BLACK, Color.BLUE, Color.BLACK, Color.BLACK, Color.WHITE),
             cursor.activeGlyphs.map { it.paint.color })
         assertEquals(Color.WHITE, source.color)
         assertEquals(Color.WHITE, key.activeGlyphs.single().paint.color)
+    }
+
+    @Test fun colorsHandleBothKeyboardPolaritiesGlassAndUnavailableEditorData() {
+        val dark = 0xff172637.toInt()
+        val light = 0xffe6faff.toInt()
+        val glass = 0x18172637
+        val whiteOnBlue = CursorPopColors(light, dark)
+        val blueOnWhite = CursorPopColors(dark, light)
+        fun resolve(mode: PopColorMode, night: Boolean = false, editor: Int? = null,
+                    text: Int = light, bg: Int? = glass) =
+            CursorPopColors.resolve(mode, night, editor, text, bg)
+        assertEquals(whiteOnBlue, resolve(PopColorMode.KEYBOARD, editor = Color.RED))
+        assertEquals(blueOnWhite, resolve(PopColorMode.INVERTED, night = true))
+        assertEquals(blueOnWhite, resolve(PopColorMode.AUTO))
+        assertEquals(whiteOnBlue, resolve(PopColorMode.AUTO, night = true))
+        assertEquals(blueOnWhite, resolve(PopColorMode.AUTO, text = dark, bg = light))
+        assertEquals(whiteOnBlue, resolve(PopColorMode.AUTO, night = true, text = dark, bg = light))
+        assertEquals(blueOnWhite, resolve(PopColorMode.EDITOR))
+        assertEquals(whiteOnBlue, resolve(PopColorMode.EDITOR, night = true, editor = Color.TRANSPARENT))
+        assertEquals(CursorPopColors(Color.BLUE, Color.WHITE), resolve(PopColorMode.EDITOR, editor = Color.BLUE))
+        assertEquals(CursorPopColors(Color.WHITE, Color.BLACK), resolve(PopColorMode.EDITOR, editor = Color.WHITE))
+        val day = CursorPopColors(Color.BLACK, Color.WHITE)
+        val night = CursorPopColors(Color.WHITE, Color.BLACK)
+        assertEquals(day, resolve(PopColorMode.SYSTEM, editor = Color.WHITE))
+        assertEquals(night, resolve(PopColorMode.SYSTEM, night = true))
+        assertEquals(day, resolve(PopColorMode.EDITOR, bg = Color.WHITE))
+        assertEquals(night, resolve(PopColorMode.AUTO, night = true, bg = light))
+        assertEquals(day, resolve(PopColorMode.AUTO, bg = null))
+        assertEquals(CursorPopColors(light, Color.BLACK), resolve(PopColorMode.KEYBOARD, bg = light))
+    }
+
+    @Test fun outlinesUseTheCapturedSettingsFadeWithTheFillAndLeaveNoInkAtZero() = harness { key, cursor ->
+        key.settings = key.settings.copy(colorMode = PopColorMode.KEYBOARD,
+            outlineWidthTenthsDp = 16, outlineBlurTenthsDp = 12, outlineOpacityPercent = 60)
+        accept(key, cursor, "A")()
+        key.settings = key.settings.copy(outlineWidthTenthsDp = 0)
+        cursor.update(anchor(1).build(), marker)
+        val glyph = cursor.activeGlyphs.single()
+        val outline = checkNotNull(glyph.outline)
+        assertEquals(Paint.Style.STROKE, outline.style)
+        assertEquals(153, outline.alpha)
+        assertEquals(Color.WHITE, outline.color or Color.BLACK)
+        assertEquals(Color.BLACK, glyph.paint.color)
+        val originalWidth = outline.strokeWidth
+        val bitmap = Bitmap.createBitmap(240, 180, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        fun draw(item: InputCharacterPopGlyph, alpha: Float): IntArray {
+            bitmap.eraseColor(Color.TRANSPARENT)
+            item.draw(canvas, 1.8f, alpha)
+            return IntArray(bitmap.width * bitmap.height).also {
+                bitmap.getPixels(it, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+            }
+        }
+        val full = draw(glyph, 1f)
+        val noOutline = draw(glyph.copy(outline = null), 1f)
+        assertTrue(full.indices.any { Color.alpha(full[it]) > Color.alpha(noOutline[it]) })
+        val sharp = draw(glyph.copy(outline = Paint(outline).apply { clearShadowLayer() }, outlineBlurPx = 0f), 1f)
+        assertTrue(full.indices.any { Color.alpha(full[it]) > Color.alpha(sharp[it]) })
+        assertTrue(draw(glyph, .05f).maxOf { Color.alpha(it) } < 40)
+        assertTrue(draw(glyph, 0f).all { Color.alpha(it) == 0 })
+        assertArrayEquals(full, draw(glyph, 1f))
+        assertEquals(originalWidth, outline.strokeWidth, 0f)
+        assertEquals(153, outline.alpha)
+        accept(key, cursor)()
+        cursor.update(anchor(1).build(), marker)
+        assertNull(cursor.activeGlyphs.last().outline)
+        key.settings = key.settings.copy(outlineWidthTenthsDp = 10, outlineOpacityPercent = 0)
+        accept(key, cursor)()
+        cursor.update(anchor(1).build(), marker)
+        assertNull(cursor.activeGlyphs.last().outline)
+    }
+
+    @Test fun cursorRightUsesScreenCaretEvenAfterWrapAndKeepsEarlierBoundsSeparate() = harness { key, cursor ->
+        key.settings = key.settings.copy(cursorRight = true, cursorGapDp = 0, outlineWidthTenthsDp = 0)
+        accept(key, cursor)()
+        accept(key, cursor)()
+        val reply = anchor(2)
+            .addCharacterBounds(0, 2f, 10f, 22f, 40f, visible)
+            .addCharacterBounds(1, 22f, 10f, 42f, 40f, visible).build()
+        val wrapped = marker.copy(x = 100f, top = 112f, bottom = 148f, isRtl = true)
+        cursor.update(reply, wrapped)
+        val (first, last) = cursor.activeGlyphs
+        assertTrue(first.centerX > 62f)
+        assertEquals(85f, first.centerY, .01f)
+        assertTrue(last.centerX > wrapped.x)
+        assertEquals(130f, last.centerY, .01f)
+        assertEquals(last.centerX - wrapped.x, first.centerX - 62f, .01f)
+        assertEquals(0, key.activeCount)
+        key.settings = key.settings.copy(cursorGapDp = 12)
+        accept(key, cursor)()
+        cursor.update(anchor(1).build(), wrapped)
+        assertTrue(cursor.activeGlyphs.last().centerX > last.centerX)
+        idle(100)
+        assertSame(last, cursor.activeGlyphs[1])
+    }
+
+    @Test fun cursorRightReducesGapThenChangesSideWithoutClipping() {
+        assertEquals(66f, CursorCharacterPop.sideCenter(50f, 100f, 10f, 6f), 0f)
+        assertEquals(90f, CursorCharacterPop.sideCenter(78f, 100f, 10f, 6f), 0f)
+        assertEquals(80f, CursorCharacterPop.sideCenter(96f, 100f, 10f, 6f), 0f)
+        assertEquals(10f, CursorCharacterPop.sideCenter(24f, 26f, 10f, 30f), 0f)
+        assertEquals(50f, CursorCharacterPop.sideCenter(40f, 100f, 55f, 6f), 0f)
+    }
+
+    @Test fun cursorRightRejectsOffscreenMarkersAndKeepsKeyPaintOnFallback() = harness { key, cursor ->
+        key.settings = key.settings.copy(cursorRight = true, colorMode = PopColorMode.INVERTED)
+        for (m in listOf(null, marker.copy(x = -1f), marker.copy(x = Float.NaN))) {
+            accept(key, cursor)()
+            cursor.update(anchor(1).build(), m)
+        }
+        assertTrue(cursor.activeGlyphs.isEmpty())
+        assertEquals(3, key.activeCount)
+        key.activeGlyphs.forEach {
+            assertNull(it.outline)
+            assertEquals(Color.BLACK, it.paint.color)
+        }
     }
 
     @Test fun onlyAcceptedInputPlaysOnceAtMappedBoundsAndStaysThere() = harness { key, cursor ->

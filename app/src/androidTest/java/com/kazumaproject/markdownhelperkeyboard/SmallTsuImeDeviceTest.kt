@@ -496,8 +496,9 @@ class SmallTsuImeDeviceTest {
                 .putBoolean("flick_editor_preview_preference", false)
                 .putBoolean("live_conversion_preference", false)
                 .putBoolean("double_tap_small_tsu_enabled", false)
-                .putString("input_character_pop_position", "cursor")
-                .putBoolean("input_character_pop_follow_editor_color", true)
+                .putString("input_character_pop_position", "cursor_right")
+                .putString("input_character_pop_color_mode", "editor")
+                .putInt("input_character_pop_cursor_gap_dp", 8)
                 .putInt("input_character_pop_duration_ms", 1500)
                 .putBoolean("input_character_pop_animation_preference", true).commit())
             shell("ime enable $target"); shell("ime set $target")
@@ -541,6 +542,13 @@ class SmallTsuImeDeviceTest {
                                 assertEquals("Cursor glyph must use the editor text color", editorColor,
                                     (field(glyph, "paint") as Paint).color)
                             }
+                            val edit = activity.editText
+                            val caretX = location[0] + edit.totalPaddingLeft - edit.scrollX +
+                                checkNotNull(edit.layout).getPrimaryHorizontal(edit.selectionEnd)
+                            assertTrue("Expected the animation to the right of the caret", x > caretX)
+                            val outline = field(glyph, "outline") as Paint
+                            assertEquals(Paint.Style.STROKE, outline.style)
+                            assertTrue(outline.strokeWidth > 0f && outline.alpha > 0)
                             assertTrue("Glyph must appear inside the editor", bounds.contains(x, y))
                             assertFalse("Glyph must not be on the key", rect.contains(x, y))
                         } catch (t: Throwable) {
@@ -563,7 +571,7 @@ class SmallTsuImeDeviceTest {
             }
         } finally {
             prefs.edit().putBoolean("input_character_pop_animation_preference", false)
-                .remove("input_character_pop_follow_editor_color")
+                .remove("input_character_pop_color_mode").remove("input_character_pop_cursor_gap_dp")
                 .remove("input_character_pop_position").remove("input_character_pop_duration_ms").commit()
             if (oldIme.isNotEmpty() && oldIme != "null") shell("ime set $oldIme")
         }

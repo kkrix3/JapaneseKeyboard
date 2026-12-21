@@ -35,15 +35,50 @@ internal data class InputCharacterPopGlyph(
     val baseline: Float,
     val scaleX: Float,
     val scaleY: Float,
+    val keyboardBackground: Int? = null,
+    val outline: Paint? = null,
+    val outlineBlurPx: Float = 0f,
 ) {
+    fun draw(canvas: Canvas, scale: Float, opacity: Float) {
+        if (opacity <= 0f) return
+        val count = canvas.save()
+        canvas.translate(centerX, centerY)
+        canvas.scale(scaleX * scale, scaleY * scale)
+        if (outline != null) {
+            // Keep the rim thin even at the largest zoom. Android can render a
+            // shadow independently of the paint alpha, so fade its color explicitly.
+            val stroke = outline.strokeWidth
+            val alpha = outline.alpha
+            outline.strokeWidth = stroke / scale
+            outline.alpha = (alpha * opacity).toInt()
+            if (outline.alpha > 0) {
+                if (outlineBlurPx > 0f) {
+                    outline.setShadowLayer(outlineBlurPx, 0f, 0f, outline.color)
+                }
+                canvas.drawText(text, drawX, baseline, outline)
+            }
+            outline.alpha = alpha
+            outline.strokeWidth = stroke
+        }
+        val alpha = paint.alpha
+        paint.alpha = (alpha * opacity).toInt()
+        canvas.drawText(text, drawX, baseline, paint)
+        paint.alpha = alpha
+        canvas.restoreToCount(count)
+    }
+
     /** Key geometry sets the origin; popup font size/position never affect this coordinate. */
-    fun atKey(key: View, host: View, placement: InputCharacterPopPlacement, distanceDp: Int): InputCharacterPopGlyph {
+    fun atKey(
+        key: View, host: View, placement: InputCharacterPopPlacement, distanceDp: Int,
+        background: Int? = null,
+    ): InputCharacterPopGlyph {
         val keyLocation = IntArray(2).also(key::getLocationOnScreen)
         val hostLocation = IntArray(2).also(host::getLocationOnScreen)
         val keyScale = accumulatedScale(key)
         val hostScale = accumulatedScale(host)
         val (dx, dy) = placement.offset(distanceDp * key.resources.displayMetrics.density)
         return copy(
+            keyboardBackground = background,
             centerX = (keyLocation[0] - hostLocation[0] + key.width / 2f * keyScale.first + dx) / hostScale.first,
             centerY = (keyLocation[1] - hostLocation[1] + key.height / 2f * keyScale.second + dy) / hostScale.second,
         )
@@ -170,16 +205,7 @@ internal class InputCharacterPop(
             val now = clockMillis()
             for (entry in entries) {
                 val t = (now - entry.startedAt).toFloat() / entry.settings.durationMs
-                val glyph = entry.glyph
-                val savedAlpha = glyph.paint.alpha
-                glyph.paint.alpha = (savedAlpha * entry.settings.alpha(t)).toInt()
-                val count = canvas.save()
-                canvas.translate(glyph.centerX, glyph.centerY)
-                val scale = entry.settings.scale(t)
-                canvas.scale(glyph.scaleX * scale, glyph.scaleY * scale)
-                canvas.drawText(glyph.text, glyph.drawX, glyph.baseline, glyph.paint)
-                canvas.restoreToCount(count)
-                glyph.paint.alpha = savedAlpha
+                entry.glyph.draw(canvas, entry.settings.scale(t), entry.settings.alpha(t))
             }
         }
         override fun setAlpha(alpha: Int) = Unit

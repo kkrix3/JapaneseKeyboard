@@ -17,6 +17,25 @@ class InputCharacterPopSettingsTest {
         assertEquals(.1f, reverse.alpha(0f), .0001f); assertEquals(.9f, reverse.alpha(1f), .0001f)
     }
 
+    @Test fun cursorControlsHaveBoundedValuesAndDoNotOverrideKeyMode() {
+        val low = InputCharacterPopSettings(cursorRight = true, cursorGapDp = -1, outlineWidthTenthsDp = -1,
+            outlineOpacityPercent = -1, outlineBlurTenthsDp = -1).normalized()
+        assertFalse(low.cursorRight)
+        assertEquals(0, low.cursorGapDp)
+        assertEquals(0, low.outlineWidthTenthsDp)
+        assertEquals(0, low.outlineOpacityPercent)
+        assertEquals(0, low.outlineBlurTenthsDp)
+        val high = InputCharacterPopSettings(atCursor = true, cursorRight = true, cursorGapDp = 999,
+            outlineWidthTenthsDp = 999, outlineOpacityPercent = 999, outlineBlurTenthsDp = 999).normalized()
+        assertTrue(high.cursorRight)
+        assertEquals(48, high.cursorGapDp)
+        assertEquals(30, high.outlineWidthTenthsDp)
+        assertEquals(100, high.outlineOpacityPercent)
+        assertEquals(40, high.outlineBlurTenthsDp)
+        for (mode in PopColorMode.entries) assertEquals(mode, PopColorMode.fromPreference(mode.preferenceValue))
+        assertEquals(PopColorMode.EDITOR, PopColorMode.fromPreference("unknown"))
+    }
+
     @Test fun everyCurveHasEndpointsAndNoOvershootInEitherDirection() {
         for (curve in PopEasing.entries) {
             assertEquals(0f, curve.transform(-1f), 0f)

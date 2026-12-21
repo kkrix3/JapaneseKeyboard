@@ -14,7 +14,12 @@ data class InputCharacterPopSettings(
     val fadeEasing: PopEasing = PopEasing.EASE_OUT,
     val distanceDp: Int = 20,
     val atCursor: Boolean = false,
-    val followEditorColor: Boolean = true,
+    val cursorRight: Boolean = false,
+    val cursorGapDp: Int = 6,
+    val colorMode: PopColorMode = PopColorMode.EDITOR,
+    val outlineWidthTenthsDp: Int = 8,
+    val outlineOpacityPercent: Int = 75,
+    val outlineBlurTenthsDp: Int = 4,
 ) {
     fun normalized() = copy(
         durationMs = durationMs.coerceIn(50, 1500),
@@ -24,6 +29,11 @@ data class InputCharacterPopSettings(
         endOpacityPercent = endOpacityPercent.coerceIn(0, 100),
         fadeStartPercent = fadeStartPercent.coerceIn(0, 100),
         distanceDp = distanceDp.coerceIn(0, 100),
+        cursorRight = atCursor && cursorRight,
+        cursorGapDp = cursorGapDp.coerceIn(0, 48),
+        outlineWidthTenthsDp = outlineWidthTenthsDp.coerceIn(0, 30),
+        outlineOpacityPercent = outlineOpacityPercent.coerceIn(0, 100),
+        outlineBlurTenthsDp = outlineBlurTenthsDp.coerceIn(0, 40),
     )
 
     fun scale(progress: Float): Float = (startScalePercent +
@@ -38,6 +48,14 @@ data class InputCharacterPopSettings(
         }
         return (startOpacityPercent + (endOpacityPercent - startOpacityPercent) *
             fadeEasing.transform(t)) / 100f
+    }
+}
+
+enum class PopColorMode(val preferenceValue: String) {
+    EDITOR("editor"), SYSTEM("system"), KEYBOARD("keyboard"), INVERTED("inverted"), AUTO("auto");
+
+    companion object {
+        fun fromPreference(value: String?) = entries.firstOrNull { it.preferenceValue == value } ?: EDITOR
     }
 }
 
@@ -61,22 +79,58 @@ enum class PopEasing(val preferenceValue: String) {
 
 object InputCharacterPopPreferences {
     const val PREFIX = "input_character_pop_"
+    private const val COLOR_MODE = PREFIX + "color_mode"
+    private const val LEGACY_EDITOR_COLOR = PREFIX + "follow_editor_color"
+
+    private fun colorMode(values: Map<String, *>): PopColorMode {
+        if (COLOR_MODE !in values && values[LEGACY_EDITOR_COLOR] == false) return PopColorMode.KEYBOARD
+        return PopColorMode.fromPreference(values[COLOR_MODE] as? String)
+    }
+
+    // AndroidX inflates controls using typed getters before the screen can update
+    // dependencies. Repair malformed imports and migrate the switch before that read.
+    fun prepareForThemeScreen(prefs: SharedPreferences) {
+        val values = prefs.all
+        val needsRepair = values.any { (key, value) ->
+            if (!key.startsWith(PREFIX)) return@any false
+            when (key.removePrefix(PREFIX)) {
+                "position", "color_mode", "scale_easing", "fade_easing" -> value !is String
+                "duration_ms", "start_scale", "end_scale", "start_opacity", "end_opacity",
+                "fade_start", "distance_dp", "cursor_gap_dp", "outline_width_tenths_dp",
+                "outline_opacity", "outline_blur_tenths_dp" -> value !is Int
+                else -> false
+            }
+        }
+        if (LEGACY_EDITOR_COLOR in values || needsRepair) write(prefs, read(prefs))
+    }
+
     fun read(prefs: SharedPreferences): InputCharacterPopSettings {
         // Backup/import can contain stale or incorrectly typed values. Never throw on those.
         val values = prefs.all
         fun int(name: String, default: Int) = values[PREFIX + name] as? Int ?: default
         fun easing(name: String) = PopEasing.fromPreference(values[PREFIX + name] as? String)
+        val position = values[PREFIX + "position"]
         return InputCharacterPopSettings(
             int("duration_ms", 280), int("start_scale", 100), int("end_scale", 180),
             int("start_opacity", 100), int("end_opacity", 0), int("fade_start", 20),
             easing("scale_easing"), easing("fade_easing"), int("distance_dp", 20),
-            atCursor = values[PREFIX + "position"] == "cursor",
-            followEditorColor = values[PREFIX + "follow_editor_color"] as? Boolean ?: true,
+            atCursor = position == "cursor" || position == "cursor_right",
+            cursorRight = position == "cursor_right",
+            cursorGapDp = int("cursor_gap_dp", 6),
+            colorMode = colorMode(values),
+            outlineWidthTenthsDp = int("outline_width_tenths_dp", 8),
+            outlineOpacityPercent = int("outline_opacity", 75),
+            outlineBlurTenthsDp = int("outline_blur_tenths_dp", 4),
         ).normalized()
     }
 
     fun write(prefs: SharedPreferences, settings: InputCharacterPopSettings) {
         val s = settings.normalized()
+        val position = when {
+            s.cursorRight -> "cursor_right"
+            s.atCursor -> "cursor"
+            else -> "key"
+        }
         prefs.edit().putInt(PREFIX + "duration_ms", s.durationMs)
             .putInt(PREFIX + "start_scale", s.startScalePercent)
             .putInt(PREFIX + "end_scale", s.endScalePercent)
@@ -86,7 +140,12 @@ object InputCharacterPopPreferences {
             .putString(PREFIX + "scale_easing", s.scaleEasing.preferenceValue)
             .putString(PREFIX + "fade_easing", s.fadeEasing.preferenceValue)
             .putInt(PREFIX + "distance_dp", s.distanceDp)
-            .putString(PREFIX + "position", if (s.atCursor) "cursor" else "key")
-            .putBoolean(PREFIX + "follow_editor_color", s.followEditorColor).apply()
+            .putString(PREFIX + "position", position)
+            .putInt(PREFIX + "cursor_gap_dp", s.cursorGapDp)
+            .putString(COLOR_MODE, s.colorMode.preferenceValue)
+            .remove(LEGACY_EDITOR_COLOR)
+            .putInt(PREFIX + "outline_width_tenths_dp", s.outlineWidthTenthsDp)
+            .putInt(PREFIX + "outline_opacity", s.outlineOpacityPercent)
+            .putInt(PREFIX + "outline_blur_tenths_dp", s.outlineBlurTenthsDp).apply()
     }
 }
