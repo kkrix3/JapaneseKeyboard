@@ -13,6 +13,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.view.inputmethod.BaseInputConnection
+import android.view.inputmethod.InputMethodManager
 import android.view.inspector.WindowInspector
 import android.view.MotionEvent
 import androidx.core.view.children
@@ -178,9 +179,13 @@ class SmallTsuImeDeviceTest {
         SystemClock.sleep(35)
     }
 
-    private inner class EditorSession(private val activity: FastInputHostActivity) : AutoCloseable {
+    private inner class EditorSession(private var activity: FastInputHostActivity) : AutoCloseable {
         fun onActivity(action: (FastInputHostActivity) -> Unit) {
             ins.runOnMainSync { action(activity) }
+        }
+        fun recreate() {
+            onActivity { it.recreate() }
+            activity = awaitResumedEditor(previous = activity)
         }
         override fun close() {
             ins.runOnMainSync { activity.finish() }
@@ -191,14 +196,19 @@ class SmallTsuImeDeviceTest {
         // Match upstream's SumireInputLifecycleDeviceTest: ActivityScenario's
         // global waitForIdleSync can stall while the real IME keeps rendering.
         shell("am start -n ${ins.targetContext.packageName}/${FastInputHostActivity::class.java.name}")
+        return EditorSession(awaitResumedEditor())
+    }
+
+    private fun awaitResumedEditor(previous: FastInputHostActivity? = null): FastInputHostActivity {
         val deadline = SystemClock.uptimeMillis() + 15000
         while (SystemClock.uptimeMillis() < deadline) {
             var host: FastInputHostActivity? = null
             ins.runOnMainSync {
                 host = ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED)
-                    .filterIsInstance<FastInputHostActivity>().firstOrNull { !it.isFinishing && !it.isDestroyed }
+                    .filterIsInstance<FastInputHostActivity>()
+                    .firstOrNull { it !== previous && !it.isFinishing && !it.isDestroyed }
             }
-            host?.let { return EditorSession(it) }
+            host?.let { return it }
             SystemClock.sleep(50)
         }
         error("Editor did not resume")
@@ -342,20 +352,35 @@ class SmallTsuImeDeviceTest {
     // The cursor effect expands the IME window. Accessibility can return disconnected
     // nodes for that window even after the keyboard is shown. Locate the visible key in
     // the test process, then use the original system touch injection for both taps.
-    private fun awaitDockedKanaKey(editor: EditorSession): Pair<FlickKeyboardView, Rect> {
+    private fun awaitDockedKanaKey(editor: EditorSession, editorColor: Int): Pair<FlickKeyboardView, Rect> {
+        // The first anchor can reflect the hint paint before the body is drawn.
+        fun setEditorColors() = editor.onActivity {
+            it.editText.setHintTextColor(editorColor)
+            it.editText.setTextColor(editorColor)
+        }
+        setEditorColors()
         val start = SystemClock.uptimeMillis()
         val deadline = start + 15_000
         var reconnected = false
+        var connected = false
+        var cursorReady = false
         var previous: Pair<FlickKeyboardView, Rect>? = null
         var unchanged = 0
         while (SystemClock.uptimeMillis() < deadline) {
             var sample: Pair<FlickKeyboardView, Rect>? = null
-            ins.runOnMainSync {
+            editor.onActivity { host ->
+                val edit = host.editText
+                val manager = host.getSystemService(InputMethodManager::class.java)
+                connected = edit.isShown && edit.hasWindowFocus() && edit.hasFocus() &&
+                    manager.isActive(edit) && manager.isAcceptingText
+                cursorReady = false
+                if (!connected) return@onActivity
                 sample = WindowInspector.getGlobalWindowViews().asSequence()
                     .filter { it.isAttachedToWindow && it.windowVisibility == View.VISIBLE }
                     .mapNotNull { it.findViewById<FlickKeyboardView>(R.id.custom_layout_default) }
                     .filter { it.isShown && it.cursorCharacterPop != null }
                     .mapNotNull { keyboard ->
+                        cursorReady = true
                         val key = keyboard.children.filterIsInstance<AutoSizeButton>().singleOrNull {
                             it.isShown && it.isEnabled &&
                                 (it.text.toString().substringBefore('\n').trim() == "あ" || it.contentDescription == "あ")
@@ -370,16 +395,17 @@ class SmallTsuImeDeviceTest {
             val current = sample
             unchanged = if (current != null && current == previous) unchanged + 1 else 0
             if (current != null && unchanged >= 3) return current
-            // A preceding IME switch can leave this test Activity without a usable input
-            // connection. Reconnect once during setup, never after injecting a gesture.
-            if (current == null && !reconnected && SystemClock.uptimeMillis() - start >= 3000) {
-                editor.onActivity { it.restartEditorInput(clearText = false) }
+            // During an IME switch, restartInput can still address an inactive connection.
+            // Give the untouched test editor one fresh window before injecting any gesture.
+            if (!cursorReady && !reconnected && SystemClock.uptimeMillis() - start >= 4000) {
+                editor.recreate()
+                setEditorColors()
                 reconnected = true
             }
             previous = current
             SystemClock.sleep(100)
         }
-        error("The docked IME did not expose a stable, visible あ key")
+        error("No stable, visible あ key (editorConnected=$connected, cursorReady=$cursorReady)")
     }
 
     // Inspect synchronously with the real input dispatch; waiting for UI idle could consume
@@ -503,13 +529,7 @@ class SmallTsuImeDeviceTest {
                 .putBoolean("input_character_pop_animation_preference", true).commit())
             shell("ime enable $target"); shell("ime set $target")
             launchEditor().use { editor ->
-                editor.onActivity {
-                    // The first anchor can still reflect the hint paint before the body is drawn.
-                    // Give both states a distinctive color, independent of the keyboard theme.
-                    it.editText.setHintTextColor(editorColor)
-                    it.editText.setTextColor(editorColor)
-                }
-                val (keyboard, rect) = awaitDockedKanaKey(editor)
+                val (keyboard, rect) = awaitDockedKanaKey(editor, editorColor)
                 // Observe before injecting the tap. A slow layout can keep the test thread
                 // waiting until after the first animation has already finished.
                 val drawn = CountDownLatch(1)
