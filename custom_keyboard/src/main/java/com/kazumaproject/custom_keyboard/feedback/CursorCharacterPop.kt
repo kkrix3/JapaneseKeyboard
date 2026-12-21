@@ -3,6 +3,7 @@ package com.kazumaproject.custom_keyboard.feedback
 import android.content.res.Configuration
 import android.graphics.Paint
 import android.graphics.PointF
+import android.graphics.Rect
 import android.graphics.RectF
 import android.os.Build
 import android.os.Handler
@@ -11,6 +12,7 @@ import android.os.SystemClock
 import android.view.View
 import android.view.inputmethod.CursorAnchorInfo
 import java.util.ArrayDeque
+import kotlin.math.abs
 
 /**
  * One editor session, shared by the docked, floating and split keyboards. Only the effect
@@ -65,8 +67,8 @@ class CursorCharacterPop(
             while (pending.isNotEmpty() && pending.first.end <= end) {
                 val entry = pending.removeFirst()
                 // A coalesced update may have bounds for several glyphs, but only one caret.
-                val center = resolve(info, entry, marker.takeIf { entry.end == end })
-                if (center == null || !show(entry, center, info)) entry.atKey()
+                val anchor = resolve(info, entry, marker.takeIf { entry.end == end })
+                if (anchor == null || !show(entry, anchor, info)) entry.atKey()
             }
         }
         scheduleTimeout()
@@ -92,6 +94,17 @@ class CursorCharacterPop(
                 !rect.right.isFinite() || !rect.bottom.isFinite()) continue
             bounds.union(rect)
         }
+        if (entry.settings.cursorRight) {
+            // Prefer the actual caret after a line wrap. Earlier entries in a batched
+            // update can only use their own mapped character bounds.
+            if (marker != null && marker.x.isFinite() && marker.top.isFinite() &&
+                marker.bottom.isFinite() && marker.bottom > marker.top) {
+                return PointF(marker.x, (marker.top + marker.bottom) / 2f)
+            }
+            if (bounds.isEmpty) return null
+            info.matrix.mapRect(bounds)
+            return PointF(bounds.right, bounds.centerY())
+        }
         if (!bounds.isEmpty) {
             val point = floatArrayOf(bounds.centerX(), bounds.centerY())
             info.matrix.mapPoints(point)
@@ -107,12 +120,16 @@ class CursorCharacterPop(
             (marker.top + marker.bottom) / 2f)
     }
 
-    private fun show(entry: Pending, center: PointF, info: CursorAnchorInfo): Boolean {
+    private fun show(entry: Pending, anchor: PointF, info: CursorAnchorInfo): Boolean {
         val root = host.rootView
         val origin = IntArray(2).also(root::getLocationOnScreen)
-        val x = (center.x - origin[0]) / root.scaleX
-        val y = (center.y - origin[1]) / root.scaleY
-        if (!x.isFinite() || !y.isFinite() || x < 0 || y < 0 || x >= root.width || y >= root.height) return false
+        if (root.scaleX <= 0f || root.scaleY <= 0f || root.width <= 0 || root.height <= 0) return false
+        anchor.x = (anchor.x - origin[0]) / root.scaleX
+        anchor.y = (anchor.y - origin[1]) / root.scaleY
+        if (!anchor.x.isFinite() || !anchor.y.isFinite() || anchor.x < 0 || anchor.y < 0 ||
+            anchor.x > root.width || anchor.y >= root.height) return false
+        if (entry.settings.cursorRight) placeBesideCaret(entry, anchor, root)
+        else if (anchor.x >= root.width) return false
         renderer.settings = entry.settings
         val play = renderer.prepare {
             val mode = entry.settings.colorMode
@@ -132,11 +149,30 @@ class CursorCharacterPop(
             }
             val density = root.resources.displayMetrics.density
             val outline = entry.settings.outlinePaint(paint, colors.outline, density)
-            entry.glyph.copy(paint = paint, outline = outline, centerX = x, centerY = y,
+            entry.glyph.copy(paint = paint, outline = outline, centerX = anchor.x, centerY = anchor.y,
                 outlineBlurPx = entry.settings.outlineBlurTenthsDp * density / 10f)
         } ?: return false
         play()
         return true
+    }
+
+    /** Keep the center fixed throughout the animation, including shrinking animations. */
+    private fun placeBesideCaret(entry: Pending, point: PointF, root: View) {
+        val glyph = entry.glyph
+        val settings = entry.settings
+        val density = root.resources.displayMetrics.density
+        val gap = settings.cursorGapDp * density / root.scaleX
+        val ink = Rect()
+        glyph.paint.getTextBounds(glyph.text, 0, glyph.text.length, ink)
+        val scale = maxOf(settings.startScalePercent, settings.endScalePercent) / 100f
+        val rim = if (settings.outlineWidthTenthsDp > 0 && settings.outlineOpacityPercent > 0) {
+            (settings.outlineWidthTenthsDp + settings.outlineBlurTenthsDp * scale) * density / 10f
+        } else 0f
+        val halfWidth = (ink.width() * scale / 2f + rim) * abs(glyph.scaleX)
+        val halfHeight = (ink.height() * scale / 2f + rim) * abs(glyph.scaleY)
+        point.x = sideCenter(point.x, root.width.toFloat(), halfWidth, gap)
+        val margin = minOf(halfHeight, root.height / 2f)
+        point.y = point.y.coerceIn(margin, root.height - margin)
     }
 
     private fun InputCharacterPopSettings.outlinePaint(fill: Paint, tint: Int, density: Float): Paint? {
@@ -184,10 +220,22 @@ class CursorCharacterPop(
         renderer.enabled = false
     }
 
-    private companion object {
-        const val WAIT_MS = 120L
-        const val STALL_MS = 32L
-        const val RESUME_MS = 48L
-        const val MAX_WAIT_MS = 500L
+    internal companion object {
+        // Keep the glyph on the physical right (even in RTL) if it fits. Reduce
+        // the gap before switching sides. Never move an invalid anchor on-screen.
+        fun sideCenter(caret: Float, width: Float, radius: Float, gap: Float): Float {
+            return when {
+                width - caret >= 2 * radius -> minOf(caret + gap + radius, width - radius)
+                caret >= 2 * radius -> maxOf(caret - gap - radius, radius)
+                width < 2 * radius -> width / 2f
+                caret <= width / 2f -> width - radius
+                else -> radius
+            }
+        }
+
+        private const val WAIT_MS = 120L
+        private const val STALL_MS = 32L
+        private const val RESUME_MS = 48L
+        private const val MAX_WAIT_MS = 500L
     }
 }
