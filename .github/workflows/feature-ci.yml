@@ -45,14 +45,72 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/feature/prepare_build.py
+      - name: Test Feature build and dependency helpers offline
+        run: python3 -B -m unittest discover -s scripts/feature -p 'test_*.py' -v
       - name: Install Full Android dependencies
         run: |
           echo "NAZUNA_MODEL_CACHE_DIR=$RUNNER_TEMP/nazuna-model-cache" >> "$GITHUB_ENV"
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0" "build-tools;36.0.0" "ndk;29.0.14206865" "cmake;3.22.1"
-      - name: Unit and integration regression tests
+      # Keep both jobs independent. Resolve plugins locally on a cold runner.
+      - &gradle-key
+        name: Compute Feature Gradle dependency key
+        id: gradle-key
+        env:
+          BUILD_HASH: ${{ hashFiles('**/*.gradle', '**/*.gradle.kts', 'gradle/**', '**/gradle.properties', '**/*.versions.toml', '**/*.lockfile', 'gradlew', 'scripts/feature/gradle_bootstrap.py') }}
         run: |
-          python3 -m unittest discover -s scripts/feature -p 'test_*.py' -v
-          python3 scripts/feature/run_tests.py
+          set -euo pipefail
+          [[ "$BUILD_HASH" =~ ^[0-9a-f]{64}$ ]]
+          echo "key=sumire-feature-gradle-v1-$RUNNER_OS-$RUNNER_ARCH-$BUILD_HASH" >> "$GITHUB_OUTPUT"
+      - &restore-gradle
+        name: Restore Feature Gradle distribution and dependency modules
+        id: gradle
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with: &gradle-cache
+          key: ${{ steps.gradle-key.outputs.key }}
+          path: |
+            ~/.gradle/wrapper/dists
+            ~/.gradle/caches/modules-2/files-2.1
+            ~/.gradle/caches/modules-2/metadata-*
+            ~/.gradle/caches/modules-2/resources-*
+            !**/*.lck
+            !**/*.lock
+            !**/gc.properties
+      - &bootstrap-gradle
+        name: Resolve Gradle plugins on a cache miss
+        if: steps.gradle.outputs.cache-hit != 'true'
+        timeout-minutes: 15
+        env:
+          MATCHED_KEY: ${{ steps.gradle.outputs.cache-matched-key }}
+        run: |
+          set -euo pipefail
+          test -z "$MATCHED_KEY"
+          python3 scripts/feature/gradle_bootstrap.py
+      - name: Compute Feature Robolectric SDK key
+        id: robo-key
+        run: |
+          set -euo pipefail
+          digest=$(python3 scripts/feature/robolectric_cache.py key)
+          [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
+          echo "key=sumire-feature-robo-v1-$RUNNER_OS-$RUNNER_ARCH-$digest" >> "$GITHUB_OUTPUT"
+      - name: Restore Feature Robolectric SDK artifacts
+        id: robo
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with: &robo-cache
+          key: ${{ steps.robo-key.outputs.key }}
+          path: ~/.m2/repository/org/robolectric/android-all-instrumented
+      - name: Verify and prepare Robolectric SDKs
+        id: sdk
+        env:
+          MATCHED_KEY: ${{ steps.robo.outputs.cache-matched-key }}
+          EXPECTED_KEY: ${{ steps.robo-key.outputs.key }}
+        run: |
+          set -euo pipefail
+          [[ -z "$MATCHED_KEY" || "$MATCHED_KEY" == "$EXPECTED_KEY" ]]
+          python3 scripts/feature/robolectric_cache.py prepare
+      - name: Unit and integration regression tests
+        env:
+          JAVA_TOOL_OPTIONS: ${{ steps.sdk.outputs.java_options }}
+        run: python3 scripts/feature/run_tests.py
       - name: Build unsigned Full Standard Feature
         run: |
           bash ./gradlew :app:assembleFullStandardFeature -PfeatureVersionCode="$FEATURE_VERSION_CODE" -PfeatureBuildTag="$FEATURE_BUILD_TAG" --no-daemon --console=plain --max-workers=2
@@ -78,7 +136,28 @@ jobs:
             feature-apk-inspection.txt
           retention-days: 30
 
+      # Only an owner-dispatched verify branch may publish after all JVM
+      # suites and the unsigned APK inspection and upload have succeeded.
+      - name: Recheck SDKs before publishing Feature dependencies
+        id: publish
+        if: >-
+          success() && github.event_name == 'workflow_dispatch' &&
+          github.repository == 'kkrix3/JapaneseKeyboard' &&
+          startsWith(github.ref, 'refs/heads/verify/') &&
+          github.workflow_ref == format('kkrix3/JapaneseKeyboard/.github/workflows/feature-ci.yml@{0}', github.ref) &&
+          github.actor == 'kkrix3' && github.triggering_actor == 'kkrix3'
+        run: python3 scripts/feature/robolectric_cache.py verify
+      - name: Save Feature Gradle distribution and dependency modules
+        if: steps.publish.outcome == 'success' && steps.gradle.outputs.cache-hit != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with: *gradle-cache
+      - name: Save verified Feature Robolectric SDK artifacts
+        if: steps.publish.outcome == 'success' && steps.robo.outputs.cache-hit != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with: *robo-cache
+
   device:
+    cache-mode: read
     if: github.repository == 'kkrix3/JapaneseKeyboard'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -103,6 +182,9 @@ jobs:
         run: |
           echo "NAZUNA_MODEL_CACHE_DIR=$RUNNER_TEMP/nazuna-model-cache" >> "$GITHUB_ENV"
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0" "build-tools;36.0.0" "ndk;29.0.14206865" "cmake;3.22.1"
+      - *gradle-key
+      - *restore-gradle
+      - *bootstrap-gradle
       - name: Build IME and test APKs before starting the emulator
         run: python3 scripts/feature/run_device_tests.py --assemble-only
       - name: Enable KVM
