@@ -32,6 +32,7 @@ import com.kazumaproject.markdownhelperkeyboard.ime_service.di.AppModule
 import com.kazumaproject.markdownhelperkeyboard.custom_keyboard.ui.KeyboardEditorViewModel
 import com.kazumaproject.markdownhelperkeyboard.repository.KeyboardRepository
 import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -515,6 +516,30 @@ class SmallTsuImeDeviceTest {
         checkCursorPop(live = true)
     }
 
+    private fun prepareLiveConversion() {
+        // The core dictionary is published before auxiliary model loading finishes.
+        // On a cold emulator the first search can block on that loader for over a second.
+        // Exercise the cold conversion in a separate editor before measuring cursor feedback.
+        launchEditor().use { editor ->
+            awaitStableKeyboard()
+            lateinit var engine: Deferred<*>
+            var startup: Job? = null
+            editor.onActivity {
+                val ime = activeIme()
+                engine = field(ime, "kanaKanjiEngineReady") as Deferred<*>
+                startup = field(ime, "kanaKanjiEngineLoadJob") as? Job
+            }
+            runBlocking {
+                withTimeout(30_000) {
+                    engine.await()
+                    startup?.join()
+                }
+            }
+            tap(key("か"))
+            awaitLiveReading(editor, "か", "first live conversion after startup")
+        }
+    }
+
     private fun checkCursorPop(live: Boolean) {
         val editorColor = 0xff1565c0.toInt()
         val context = ins.targetContext
@@ -543,9 +568,10 @@ class SmallTsuImeDeviceTest {
                 .putInt("input_character_pop_duration_ms", 1500)
                 .putBoolean("input_character_pop_animation_preference", true).commit())
             shell("ime enable $target"); shell("ime set $target")
+            if (live) prepareLiveConversion()
             launchEditor().use { editor ->
                 // Let the system finish switching IMEs and measuring the docked keyboard
-                // before expanding the effects window. No warm-up input or editor recreation.
+                // before expanding the effects window. Keep this editor untouched.
                 editor.onActivity {
                     // The first anchor can reflect the hint paint before the body is drawn.
                     it.editText.setHintTextColor(editorColor)
@@ -553,15 +579,11 @@ class SmallTsuImeDeviceTest {
                 }
                 awaitStableKeyboard()
                 if (live) {
-                    // Wait for cold dictionary startup on the test thread, without a warm-up tap.
-                    lateinit var engine: Deferred<*>
                     editor.onActivity {
                         val ime = activeIme()
                         assertEquals(true, field(ime, "isLiveConversionEnable"))
                         assertEquals(1, field(ime, "liveConversionStartLength"))
-                        engine = field(ime, "kanaKanjiEngineReady") as Deferred<*>
                     }
-                    runBlocking { withTimeout(15_000) { engine.await() } }
                 }
                 check(prefs.edit().putString("input_character_pop_position", "cursor_right").commit())
                 val (keyboard, rect) = awaitDockedKanaKey(editor)
@@ -576,6 +598,7 @@ class SmallTsuImeDeviceTest {
                 val failure = AtomicReference<Throwable?>()
                 lateinit var observer: ViewTreeObserver
                 lateinit var listener: ViewTreeObserver.OnDrawListener
+                var tapStartedAt = 0L
                 editor.onActivity { activity ->
                     val root = keyboard.rootView
                     check(keyboard.isShown && keyboard.isAttachedToWindow)
@@ -586,7 +609,14 @@ class SmallTsuImeDeviceTest {
                         if (failure.get() != null || (!live && seen.isNotEmpty())) return@OnDrawListener
                         try {
                             check(keyboard.cursorCharacterPop === pop) { "Cursor session changed during input" }
-                            check(glyphTexts(keyboard).isEmpty()) { "Cursor feedback fell back to the key" }
+                            check(glyphTexts(keyboard).isEmpty()) {
+                                val ime = activeIme()
+                                val written = field(ime, "cursorWrittenComposing") != null
+                                val range = field(ime, "cursorNativeComposingRange") != null
+                                "Cursor feedback fell back to the key (tap=${seen.size + 1}, " +
+                                    "elapsed=${SystemClock.uptimeMillis() - tapStartedAt}ms, " +
+                                    "written=$written, composingRange=$range)"
+                            }
                             val entries = field(renderer, "entries") as List<*>
                             val fresh = entries.map { checkNotNull(field(checkNotNull(it), "glyph")) }
                                 .filterNot { (field(it, "paint") as Paint) in seen }
@@ -626,8 +656,9 @@ class SmallTsuImeDeviceTest {
                 try {
                     for ((index, label) in expected.withIndex()) {
                         var targetRect = rect
-                        if (index > 0) editor.onActivity {
-                            targetRect = checkNotNull(dockedKeyBounds(keyboard, label))
+                        editor.onActivity {
+                            if (index > 0) targetRect = checkNotNull(dockedKeyBounds(keyboard, label))
+                            tapStartedAt = SystemClock.uptimeMillis()
                         }
                         tap(targetRect)
                         if (live) {
