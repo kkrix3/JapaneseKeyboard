@@ -2,6 +2,7 @@ package com.kazumaproject.markdownhelperkeyboard
 
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.content.ContextWrapper
+import android.graphics.Paint
 import android.graphics.Rect
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
@@ -10,7 +11,9 @@ import android.os.Looper
 import android.view.InputDevice
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewTreeObserver
 import android.view.inputmethod.BaseInputConnection
+import android.view.inputmethod.InputMethodManager
 import android.view.inspector.WindowInspector
 import android.view.MotionEvent
 import androidx.preference.PreferenceManager
@@ -18,19 +21,26 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
 import androidx.test.runner.lifecycle.Stage
+import com.kazumaproject.custom_keyboard.data.KeyData
 import com.kazumaproject.custom_keyboard.haptics.CustomHapticPreferences
 import com.kazumaproject.custom_keyboard.layout.KeyboardDefaultLayouts
+import com.kazumaproject.custom_keyboard.view.AutoSizeButton
 import com.kazumaproject.custom_keyboard.view.FlickKeyboardView
 import com.kazumaproject.tenkey.TenKey
 import com.kazumaproject.markdownhelperkeyboard.ime_service.IMEService
 import com.kazumaproject.markdownhelperkeyboard.ime_service.di.AppModule
 import com.kazumaproject.markdownhelperkeyboard.custom_keyboard.ui.KeyboardEditorViewModel
 import com.kazumaproject.markdownhelperkeyboard.repository.KeyboardRepository
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
+import org.junit.FixMethodOrder
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.junit.runners.MethodSorters
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
@@ -41,6 +51,9 @@ import java.util.concurrent.atomic.AtomicReference
  * and -Pandroid.testInstrumentationRunnerArguments.class=com.kazumaproject.markdownhelperkeyboard.SmallTsuImeDeviceTest.
  */
 @RunWith(AndroidJUnit4::class)
+// Run the general IME/input checks before timing-sensitive effect checks on a booting
+// emulator. Each case still creates its own editor and sets its own preferences.
+@FixMethodOrder(MethodSorters.NAME_ASCENDING)
 class SmallTsuImeDeviceTest {
     private val ins = InstrumentationRegistry.getInstrumentation()
     private val automation get() = ins.uiAutomation
@@ -187,14 +200,19 @@ class SmallTsuImeDeviceTest {
         // Match upstream's SumireInputLifecycleDeviceTest: ActivityScenario's
         // global waitForIdleSync can stall while the real IME keeps rendering.
         shell("am start -n ${ins.targetContext.packageName}/${FastInputHostActivity::class.java.name}")
+        return EditorSession(awaitResumedEditor())
+    }
+
+    private fun awaitResumedEditor(): FastInputHostActivity {
         val deadline = SystemClock.uptimeMillis() + 15000
         while (SystemClock.uptimeMillis() < deadline) {
             var host: FastInputHostActivity? = null
             ins.runOnMainSync {
                 host = ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED)
-                    .filterIsInstance<FastInputHostActivity>().firstOrNull { !it.isFinishing && !it.isDestroyed }
+                    .filterIsInstance<FastInputHostActivity>()
+                    .firstOrNull { !it.isFinishing && !it.isDestroyed }
             }
-            host?.let { return EditorSession(it) }
+            host?.let { return it }
             SystemClock.sleep(50)
         }
         error("Editor did not resume")
@@ -320,34 +338,109 @@ class SmallTsuImeDeviceTest {
         SystemClock.sleep(250)
     }
 
+    private fun checkTestbench(packageName: String) {
+        check(packageName.endsWith(".feature.testbench") || packageName.endsWith(".preview.testbench")) {
+            "Use isolated disposable emulator testbench"
+        }
+    }
+
+    private fun flickView(root: View): FlickKeyboardView? {
+        if (!root.isShown) return null
+        if (root is FlickKeyboardView) return root
+        if (root is ViewGroup) for (i in 0 until root.childCount) {
+            flickView(root.getChildAt(i))?.let { return it }
+        }
+        return null
+    }
+
+    // The expanded IME window can return disconnected accessibility nodes. Read the
+    // actual visible key bounds in the test process and inject both taps through the OS.
+    private fun dockedKeyBounds(keyboard: FlickKeyboardView, label: String): Rect? {
+        // Match the layout's kana key, independently of guide labels and mode buttons.
+        val keys = field(keyboard, "keyInfos") as List<*>
+        return keys.asSequence().filterNotNull().mapNotNull { info ->
+            val data = field(info, "keyData") as KeyData
+            if (data.isSpecialKey || data.label != label) return@mapNotNull null
+            val key = field(info, "view") as? AutoSizeButton ?: return@mapNotNull null
+            if (!key.isShown || !key.isEnabled || !key.isLaidOut) return@mapNotNull null
+            val bounds = Rect()
+            if (!key.getGlobalVisibleRect(bounds) || bounds.isEmpty) return@mapNotNull null
+            val origin = IntArray(2).also(key.rootView::getLocationOnScreen)
+            bounds.offset(origin[0], origin[1])
+            bounds
+        }.singleOrNull()
+    }
+
+    private fun awaitDockedKanaKey(editor: EditorSession): Pair<FlickKeyboardView, Rect> {
+        val start = SystemClock.uptimeMillis()
+        val deadline = start + 15_000
+        var reconnected = false
+        var connected = false
+        var cursorReady = false
+        var layoutReady = false
+        var previous: Pair<FlickKeyboardView, Rect>? = null
+        var unchanged = 0
+        while (SystemClock.uptimeMillis() < deadline) {
+            var sample: Pair<FlickKeyboardView, Rect>? = null
+            editor.onActivity { host ->
+                val edit = host.editText
+                val manager = host.getSystemService(InputMethodManager::class.java)
+                connected = edit.isShown && edit.hasWindowFocus() && edit.hasFocus() &&
+                    manager.isActive(edit) && manager.isAcceptingText
+                cursorReady = false
+                layoutReady = false
+                if (!connected) return@onActivity
+                sample = WindowInspector.getGlobalWindowViews().asSequence()
+                    .filter { it.isAttachedToWindow && it.windowVisibility == View.VISIBLE }
+                    .mapNotNull { it.findViewById<FlickKeyboardView>(R.id.custom_layout_default) }
+                    .filter { it.isShown && it.cursorCharacterPop != null }
+                    .mapNotNull { keyboard ->
+                        cursorReady = true
+                        layoutReady = keyboard.width > 0 && keyboard.height > 0 && keyboard.childCount > 0
+                        dockedKeyBounds(keyboard, "あ")?.let { keyboard to it }
+                    }.singleOrNull()
+            }
+            val current = sample
+            unchanged = if (current != null && current == previous) unchanged + 1 else 0
+            if (current != null && unchanged >= 3) return current
+            // A late restartInput during IME selection can invalidate the cursor subscription.
+            // Reconnect the same focused, untouched editor without tearing down its window.
+            if (current == null && !reconnected && SystemClock.uptimeMillis() - start >= 5000) {
+                editor.onActivity { host ->
+                    if (host.editText.hasWindowFocus()) {
+                        host.restartEditorInput(clearText = false)
+                        reconnected = true
+                    }
+                }
+            }
+            previous = current
+            SystemClock.sleep(100)
+        }
+        error("No stable, visible あ key (editorConnected=$connected, cursorReady=$cursorReady, " +
+            "layoutReady=$layoutReady, reconnected=$reconnected, keyVisible=${previous != null}, stableSamples=$unchanged)")
+    }
+
+    // Inspect synchronously with the real input dispatch; waiting for UI idle could consume
+    // the entire 280 ms animation and make a correct implementation look inactive.
+    private fun glyphTexts(view: FlickKeyboardView): List<String> {
+        val effect = FlickKeyboardView::class.java.getDeclaredField("inputCharacterPop")
+            .apply { isAccessible = true }.get(view) ?: return emptyList()
+        val entries = effect.javaClass.getDeclaredField("entries").apply { isAccessible = true }
+            .get(effect) as List<*>
+        return entries.map { entry ->
+            val glyph = entry!!.javaClass.getDeclaredField("glyph").apply { isAccessible = true }.get(entry)
+            glyph.javaClass.getDeclaredField("text").apply { isAccessible = true }.get(glyph) as String
+        }
+    }
+
     @Test fun realIme_characterPopFollowsAcceptanceAndDoesNotBlockNextInput() {
         val context = ins.targetContext
-        check(context.packageName.endsWith(".preview.testbench"))
+        checkTestbench(context.packageName)
         val target = "${context.packageName}/com.kazumaproject.markdownhelperkeyboard.ime_service.IMEService"
         val oldIme = shell("settings get secure default_input_method").trim()
         val prefs = PreferenceManager.getDefaultSharedPreferences(context)
         automation.serviceInfo = automation.serviceInfo.apply {
             flags = flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
-        }
-        fun flickView(root: View): FlickKeyboardView? {
-            if (!root.isShown) return null
-            if (root is FlickKeyboardView) return root
-            if (root is ViewGroup) for (i in 0 until root.childCount) {
-                flickView(root.getChildAt(i))?.let { return it }
-            }
-            return null
-        }
-        // Inspect synchronously with the real input dispatch; waiting for UI idle could consume
-        // the entire 280 ms animation and make a correct implementation look inactive.
-        fun glyphTexts(view: FlickKeyboardView): List<String> {
-            val effect = FlickKeyboardView::class.java.getDeclaredField("inputCharacterPop")
-                .apply { isAccessible = true }.get(view) ?: return emptyList()
-            val entries = effect.javaClass.getDeclaredField("entries").apply { isAccessible = true }
-                .get(effect) as List<*>
-            return entries.map { entry ->
-                val glyph = entry!!.javaClass.getDeclaredField("glyph").apply { isAccessible = true }.get(entry)
-                glyph.javaClass.getDeclaredField("text").apply { isAccessible = true }.get(glyph) as String
-            }
         }
         try {
             check(prefs.edit()
@@ -360,6 +453,7 @@ class SmallTsuImeDeviceTest {
                 .putBoolean("flick_editor_preview_preference", false)
                 .putBoolean("live_conversion_preference", false)
                 .putBoolean("double_tap_small_tsu_enabled", false)
+                .putString("input_character_pop_position", "key")
                 .putBoolean("input_character_pop_animation_preference", true).commit())
             shell("ime enable $target"); shell("ime set $target")
             launchEditor().use { editor ->
@@ -419,9 +513,216 @@ class SmallTsuImeDeviceTest {
         }
     }
 
+    @Test fun realIme_cursorPopAppearsInsideEditorOnFirstInput() {
+        checkCursorPop(live = false)
+    }
+
+    @Test fun realIme_liveCursorPopDrawsEachTappedKanaOnceBesideTheCaret() {
+        checkCursorPop(live = true)
+    }
+
+    private fun prepareLiveConversion() {
+        // The core dictionary is published before auxiliary model loading finishes.
+        // On a cold emulator the first search can block on that loader for over a second.
+        // Exercise the cold conversion in a separate editor before measuring cursor feedback.
+        launchEditor().use { editor ->
+            awaitStableKeyboard()
+            lateinit var engine: Deferred<*>
+            var startup: Job? = null
+            editor.onActivity {
+                val ime = activeIme()
+                engine = field(ime, "kanaKanjiEngineReady") as Deferred<*>
+                startup = field(ime, "kanaKanjiEngineLoadJob") as? Job
+            }
+            runBlocking {
+                withTimeout(30_000) {
+                    engine.await()
+                    startup?.join()
+                }
+            }
+            tap(key("あ"))
+            awaitLiveReading(editor, "あ", "first live conversion after startup")
+            tap(key("さ"))
+            awaitLiveReading(editor, "あさ", "live conversion after startup")
+        }
+    }
+
+    private fun checkCursorPop(live: Boolean) {
+        val editorColor = 0xff1565c0.toInt()
+        val context = ins.targetContext
+        checkTestbench(context.packageName)
+        val target = "${context.packageName}/com.kazumaproject.markdownhelperkeyboard.ime_service.IMEService"
+        val oldIme = shell("settings get secure default_input_method").trim()
+        val prefs = PreferenceManager.getDefaultSharedPreferences(context)
+        automation.serviceInfo = automation.serviceInfo.apply {
+            flags = flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+        }
+        try {
+            check(prefs.edit()
+                .putString("keyboard_order_preference", "[\"SUMIRE\"]")
+                .putBoolean("save_last_used_keyboard", false)
+                .putBoolean("keyboard_floating_preference", false)
+                .putString("sumire_keyboard_style_preference", "sumire")
+                .putString("sumire_input_method_preference", "flick")
+                .putBoolean("flick_input_only_preference", true)
+                .putBoolean("flick_editor_preview_preference", false)
+                .putBoolean("live_conversion_preference", live)
+                .putInt("live_conversion_start_length_preference", 1)
+                .putBoolean("double_tap_small_tsu_enabled", false)
+                .putString("input_character_pop_position", "key")
+                .putString("input_character_pop_color_mode", "editor")
+                .putInt("input_character_pop_cursor_gap_dp", 8)
+                .putInt("input_character_pop_duration_ms", 1500)
+                .putBoolean("input_character_pop_animation_preference", true).commit())
+            shell("ime enable $target"); shell("ime set $target")
+            if (live) prepareLiveConversion()
+            fun exercise(editor: EditorSession): Long? {
+                // Let the system finish switching IMEs and measuring the docked keyboard
+                // before expanding the effects window. Keep this editor untouched.
+                editor.onActivity {
+                    // The first anchor can reflect the hint paint before the body is drawn.
+                    it.editText.setHintTextColor(editorColor)
+                    it.editText.setTextColor(editorColor)
+                }
+                awaitStableKeyboard()
+                if (live) {
+                    editor.onActivity {
+                        val ime = activeIme()
+                        assertEquals(true, field(ime, "isLiveConversionEnable"))
+                        assertEquals(1, field(ime, "liveConversionStartLength"))
+                    }
+                }
+                check(prefs.edit().putString("input_character_pop_position", "cursor_right").commit())
+                val (keyboard, rect) = awaitDockedKanaKey(editor)
+                assertEquals("", text(editor))
+                // Observe before injecting the tap. A slow layout can keep the test thread
+                // waiting until after the first animation has already finished.
+                val expected = if (live) listOf("あ", "さ") else listOf("あ")
+                val drawn = expected.map { CountDownLatch(1) }
+                // Every new animation gets its own Paint. Subsequent frames and position
+                // corrections keep the same instance, even if an entry is copied.
+                val seen = mutableSetOf<Paint>()
+                val failure = AtomicReference<Throwable?>()
+                val timeout = AtomicReference<Long?>()
+                lateinit var observer: ViewTreeObserver
+                lateinit var listener: ViewTreeObserver.OnDrawListener
+                editor.onActivity { activity ->
+                    val root = keyboard.rootView
+                    check(keyboard.isShown && keyboard.isAttachedToWindow)
+                    val pop = checkNotNull(keyboard.cursorCharacterPop) { "Cursor feedback was not active before input" }
+                    assertNull(field(pop, "lastTimeoutMs"))
+                    val renderer = checkNotNull(field(pop, "renderer"))
+                    observer = root.viewTreeObserver
+                    listener = ViewTreeObserver.OnDrawListener {
+                        if (failure.get() != null || (!live && seen.isNotEmpty())) return@OnDrawListener
+                        try {
+                            check(keyboard.cursorCharacterPop === pop) { "Cursor session changed during input" }
+                            val entries = field(renderer, "entries") as List<*>
+                            val fresh = entries.map { checkNotNull(field(checkNotNull(it), "glyph")) }
+                                .filterNot { (field(it, "paint") as Paint) in seen }
+                            val atKey = glyphTexts(keyboard)
+                            if (atKey.isNotEmpty()) {
+                                val waited = field(pop, "lastTimeoutMs") as? Long
+                                check(waited != null && waited >= (if (live) 300L else 120L)) {
+                                    "Cursor feedback fell back without reaching its deadline"
+                                }
+                                assertTrue("Replayed a timed-out glyph at the cursor", fresh.isEmpty())
+                                assertEquals(listOf(expected[seen.size]), atKey)
+                                timeout.set(waited)
+                                drawn[seen.size].countDown()
+                                return@OnDrawListener
+                            }
+                            if (fresh.isEmpty()) return@OnDrawListener
+                            assertNull("Late cursor notification replayed a timed-out glyph", timeout.get())
+                            check(seen.size < expected.size) { "A candidate update replayed a cursor animation" }
+                            val glyph = fresh.single()
+                            val paint = field(glyph, "paint") as Paint
+                            val host = field(renderer, "host") as View
+                            val origin = IntArray(2).also(host::getLocationOnScreen)
+                            val x = origin[0] + (field(glyph, "centerX") as Float).toInt()
+                            val y = origin[1] + (field(glyph, "centerY") as Float).toInt()
+                            val location = IntArray(2).also(activity.editText::getLocationOnScreen)
+                            val bounds = Rect(location[0], location[1], location[0] + activity.editText.width,
+                                location[1] + activity.editText.height)
+                            assertEquals(expected[seen.size], field(glyph, "text"))
+                            if (android.os.Build.VERSION.SDK_INT >= 34) {
+                                assertEquals("Cursor glyph must use the editor text color", editorColor, paint.color)
+                            }
+                            val edit = activity.editText
+                            val caretX = location[0] + edit.totalPaddingLeft - edit.scrollX +
+                                checkNotNull(edit.layout).getPrimaryHorizontal(edit.selectionEnd)
+                            assertTrue("Expected the animation to the right of the caret", x > caretX)
+                            val outline = field(glyph, "outline") as Paint
+                            assertEquals(Paint.Style.STROKE, outline.style)
+                            assertTrue(outline.strokeWidth > 0f && outline.alpha > 0)
+                            assertTrue("Glyph must appear inside the editor", bounds.contains(x, y))
+                            assertFalse("Glyph must not be on the key", rect.contains(x, y))
+                            seen.add(paint)
+                            drawn[seen.size - 1].countDown()
+                        } catch (t: Throwable) {
+                            failure.set(t)
+                            drawn.forEach { it.countDown() }
+                        }
+                    }
+                    observer.addOnDrawListener(listener)
+                }
+                try {
+                    for ((index, label) in expected.withIndex()) {
+                        var targetRect = rect
+                        if (index > 0) editor.onActivity {
+                            targetRect = checkNotNull(dockedKeyBounds(keyboard, label))
+                        }
+                        tap(targetRect)
+                        if (live) {
+                            awaitLiveReading(editor, expected.take(index + 1).joinToString(""), "live cursor feedback")
+                        } else {
+                            awaitLiveText(editor, "あ", "cursor feedback must preserve the first input")
+                        }
+                        assertTrue("No cursor animation for $label", drawn[index].await(2, TimeUnit.SECONDS))
+                        failure.get()?.let { throw it }
+                        timeout.get()?.let { waited ->
+                            SystemClock.sleep(600)
+                            failure.get()?.let { throw it }
+                            return waited
+                        }
+                    }
+                    if (live) {
+                        SystemClock.sleep(600)
+                        assertTrue("Late candidates must keep the reading", liveComposition(editor).matches("あさ"))
+                        failure.get()?.let { throw it }
+                    }
+                } finally {
+                    ins.runOnMainSync { if (observer.isAlive) observer.removeOnDrawListener(listener) }
+                }
+                if (!live) {
+                    tap(rect)
+                    awaitLiveText(editor, "ああ", "an active cursor animation must allow the next input")
+                }
+                return null
+            }
+            // A busy emulator can delay both layout and cursor IPC past the real deadline.
+            // Validate the fallback, then require a complete, uninterrupted cursor sequence
+            // in a fresh empty editor. Never retry a missing glyph or a failed assertion.
+            val timeouts = mutableListOf<Long>()
+            repeat(3) {
+                check(prefs.edit().putString("input_character_pop_position", "key").commit())
+                val waited = launchEditor().use { editor -> exercise(editor) } ?: return
+                timeouts.add(waited)
+                android.util.Log.i("SmallTsuTest", "Cursor position timed out after ${waited}ms, live=$live")
+            }
+            fail("No complete cursor sequence in three editors, live=$live, waits (ms)=$timeouts")
+        } finally {
+            prefs.edit().putBoolean("input_character_pop_animation_preference", false)
+                .putBoolean("live_conversion_preference", false).remove("live_conversion_start_length_preference")
+                .remove("input_character_pop_color_mode").remove("input_character_pop_cursor_gap_dp")
+                .remove("input_character_pop_position").remove("input_character_pop_duration_ms").commit()
+            if (oldIme.isNotEmpty() && oldIme != "null") shell("ime set $oldIme")
+        }
+    }
+
     @Test fun realIme_stageModesKeepInputAndSmallTsuWithIndependentRouting() {
         val context = ins.targetContext
-        check(context.packageName.endsWith(".preview.testbench"))
+        checkTestbench(context.packageName)
         val target = "${context.packageName}/com.kazumaproject.markdownhelperkeyboard.ime_service.IMEService"
         val oldIme = shell("settings get secure default_input_method").trim()
         val prefs = PreferenceManager.getDefaultSharedPreferences(context)
@@ -478,7 +779,7 @@ class SmallTsuImeDeviceTest {
 
     @Test fun realImeAndEditor_doubleTapAcrossKanaSurfaces() = runBlocking {
         val context=ins.targetContext
-        check(context.packageName.endsWith(".feature.testbench") || context.packageName.endsWith(".preview.testbench")) { "Use isolated disposable emulator testbench" }
+        checkTestbench(context.packageName)
         val target="${context.packageName}/com.kazumaproject.markdownhelperkeyboard.ime_service.IMEService"
         val oldIme=shell("settings get secure default_input_method").trim()
         val prefs=PreferenceManager.getDefaultSharedPreferences(context)

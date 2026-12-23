@@ -331,8 +331,11 @@ internal class FeverInputFrameLayout(context: Context, internal val controller: 
 /** Android's inputArea is WRAP_CONTENT even inside a tall IME window. Fill its AT_MOST
  * budget for effects, while the original input container keeps its own measured height. */
 internal class FeverWindowFrameLayout(context: Context, private val controller: FeverController) : android.widget.FrameLayout(context) {
+    var cursorEffectActive = false
+
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        val height = if (controller.wantsFullScreen && MeasureSpec.getMode(heightMeasureSpec) != MeasureSpec.UNSPECIFIED)
+        val height = if ((controller.wantsFullScreen || cursorEffectActive) &&
+            MeasureSpec.getMode(heightMeasureSpec) != MeasureSpec.UNSPECIFIED)
             MeasureSpec.makeMeasureSpec(MeasureSpec.getSize(heightMeasureSpec), MeasureSpec.EXACTLY)
         else heightMeasureSpec
         super.onMeasure(widthMeasureSpec, height)
