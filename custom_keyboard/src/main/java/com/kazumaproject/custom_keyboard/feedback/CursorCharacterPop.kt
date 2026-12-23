@@ -263,7 +263,19 @@ class CursorCharacterPop(
                 entry.expiresAt = minOf(until, entry.submittedAt + MAX_WAIT_MS)
             }
         }
-        while (pending.isNotEmpty() && pending.first.expiresAt <= now) pending.removeFirst().atKey()
+        while (pending.isNotEmpty() && pending.first.expiresAt <= now) {
+            val entry = pending.first
+            // The live search and the editor's next layout are separate waits. Only
+            // a confirmed write for the latest action can use the extra layout budget.
+            // Anchor it to the original deadline so repeated notifications cannot renew it.
+            val layoutDeadline = entry.deadline + WAIT_MS
+            if (entry === pending.last && entry.revision != null && now < layoutDeadline &&
+                liveComposition(entry.revision) != null) {
+                entry.expiresAt = layoutDeadline
+                break
+            }
+            pending.removeFirst().atKey()
+        }
     }
 
     private fun scheduleTimeout() {

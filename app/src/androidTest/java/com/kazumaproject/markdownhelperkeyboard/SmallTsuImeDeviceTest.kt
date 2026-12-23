@@ -37,8 +37,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
+import org.junit.FixMethodOrder
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.junit.runners.MethodSorters
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
@@ -49,6 +51,9 @@ import java.util.concurrent.atomic.AtomicReference
  * and -Pandroid.testInstrumentationRunnerArguments.class=com.kazumaproject.markdownhelperkeyboard.SmallTsuImeDeviceTest.
  */
 @RunWith(AndroidJUnit4::class)
+// Run the general IME/input checks before timing-sensitive effect checks on a booting
+// emulator. Each case still creates its own editor and sets its own preferences.
+@FixMethodOrder(MethodSorters.NAME_ASCENDING)
 class SmallTsuImeDeviceTest {
     private val ins = InstrumentationRegistry.getInstrumentation()
     private val automation get() = ins.uiAutomation
@@ -535,8 +540,10 @@ class SmallTsuImeDeviceTest {
                     startup?.join()
                 }
             }
-            tap(key("か"))
-            awaitLiveReading(editor, "か", "first live conversion after startup")
+            tap(key("あ"))
+            awaitLiveReading(editor, "あ", "first live conversion after startup")
+            tap(key("さ"))
+            awaitLiveReading(editor, "あさ", "live conversion after startup")
         }
     }
 
@@ -613,9 +620,13 @@ class SmallTsuImeDeviceTest {
                                 val ime = activeIme()
                                 val written = field(ime, "cursorWrittenComposing") != null
                                 val range = field(ime, "cursorNativeComposingRange") != null
+                                val tracker = checkNotNull(field(ime, "physicalKeyboardPopupPositions"))
+                                val anchor = field(tracker, "candidateAnchor") != null
+                                val revision = (field(pop, "liveRevision") as Function0<*>).invoke()
+                                val current = revision != null && revision == field(ime, "cursorPopWrittenRevision")
                                 "Cursor feedback fell back to the key (tap=${seen.size + 1}, " +
                                     "elapsed=${SystemClock.uptimeMillis() - tapStartedAt}ms, " +
-                                    "written=$written, composingRange=$range)"
+                                    "written=$written, composingRange=$range, marker=$anchor, currentWrite=$current)"
                             }
                             val entries = field(renderer, "entries") as List<*>
                             val fresh = entries.map { checkNotNull(field(checkNotNull(it), "glyph")) }
