@@ -49,6 +49,10 @@ class CursorCharacterPop(
 
     private val renderer = InputCharacterPop(host).apply { enabled = true }
     internal val activeGlyphs get() = renderer.activeGlyphs
+    // Session-local duration only. Lets device tests distinguish a real timeout
+    // from rejecting an available position or losing the subscription.
+    internal var lastTimeoutMs: Long? = null
+        private set
     private val handler = Handler(Looper.getMainLooper())
     private val pending = ArrayDeque<Pending>()
     private val expire = Runnable {
@@ -274,6 +278,7 @@ class CursorCharacterPop(
                 entry.expiresAt = layoutDeadline
                 break
             }
+            lastTimeoutMs = now - entry.submittedAt
             pending.removeFirst().atKey()
         }
     }
