@@ -16,12 +16,12 @@ import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.InputMethodManager
 import android.view.inspector.WindowInspector
 import android.view.MotionEvent
-import androidx.core.view.children
 import androidx.preference.PreferenceManager
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
 import androidx.test.runner.lifecycle.Stage
+import com.kazumaproject.custom_keyboard.data.KeyData
 import com.kazumaproject.custom_keyboard.haptics.CustomHapticPreferences
 import com.kazumaproject.custom_keyboard.layout.KeyboardDefaultLayouts
 import com.kazumaproject.custom_keyboard.view.AutoSizeButton
@@ -354,15 +354,19 @@ class SmallTsuImeDeviceTest {
     // The expanded IME window can return disconnected accessibility nodes. Read the
     // actual visible key bounds in the test process and inject both taps through the OS.
     private fun dockedKeyBounds(keyboard: FlickKeyboardView, label: String): Rect? {
-        val key = keyboard.children.filterIsInstance<AutoSizeButton>().singleOrNull {
-            it.isShown && it.isEnabled &&
-                (it.text.toString().substringBefore('\n').trim() == label || it.contentDescription == label)
-        } ?: return null
-        val bounds = Rect()
-        if (!key.getGlobalVisibleRect(bounds) || bounds.isEmpty) return null
-        val origin = IntArray(2).also(key.rootView::getLocationOnScreen)
-        bounds.offset(origin[0], origin[1])
-        return bounds
+        // Match the layout's kana key, independently of guide labels and mode buttons.
+        val keys = field(keyboard, "keyInfos") as List<*>
+        return keys.asSequence().filterNotNull().mapNotNull { info ->
+            val data = field(info, "keyData") as KeyData
+            if (data.isSpecialKey || data.label != label) return@mapNotNull null
+            val key = field(info, "view") as? AutoSizeButton ?: return@mapNotNull null
+            if (!key.isShown || !key.isEnabled || !key.isLaidOut) return@mapNotNull null
+            val bounds = Rect()
+            if (!key.getGlobalVisibleRect(bounds) || bounds.isEmpty) return@mapNotNull null
+            val origin = IntArray(2).also(key.rootView::getLocationOnScreen)
+            bounds.offset(origin[0], origin[1])
+            bounds
+        }.singleOrNull()
     }
 
     private fun awaitDockedKanaKey(editor: EditorSession, editorColor: Int): Pair<FlickKeyboardView, Rect> {
@@ -377,6 +381,7 @@ class SmallTsuImeDeviceTest {
         var reconnected = false
         var connected = false
         var cursorReady = false
+        var layoutReady = false
         var previous: Pair<FlickKeyboardView, Rect>? = null
         var unchanged = 0
         while (SystemClock.uptimeMillis() < deadline) {
@@ -387,6 +392,7 @@ class SmallTsuImeDeviceTest {
                 connected = edit.isShown && edit.hasWindowFocus() && edit.hasFocus() &&
                     manager.isActive(edit) && manager.isAcceptingText
                 cursorReady = false
+                layoutReady = false
                 if (!connected) return@onActivity
                 sample = WindowInspector.getGlobalWindowViews().asSequence()
                     .filter { it.isAttachedToWindow && it.windowVisibility == View.VISIBLE }
@@ -394,15 +400,17 @@ class SmallTsuImeDeviceTest {
                     .filter { it.isShown && it.cursorCharacterPop != null }
                     .mapNotNull { keyboard ->
                         cursorReady = true
+                        layoutReady = keyboard.width > 0 && keyboard.height > 0 && keyboard.childCount > 0
                         dockedKeyBounds(keyboard, "あ")?.let { keyboard to it }
                     }.singleOrNull()
             }
             val current = sample
             unchanged = if (current != null && current == previous) unchanged + 1 else 0
             if (current != null && unchanged >= 3) return current
-            // During an IME switch, restartInput can still address an inactive connection.
-            // Give the untouched test editor one fresh window before injecting any gesture.
-            if (!cursorReady && !reconnected && SystemClock.uptimeMillis() - start >= 4000) {
+            // On cold startup a connected IME can report a shown keyboard before it
+            // exposes a visible key. Recreate only the untouched editor, once, and
+            // require fresh stable samples before the very first injected gesture.
+            if (current == null && !reconnected && SystemClock.uptimeMillis() - start >= 4000) {
                 editor.recreate()
                 setEditorColors()
                 reconnected = true
@@ -410,7 +418,8 @@ class SmallTsuImeDeviceTest {
             previous = current
             SystemClock.sleep(100)
         }
-        error("No stable, visible あ key (editorConnected=$connected, cursorReady=$cursorReady)")
+        error("No stable, visible あ key (editorConnected=$connected, cursorReady=$cursorReady, " +
+            "layoutReady=$layoutReady, recreated=$reconnected, keyVisible=${previous != null}, stableSamples=$unchanged)")
     }
 
     // Inspect synchronously with the real input dispatch; waiting for UI idle could consume
