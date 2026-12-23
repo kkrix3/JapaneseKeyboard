@@ -123,7 +123,12 @@ To verify a PR's APK before merging, run **Sumire Full Preview CI** on that bran
 The pinned comparison uses `f176a62a2294f211069155b51250b8f16fd94460`; Preview tests the
 event SHA (the merge commit for PRs). PR path selection is in `scripts/preview/pr_checks.py`.
 
-For a standalone Feature APK, manually dispatch **Sumire Full Feature CI** on its prepared
+For standalone Feature APKs, use the [Feature preparation guide](../feature/README.md).
+Run `scripts/prepare_feature.py` from this branch to select the pinned build for a
+dev-based or Preview-based feature. The two builds use the same cache and provenance
+checks. Keep the Feature build changes on the verification branch.
+
+For a manual run, dispatch **Sumire Full Feature CI** on its prepared
 `verify/**` branch. Leave `sign` off for verification or select it for an installable APK
 after the usual checks and `feature-signing` approval. The workflow at the selected ref
 controls its triggers. Existing verification branches keep their own workflow version.
