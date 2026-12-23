@@ -2733,6 +2733,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
     private var characterPopInputActive = false
     private var cursorCharacterPop: CursorCharacterPop? = null
     private var cursorPopEditor: InputConnection? = null
+    private var cursorPopWrittenRevision = -1L
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     private val cursorPopRequests = Dispatchers.IO.limitedParallelism(1)
     private var keyboardSkinId = KeyboardSkinId.DEFAULT
@@ -8555,6 +8556,29 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
     private fun canShowCharacterPop() = characterPopInputActive && isInputViewActive &&
         !currentInputType.isPassword() && !getCurrentInputTypeForIME2(currentInputEditorInfo).isPassword()
 
+    private fun livePopRevision(): Long? {
+        if (isLiveConversionEnable != true || currentInputBehavior != ResolvedInputBehavior.COMPOSING_TEXT ||
+            currentInputModeForSession != InputMode.ModeJapanese || isHenkan.get()) return null
+        val reading = _inputString.snapshot()
+        return reading.revision.takeIf { shouldStartLiveConversion(reading.reading) }
+    }
+
+    private fun livePopComposition(revision: Long): CursorCharacterPop.LiveComposition? {
+        if (cursorPopWrittenRevision != revision || cursorPopEditor !== currentInputConnection ||
+            composingTextArbiter.isPreviewVisible() || isHenkan.get() || !canShowCharacterPop()) return null
+        val reading = _inputString.snapshot()
+        if (reading.revision != revision || !shouldStartLiveConversion(reading.reading)) return null
+        val written = cursorWrittenComposing ?: return null
+        val display = liveConversionDisplay?.takeIf { it.reading == reading.reading }?.text
+        val prefix = display ?: reading.reading
+        val tail = stringInTail.get()
+        // A candidate can be ready before the preview releases the actual input connection.
+        // Only a successful write of this reading (or its raw fallback) owns the caret.
+        if (written.caretOffset != prefix.length || written.text.length != prefix.length + tail.length ||
+            !written.text.startsWith(prefix) || !written.text.endsWith(tail)) return null
+        return CursorCharacterPop.LiveComposition(written.start, written.text, written.caretOffset, display != null)
+    }
+
     private fun refreshCharacterPop() {
         if (!characterPopInputActive) return
         val enabled = appPreference.input_character_pop_animation_preference && canShowCharacterPop()
@@ -8568,7 +8592,9 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             closeCursorPop()
             val decor = window.window?.decorView
             if (editor != null && decor != null) {
-                val pop = CursorCharacterPop(decor) { minOf(cursorNativeSelectionStart, cursorNativeSelectionEnd) }
+                val pop = CursorCharacterPop(decor, ::livePopRevision, ::livePopComposition) {
+                    minOf(cursorNativeSelectionStart, cursorNativeSelectionEnd)
+                }
                 cursorCharacterPop = pop
                 cursorPopEditor = editor
                 // Some editors block this IPC. Subscribe once per session, outside the typing path.
@@ -8597,6 +8623,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
     }
 
     private fun closeCursorPop() {
+        cursorPopWrittenRevision = -1L
         val subscribed = cursorCharacterPop != null
         cursorCharacterPop?.close()
         cursorCharacterPop = null
@@ -36457,6 +36484,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
 
         if (boundaryCaret != null) editor.beginBatchEdit()
         try {
+            val readingRevision = _inputString.revision
             if (!editor.setComposingText(text, cursorPosition)) {
                 invalidateSmallTsu()
                 return false
@@ -36467,6 +36495,7 @@ class IMEService : InputMethodService(), LifecycleOwner, InputConnection,
             } else requestedOffset
             cursorWrittenComposing = visible.takeIf { it.isNotEmpty() }
                 ?.let { CursorComposingExpectation(start, it, caretOffset) }
+            cursorPopWrittenRevision = readingRevision
             if (caretOffset == requestedOffset) smallTsuSelection.wrote(visible.length, cursorPosition)
             else invalidateSmallTsu()
             if (visible.isNotEmpty()) {
