@@ -436,6 +436,40 @@ class CursorCharacterPopTest {
         assertEquals(listOf("ひ"), cursor.activeGlyphs.map { it.text })
     }
 
+    @Test fun writtenLiveCandidateCanWaitForTheNextEditorLayout() = harness { key, cursor ->
+        liveRevision = 1
+        accept(key, cursor, "う")()
+        idle(275)
+        write("今日")
+        idle(95)
+        assertEquals(0, key.activeCount)
+        cursor.update(anchor(2).setComposingText(0, "今日").build(), marker)
+        idle(60)
+        assertEquals("う", cursor.activeGlyphs.single().text)
+        assertEquals(0, key.activeCount)
+    }
+
+    @Test fun staleWriteGetsNoExtraWaitAndMismatchedAnchorsCannotRenewIt() = harness { key, cursor ->
+        key.settings = key.settings.copy(durationMs = 1000)
+        liveRevision = 1
+        write("木")
+        liveRevision = 2
+        accept(key, cursor, "の")()
+        idle(301)
+        assertEquals(listOf("の"), key.activeGlyphs.map { it.text })
+        liveRevision = 3
+        accept(key, cursor, "う")()
+        write("昨日")
+        idle(310)
+        cursor.update(anchor(1).setComposingText(0, "木").build(), marker)
+        idle(100)
+        assertEquals(1, key.activeCount)
+        idle(11)
+        cursor.update(anchor(2).setComposingText(0, "昨日").build(), marker)
+        assertEquals(listOf("の", "う"), key.activeGlyphs.map { it.text })
+        assertTrue(cursor.activeGlyphs.isEmpty())
+    }
+
     @Test fun leavingLiveConversionPreservesOrdinaryChecksAndItsShortTimeout() = harness { key, cursor ->
         liveRevision = 1
         accept(key, cursor, "よ")()
