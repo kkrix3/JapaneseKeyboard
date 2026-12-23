@@ -31,6 +31,15 @@ class CursorCharacterPopTest {
     private val visible = CursorAnchorInfo.FLAG_HAS_VISIBLE_REGION
     private val marker = CursorCharacterPop.Marker(150f, 70f, 110f, false)
     private var selection = 0
+    private var liveRevision: Long? = null
+    private var writtenRevision: Long? = null
+    private var liveWrite: CursorCharacterPop.LiveComposition? = null
+
+    private fun write(text: String, start: Int? = 0, offset: Int = text.length, converted: Boolean = true) {
+        writtenRevision = liveRevision
+        liveWrite = CursorCharacterPop.LiveComposition(start, text, offset, converted)
+    }
+
     private fun anchor(end: Int) = CursorAnchorInfo.Builder()
         .setMatrix(Matrix().apply { setTranslate(40f, 60f) })
         .setSelectionRange(end, end)
@@ -312,6 +321,151 @@ class CursorCharacterPopTest {
         assertEquals(1, key.activeCount)
     }
 
+    @Test fun liveConversionUsesTheLastDisplayedCharacterButDrawsTheAcceptedKanaOnce() = harness { key, cursor ->
+        key.settings = key.settings.copy(durationMs = 600)
+        selection = 7
+        liveRevision = 3
+        accept(key, cursor, "う")()
+        // "きょ" -> "今日" leaves the editor caret unchanged. A previous anchor can race the write.
+        val old = anchor(7).setComposingText(5, "きょ").build()
+        cursor.update(old, marker)
+        write("今日", start = 5)
+        cursor.update(old, marker)
+        assertTrue(cursor.activeGlyphs.isEmpty())
+        assertEquals(0, key.activeCount)
+        val converted = anchor(7).setComposingText(5, "今日")
+            .addCharacterBounds(5, 0f, 0f, 20f, 30f, visible)
+            .addCharacterBounds(6, 20f, 0f, 40f, 30f, visible).build()
+        cursor.update(converted, marker)
+        val glyph = cursor.activeGlyphs.single()
+        assertEquals("う", glyph.text)
+        assertEquals(70f, glyph.centerX, .01f)
+        write("京", start = 5)
+        cursor.update(anchor(6).setComposingText(5, "京").build(), marker)
+        idle(350)
+        assertSame(glyph, cursor.activeGlyphs.single())
+        assertEquals(0, key.activeCount)
+    }
+
+    @Test fun liveRightFollowsBackwardAndForwardMovesIncludingMarkerOnlyEditors() = harness { key, cursor ->
+        key.settings = key.settings.copy(cursorRight = true)
+        selection = 3
+        liveRevision = 4
+        accept(key, cursor, "ん")()
+        write("日本")
+        cursor.update(anchor(2).setComposingText(0, "日本").build(), marker)
+        assertTrue(cursor.activeGlyphs.single().centerX > marker.x)
+        selection = 2
+        liveRevision = 5
+        accept(key, cursor, "ご")()
+        write("日本語です")
+        cursor.update(anchor(4).build(), marker)
+        assertEquals(1, cursor.activeGlyphs.size)
+        cursor.update(anchor(5).build(), marker.copy(x = 110f))
+        assertEquals(listOf("ん", "ご"), cursor.activeGlyphs.map { it.text })
+        assertTrue(cursor.activeGlyphs.last().centerX > 110f)
+        assertEquals(0, key.activeCount)
+    }
+
+    @Test fun liveAnchorsRequireCurrentRevisionMatchingTextStartAndCaret() = harness { key, cursor ->
+        liveRevision = 1
+        write("朝")
+        liveRevision = 3
+        accept(key, cursor, "さ")()
+        val actual = anchor(1).setComposingText(0, "朝").build()
+        cursor.update(actual, marker)
+        write("朝")
+        cursor.update(anchor(2).setComposingText(1, "朝").build(), marker)
+        cursor.update(anchor(1).setComposingText(0, "麻").build(), marker)
+        cursor.update(anchor(2).setComposingText(0, "朝").build(), marker)
+        assertTrue(cursor.activeGlyphs.isEmpty())
+        assertEquals(0, key.activeCount)
+        cursor.update(actual, marker)
+        assertEquals("さ", cursor.activeGlyphs.single().text)
+    }
+
+    @Test fun liveFirstWriteCanLearnItsStartAndIgnoresTheUnchangedTail() = harness { key, cursor ->
+        liveRevision = 1
+        selection = -1
+        accept(key, cursor, "し")()
+        write("𠮷あ", start = null, offset = 2)
+        val info = anchor(6).setComposingText(4, "𠮷あ")
+            .addCharacterBounds(4, 0f, 0f, 20f, 30f, visible)
+            .addCharacterBounds(6, 20f, 0f, 40f, 30f, visible).build()
+        cursor.update(info, null)
+        assertEquals("し", cursor.activeGlyphs.single().text)
+        assertEquals(50f, cursor.activeGlyphs.single().centerX, .01f)
+    }
+
+    @Test fun coalescedLiveCandidateOwnsOnlyTheLastCaretAndRawLettersKeepTheirBounds() = harness { key, cursor ->
+        liveRevision = 1
+        accept(key, cursor, "あ")()
+        liveRevision = 2
+        accept(key, cursor, "さ")()
+        write("朝")
+        cursor.update(anchor(1).setComposingText(0, "朝").build(), marker)
+        assertEquals(listOf("あ"), key.activeGlyphs.map { it.text })
+        assertEquals(listOf("さ"), cursor.activeGlyphs.map { it.text })
+        liveRevision = 3
+        accept(key, cursor, "は")()
+        liveRevision = 4
+        accept(key, cursor, "な")()
+        write("はな", converted = false)
+        cursor.update(anchor(2).setComposingText(0, "はな")
+            .addCharacterBounds(0, 0f, 0f, 20f, 30f, visible).build(), marker)
+        assertEquals(listOf("さ", "は", "な"), cursor.activeGlyphs.map { it.text })
+        assertEquals(50f, cursor.activeGlyphs[1].centerX, .01f)
+        assertEquals(1, key.activeCount)
+    }
+
+    @Test fun liveSearchCanOutlastOrdinaryTimeoutButLateWritesNeverReplay() = harness { key, cursor ->
+        key.settings = key.settings.copy(durationMs = 600)
+        liveRevision = 1
+        accept(key, cursor, "ひ")()
+        idle(160)
+        assertEquals(0, key.activeCount)
+        write("日")
+        cursor.update(anchor(1).setComposingText(0, "日").build(), marker)
+        assertEquals("ひ", cursor.activeGlyphs.single().text)
+        liveRevision = 2
+        accept(key, cursor, "と")()
+        idle(320)
+        write("人")
+        cursor.update(anchor(1).setComposingText(0, "人").build(), marker)
+        assertEquals(listOf("と"), key.activeGlyphs.map { it.text })
+        assertEquals(listOf("ひ"), cursor.activeGlyphs.map { it.text })
+    }
+
+    @Test fun leavingLiveConversionPreservesOrdinaryChecksAndItsShortTimeout() = harness { key, cursor ->
+        liveRevision = 1
+        accept(key, cursor, "よ")()
+        liveRevision = null
+        accept(key, cursor, "る")()
+        assertEquals(listOf("よ"), key.activeGlyphs.map { it.text })
+        cursor.update(anchor(1).setComposingText(0, "夜").build(), marker)
+        assertTrue(cursor.activeGlyphs.isEmpty())
+        assertEquals(listOf("よ", "る"), key.activeGlyphs.map { it.text })
+        accept(key, cursor, "は")()
+        idle(130)
+        assertEquals(3, key.activeCount)
+    }
+
+    @Test fun liveFallbackRespectsKeyRebuildsAndEditorChanges() = harness { key, cursor ->
+        liveRevision = 1
+        accept(key, cursor, "か")()
+        key.clear()
+        idle(320)
+        assertEquals(0, key.activeCount)
+        liveRevision = 2
+        accept(key, cursor, "み")()
+        cursor.close()
+        write("紙")
+        cursor.update(anchor(1).setComposingText(0, "紙").build(), marker)
+        idle(320)
+        assertTrue(cursor.activeGlyphs.isEmpty())
+        assertEquals(0, key.activeCount)
+    }
+
     @Test fun closingAnEditorCancelsActivePendingAndDeferredEffects() = harness { key, cursor ->
         accept(key, cursor)()
         cursor.update(anchor(1).build(), marker)
@@ -363,7 +517,9 @@ class CursorCharacterPopTest {
             enabled = true
             settings = InputCharacterPopSettings(atCursor = true)
         }
-        val cursor = CursorCharacterPop(owner.rootView) { selection }
+        val cursor = CursorCharacterPop(owner.rootView, { liveRevision }, { revision ->
+            liveWrite?.takeIf { revision == writtenRevision && revision == liveRevision }
+        }) { selection }
         try {
             block(key, cursor)
         } finally {

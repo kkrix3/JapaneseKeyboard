@@ -20,18 +20,30 @@ import kotlin.math.abs
  */
 class CursorCharacterPop(
     private val host: View,
+    private val liveRevision: () -> Long? = { null },
+    private val liveComposition: (Long) -> LiveComposition? = { null },
     private val selectionStart: () -> Int,
 ) {
     /** Screen coordinates, already mapped by the IME's insertion marker tracker. */
     data class Marker(val x: Float, val top: Float, val bottom: Float, val isRtl: Boolean)
 
+    /** Consulted only while handling a notification. Never stored with the animation. */
+    class LiveComposition(
+        val start: Int?,
+        val text: String,
+        val caretOffset: Int,
+        val converted: Boolean,
+    )
+
     private data class Pending(
         val glyph: InputCharacterPopGlyph,
         val settings: InputCharacterPopSettings,
         val end: Int,
-        val deadline: Long,
+        val revision: Long?,
+        val submittedAt: Long,
         val atKey: () -> Unit,
     ) {
+        val deadline = submittedAt + if (revision == null) WAIT_MS else LIVE_WAIT_MS
         var expiresAt = deadline
     }
 
@@ -47,15 +59,22 @@ class CursorCharacterPop(
     internal fun submit(glyph: InputCharacterPopGlyph, settings: InputCharacterPopSettings, atKey: () -> Unit) {
         if (!renderer.enabled) return
         expirePending()
+        val revision = liveRevision()
+        // A new non-live edit cannot supply geometry for an outstanding live conversion.
+        if (revision == null && pending.peekLast()?.revision != null) {
+            while (pending.isNotEmpty()) pending.removeFirst().atKey()
+        }
         // Editor selection callbacks may lag behind multiple accepted keystrokes.
         val start = maxOf(selectionStart(), pending.peekLast()?.end ?: -1)
-        if (start < 0 || start > Int.MAX_VALUE - glyph.text.length) {
+        if ((start < 0 && revision == null) || start > Int.MAX_VALUE - glyph.text.length) {
             atKey()
             return
         }
+        // A live editor may first report the composing range with its candidate.
+        val expectedEnd = if (start < 0) -1 else start + glyph.text.length
         if (pending.size == InputCharacterPopSpec.MAX_ACTIVE) pending.removeFirst().atKey()
-        pending.addLast(Pending(glyph, settings, start + glyph.text.length,
-            SystemClock.uptimeMillis() + WAIT_MS, atKey))
+        pending.addLast(Pending(glyph, settings, expectedEnd, revision,
+            SystemClock.uptimeMillis(), atKey))
         scheduleTimeout()
     }
 
@@ -64,14 +83,52 @@ class CursorCharacterPop(
         expirePending()
         val end = info.selectionEnd
         if (end >= 0 && info.selectionStart == end) {
-            while (pending.isNotEmpty() && pending.first.end <= end) {
-                val entry = pending.removeFirst()
-                // A coalesced update may have bounds for several glyphs, but only one caret.
-                val anchor = resolve(info, entry, marker.takeIf { entry.end == end })
-                if (anchor == null || !show(entry, anchor, info)) entry.atKey()
+            val revision = pending.peekLast()?.revision
+            if (revision != null) {
+                liveComposition(revision)?.let { updateLive(info, marker, it) }
+            } else {
+                while (pending.isNotEmpty() && pending.first.end <= end) {
+                    val entry = pending.removeFirst()
+                    // A coalesced update may have bounds for several glyphs, but only one caret.
+                    val anchor = resolve(info, entry, marker.takeIf { entry.end == end })
+                    if (anchor == null || !show(entry, anchor, info)) entry.atKey()
+                }
             }
         }
         scheduleTimeout()
+    }
+
+    private fun updateLive(info: CursorAnchorInfo, marker: Marker?, write: LiveComposition) {
+        val end = info.selectionEnd
+        val offset = write.caretOffset
+        if (offset !in 1..write.text.length || end < offset) return
+        val start = end - offset
+        // An earlier candidate or transient flick preview can arrive after this keystroke.
+        // Leave it pending until the editor acknowledges the current write.
+        if (write.start != null && write.start != start) return
+        if (info.composingTextStart >= 0 && info.composingTextStart != start) return
+        if (info.composingText?.let { !write.text.contentEquals(it) } == true) return
+        if (write.start == null && info.composingTextStart < 0 && end != pending.last.end) return
+
+        // Only the most recent accepted action owns the insertion marker. Earlier raw
+        // letters may still have individual bounds, but conversion breaks that mapping.
+        while (pending.size > 1) {
+            val earlier = pending.removeFirst()
+            val point = if (!write.converted && earlier.end < end &&
+                earlier.end - earlier.glyph.text.length >= start && info.composingText != null
+            ) resolve(info, earlier, null) else null
+            if (point == null || !show(earlier, point, info)) earlier.atKey()
+        }
+        val entry = pending.removeFirst()
+        // The final displayed character supplies geometry, never the glyph to draw.
+        val raw = entry.glyph.text
+        val length = if (!write.converted && write.text.regionMatches(offset - raw.length, raw, 0, raw.length)) {
+            raw.length
+        } else {
+            Character.charCount(Character.codePointBefore(write.text, offset))
+        }
+        val point = resolveGeometry(info, entry, marker, end - length, end)
+        if (point == null || !show(entry, point, info)) entry.atKey()
     }
 
     private fun resolve(info: CursorAnchorInfo, entry: Pending, marker: Marker?): PointF? {
@@ -81,11 +138,17 @@ class CursorCharacterPop(
         val offset = start - info.composingTextStart
         if (composing != null && info.composingTextStart >= 0 && offset >= 0 && offset < composing.length &&
             !composing.regionMatches(offset, text, 0, text.length)) return null
+        return resolveGeometry(info, entry, marker, start, entry.end)
+    }
 
+    private fun resolveGeometry(
+        info: CursorAnchorInfo, entry: Pending, marker: Marker?, start: Int, end: Int,
+    ): PointF? {
+        val text = entry.glyph.text
         // CursorAnchorInfo indexes UTF-16 code units. An editor may supply bounds only
         // for the first unit of a surrogate pair or a combining sequence.
         val bounds = RectF()
-        for (index in start until entry.end) {
+        for (index in start until end) {
             val rect = info.getCharacterBounds(index) ?: continue
             val flags = info.getCharacterBoundsFlags(index)
             if (flags and CursorAnchorInfo.FLAG_HAS_INVISIBLE_REGION != 0 &&
@@ -197,7 +260,7 @@ class CursorCharacterPop(
             val until = now + RESUME_MS
             for (entry in pending) {
                 if (entry.deadline >= until) break
-                entry.expiresAt = minOf(until, entry.deadline - WAIT_MS + MAX_WAIT_MS)
+                entry.expiresAt = minOf(until, entry.submittedAt + MAX_WAIT_MS)
             }
         }
         while (pending.isNotEmpty() && pending.first.expiresAt <= now) pending.removeFirst().atKey()
@@ -234,6 +297,8 @@ class CursorCharacterPop(
         }
 
         private const val WAIT_MS = 120L
+        // Live input can defer the first editor write until candidate search completes.
+        private const val LIVE_WAIT_MS = 300L
         private const val STALL_MS = 32L
         private const val RESUME_MS = 48L
         private const val MAX_WAIT_MS = 500L
