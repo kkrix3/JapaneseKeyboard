@@ -427,9 +427,11 @@ class CursorCharacterPopTest {
         write("日")
         cursor.update(anchor(1).setComposingText(0, "日").build(), marker)
         assertEquals("ひ", cursor.activeGlyphs.single().text)
+        assertNull(cursor.lastTimeoutMs)
         liveRevision = 2
         accept(key, cursor, "と")()
         idle(320)
+        assertTrue(checkNotNull(cursor.lastTimeoutMs) in 300L..320L)
         write("人")
         cursor.update(anchor(1).setComposingText(0, "人").build(), marker)
         assertEquals(listOf("と"), key.activeGlyphs.map { it.text })

@@ -576,7 +576,7 @@ class SmallTsuImeDeviceTest {
                 .putBoolean("input_character_pop_animation_preference", true).commit())
             shell("ime enable $target"); shell("ime set $target")
             if (live) prepareLiveConversion()
-            launchEditor().use { editor ->
+            fun exercise(editor: EditorSession): Long? {
                 // Let the system finish switching IMEs and measuring the docked keyboard
                 // before expanding the effects window. Keep this editor untouched.
                 editor.onActivity {
@@ -603,35 +603,37 @@ class SmallTsuImeDeviceTest {
                 // corrections keep the same instance, even if an entry is copied.
                 val seen = mutableSetOf<Paint>()
                 val failure = AtomicReference<Throwable?>()
+                val timeout = AtomicReference<Long?>()
                 lateinit var observer: ViewTreeObserver
                 lateinit var listener: ViewTreeObserver.OnDrawListener
-                var tapStartedAt = 0L
                 editor.onActivity { activity ->
                     val root = keyboard.rootView
                     check(keyboard.isShown && keyboard.isAttachedToWindow)
                     val pop = checkNotNull(keyboard.cursorCharacterPop) { "Cursor feedback was not active before input" }
+                    assertNull(field(pop, "lastTimeoutMs"))
                     val renderer = checkNotNull(field(pop, "renderer"))
                     observer = root.viewTreeObserver
                     listener = ViewTreeObserver.OnDrawListener {
                         if (failure.get() != null || (!live && seen.isNotEmpty())) return@OnDrawListener
                         try {
                             check(keyboard.cursorCharacterPop === pop) { "Cursor session changed during input" }
-                            check(glyphTexts(keyboard).isEmpty()) {
-                                val ime = activeIme()
-                                val written = field(ime, "cursorWrittenComposing") != null
-                                val range = field(ime, "cursorNativeComposingRange") != null
-                                val tracker = checkNotNull(field(ime, "physicalKeyboardPopupPositions"))
-                                val anchor = field(tracker, "candidateAnchor") != null
-                                val revision = (field(pop, "liveRevision") as Function0<*>).invoke()
-                                val current = revision != null && revision == field(ime, "cursorPopWrittenRevision")
-                                "Cursor feedback fell back to the key (tap=${seen.size + 1}, " +
-                                    "elapsed=${SystemClock.uptimeMillis() - tapStartedAt}ms, " +
-                                    "written=$written, composingRange=$range, marker=$anchor, currentWrite=$current)"
-                            }
                             val entries = field(renderer, "entries") as List<*>
                             val fresh = entries.map { checkNotNull(field(checkNotNull(it), "glyph")) }
                                 .filterNot { (field(it, "paint") as Paint) in seen }
+                            val atKey = glyphTexts(keyboard)
+                            if (atKey.isNotEmpty()) {
+                                val waited = field(pop, "lastTimeoutMs") as? Long
+                                check(waited != null && waited >= (if (live) 300L else 120L)) {
+                                    "Cursor feedback fell back without reaching its deadline"
+                                }
+                                assertTrue("Replayed a timed-out glyph at the cursor", fresh.isEmpty())
+                                assertEquals(listOf(expected[seen.size]), atKey)
+                                timeout.set(waited)
+                                drawn[seen.size].countDown()
+                                return@OnDrawListener
+                            }
                             if (fresh.isEmpty()) return@OnDrawListener
+                            assertNull("Late cursor notification replayed a timed-out glyph", timeout.get())
                             check(seen.size < expected.size) { "A candidate update replayed a cursor animation" }
                             val glyph = fresh.single()
                             val paint = field(glyph, "paint") as Paint
@@ -667,9 +669,8 @@ class SmallTsuImeDeviceTest {
                 try {
                     for ((index, label) in expected.withIndex()) {
                         var targetRect = rect
-                        editor.onActivity {
-                            if (index > 0) targetRect = checkNotNull(dockedKeyBounds(keyboard, label))
-                            tapStartedAt = SystemClock.uptimeMillis()
+                        if (index > 0) editor.onActivity {
+                            targetRect = checkNotNull(dockedKeyBounds(keyboard, label))
                         }
                         tap(targetRect)
                         if (live) {
@@ -679,6 +680,11 @@ class SmallTsuImeDeviceTest {
                         }
                         assertTrue("No cursor animation for $label", drawn[index].await(2, TimeUnit.SECONDS))
                         failure.get()?.let { throw it }
+                        timeout.get()?.let { waited ->
+                            SystemClock.sleep(600)
+                            failure.get()?.let { throw it }
+                            return waited
+                        }
                     }
                     if (live) {
                         SystemClock.sleep(600)
@@ -692,7 +698,19 @@ class SmallTsuImeDeviceTest {
                     tap(rect)
                     awaitLiveText(editor, "ああ", "an active cursor animation must allow the next input")
                 }
+                return null
             }
+            // A busy emulator can delay both layout and cursor IPC past the real deadline.
+            // Validate the fallback, then require a complete, uninterrupted cursor sequence
+            // in a fresh empty editor. Never retry a missing glyph or a failed assertion.
+            val timeouts = mutableListOf<Long>()
+            repeat(3) {
+                check(prefs.edit().putString("input_character_pop_position", "key").commit())
+                val waited = launchEditor().use { editor -> exercise(editor) } ?: return
+                timeouts.add(waited)
+                android.util.Log.i("SmallTsuTest", "Cursor position timed out after ${waited}ms, live=$live")
+            }
+            fail("No complete cursor sequence in three editors, live=$live, waits (ms)=$timeouts")
         } finally {
             prefs.edit().putBoolean("input_character_pop_animation_preference", false)
                 .putBoolean("live_conversion_preference", false).remove("live_conversion_start_length_preference")
