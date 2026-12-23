@@ -181,13 +181,9 @@ class SmallTsuImeDeviceTest {
         SystemClock.sleep(35)
     }
 
-    private inner class EditorSession(private var activity: FastInputHostActivity) : AutoCloseable {
+    private inner class EditorSession(private val activity: FastInputHostActivity) : AutoCloseable {
         fun onActivity(action: (FastInputHostActivity) -> Unit) {
             ins.runOnMainSync { action(activity) }
-        }
-        fun recreate() {
-            onActivity { it.recreate() }
-            activity = awaitResumedEditor(previous = activity)
         }
         override fun close() {
             ins.runOnMainSync { activity.finish() }
@@ -201,14 +197,14 @@ class SmallTsuImeDeviceTest {
         return EditorSession(awaitResumedEditor())
     }
 
-    private fun awaitResumedEditor(previous: FastInputHostActivity? = null): FastInputHostActivity {
+    private fun awaitResumedEditor(): FastInputHostActivity {
         val deadline = SystemClock.uptimeMillis() + 15000
         while (SystemClock.uptimeMillis() < deadline) {
             var host: FastInputHostActivity? = null
             ins.runOnMainSync {
                 host = ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED)
                     .filterIsInstance<FastInputHostActivity>()
-                    .firstOrNull { it !== previous && !it.isFinishing && !it.isDestroyed }
+                    .firstOrNull { !it.isFinishing && !it.isDestroyed }
             }
             host?.let { return it }
             SystemClock.sleep(50)
@@ -369,13 +365,7 @@ class SmallTsuImeDeviceTest {
         }.singleOrNull()
     }
 
-    private fun awaitDockedKanaKey(editor: EditorSession, editorColor: Int): Pair<FlickKeyboardView, Rect> {
-        // The first anchor can reflect the hint paint before the body is drawn.
-        fun setEditorColors() = editor.onActivity {
-            it.editText.setHintTextColor(editorColor)
-            it.editText.setTextColor(editorColor)
-        }
-        setEditorColors()
+    private fun awaitDockedKanaKey(editor: EditorSession): Pair<FlickKeyboardView, Rect> {
         val start = SystemClock.uptimeMillis()
         val deadline = start + 15_000
         var reconnected = false
@@ -407,19 +397,21 @@ class SmallTsuImeDeviceTest {
             val current = sample
             unchanged = if (current != null && current == previous) unchanged + 1 else 0
             if (current != null && unchanged >= 3) return current
-            // On cold startup a connected IME can report a shown keyboard before it
-            // exposes a visible key. Recreate only the untouched editor, once, and
-            // require fresh stable samples before the very first injected gesture.
-            if (current == null && !reconnected && SystemClock.uptimeMillis() - start >= 4000) {
-                editor.recreate()
-                setEditorColors()
-                reconnected = true
+            // A late restartInput during IME selection can invalidate the cursor subscription.
+            // Reconnect the same focused, untouched editor without tearing down its window.
+            if (current == null && !reconnected && SystemClock.uptimeMillis() - start >= 5000) {
+                editor.onActivity { host ->
+                    if (host.editText.hasWindowFocus()) {
+                        host.restartEditorInput(clearText = false)
+                        reconnected = true
+                    }
+                }
             }
             previous = current
             SystemClock.sleep(100)
         }
         error("No stable, visible あ key (editorConnected=$connected, cursorReady=$cursorReady, " +
-            "layoutReady=$layoutReady, recreated=$reconnected, keyVisible=${previous != null}, stableSamples=$unchanged)")
+            "layoutReady=$layoutReady, reconnected=$reconnected, keyVisible=${previous != null}, stableSamples=$unchanged)")
     }
 
     // Inspect synchronously with the real input dispatch; waiting for UI idle could consume
@@ -545,14 +537,21 @@ class SmallTsuImeDeviceTest {
                 .putBoolean("live_conversion_preference", live)
                 .putInt("live_conversion_start_length_preference", 1)
                 .putBoolean("double_tap_small_tsu_enabled", false)
-                .putString("input_character_pop_position", "cursor_right")
+                .putString("input_character_pop_position", "key")
                 .putString("input_character_pop_color_mode", "editor")
                 .putInt("input_character_pop_cursor_gap_dp", 8)
                 .putInt("input_character_pop_duration_ms", 1500)
                 .putBoolean("input_character_pop_animation_preference", true).commit())
             shell("ime enable $target"); shell("ime set $target")
             launchEditor().use { editor ->
-                val (keyboard, rect) = awaitDockedKanaKey(editor, editorColor)
+                // Let the system finish switching IMEs and measuring the docked keyboard
+                // before expanding the effects window. No warm-up input or editor recreation.
+                editor.onActivity {
+                    // The first anchor can reflect the hint paint before the body is drawn.
+                    it.editText.setHintTextColor(editorColor)
+                    it.editText.setTextColor(editorColor)
+                }
+                awaitStableKeyboard()
                 if (live) {
                     // Wait for cold dictionary startup on the test thread, without a warm-up tap.
                     lateinit var engine: Deferred<*>
@@ -564,6 +563,9 @@ class SmallTsuImeDeviceTest {
                     }
                     runBlocking { withTimeout(15_000) { engine.await() } }
                 }
+                check(prefs.edit().putString("input_character_pop_position", "cursor_right").commit())
+                val (keyboard, rect) = awaitDockedKanaKey(editor)
+                assertEquals("", text(editor))
                 // Observe before injecting the tap. A slow layout can keep the test thread
                 // waiting until after the first animation has already finished.
                 val expected = if (live) listOf("あ", "さ") else listOf("あ")
